@@ -34,6 +34,11 @@ pub mod uimips;
 pub mod uipass;
 pub mod uisession;
 pub mod uipool;
+pub mod ways;
+#[cfg(feature = "hybrid")]
+pub mod uikeep;
+#[cfg(feature = "hybrid")]
+pub mod uirings;
 #[cfg(feature = "hybrid")]
 pub mod uiown;
 #[cfg(feature = "hybrid")]
@@ -82,6 +87,9 @@ pub mod screen;
 pub mod ring;
 pub mod sync;
 pub mod target_owner;
+#[cfg(test)]
+#[cfg_attr(not(feature = "hybrid"), allow(dead_code))]
+pub(crate) mod testdumps;
 pub mod translate;
 
 pub use cmd::{Cmd, CommandList, Executor, RecordingExecutor, Refs};

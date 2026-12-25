@@ -1,6 +1,6 @@
 //! ui_census: every render pass of an iOS recording asked of `uilive::plan`, and why it says no.
 //!
-//!   cargo run --release --offline --features hybrid,ui --example ui_census -- RUN_DIR PROFILE.json [--since-frame 1245] [--shared] [--repeat] [--frames]
+//!   cargo run --release --offline --features hybrid,ui --example ui_census -- RUN_DIR PROFILE.json [--since-frame 1245] [--shared] [--repeat] [--frames] [--rare] [--rows]
 //!
 //! RUN_DIR: a call recording with its metallibs (`m0/*.m2vr`, `blobs/`; ~/idroid-m0/run1). Guest data, never in git; this prints counts and
 //! names only. PROFILE.json: a device profile of metal2vulkan (`metal2vulkan-validation/profiles`), for the pipelines' push blocks.
@@ -9,6 +9,7 @@
 //! again, until it says yes: that gives the whole set of reasons of a pass. "alone": the passes whose set is that reason only.
 //! With `--features levels` passes that draw into a mip level are asked of `plan` too, as iDroid with `$PVRSP/hybrid/mips/levels-reims-vgpu.diff` offers them.
 //! With `--features half` those into RGBA16F too (`$PVRSP/hybrid/half/half-reims-vgpu.diff`).
+//! `--rows`: no sums, but a line for each command buffer with the order of its passes and what lies between them, and one for each pass: `pvr/sh/rows.py` reads them.
 //! Not seen here: what only the phone's compile of a pipeline tells (`vcown::find_programs`, `Pipes::add`), and what needs the buffers' bytes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -201,6 +202,9 @@ struct RecFnOf { library: String, f: Arc<RecFn> }
 /// The recording's objects, as far as a pass names them.
 #[derive(Default)]
 struct World {
+    /// By command buffer, in the order they began: `p7` a render pass (by [`Pass::began`]), `event`, `blit`, `compute`.
+    order: Vec<(u64, Vec<String>)>,
+    encoders: usize,
     libraries: HashMap<u64, String>,
     functions: HashMap<u64, RecFnOf>,
     pipelines: HashMap<u64, Arc<RecPipeline>>,
@@ -220,6 +224,7 @@ struct World {
     samplers: HashMap<u64, ([u64; 3], RecSampler)>,
     /// Depth states that test or write.
     depth: HashMap<u64, bool>,
+    states: HashMap<u64, offload::RecDepthState>,
     /// The same in words, and how often what of depth and stencil was seen.
     depth_words: HashMap<u64, String>,
     notes: std::cell::RefCell<BTreeMap<String, usize>>,
@@ -273,6 +278,8 @@ struct Pass {
     hidden: Option<&'static str>,
     /// Each texture's writes before the pass ([`World::writes`]).
     writes: HashMap<u64, (u64, &'static str)>,
+    /// Its number among all encoders of the recording, in the order they began.
+    began: usize,
 }
 
 /// Every render pass of the recording, as the offload hook records one.
@@ -322,6 +329,16 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     fresh.into_iter().for_each(|t| { e.writes.insert(t, w.content(t)); });
                 }
                 (late, since) = (vec![], out.len());
+            }
+            let what = match sel.as_str() {
+                "renderCommandEncoderWithDescriptor:" => { w.encoders += 1; Some(format!("p{}", w.encoders - 1)) }
+                s if s.starts_with("encodeWaitForEvent") || s.starts_with("encodeSignalEvent") => Some("event".into()),
+                s if s.starts_with("blitCommandEncoder") => Some("blit".into()),
+                s if s.starts_with("computeCommandEncoder") => Some("compute".into()),
+                _ => None,
+            };
+            if let Some(what) = what {
+                match w.order.iter_mut().rev().take(64).find(|x| x.0 == on) { Some(x) => x.1.push(what), None => w.order.push((on, vec![what])) }
             }
             match sel.as_str() {
                 "m2v.present" => frame += 1,
@@ -421,6 +438,10 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     let words = |f: &V| format!("compare {} pass {} depth-fail {} fail {} masks {:x} {:x}", f.n("stencilCompareFunction", 7), f.n("depthStencilPassOperation", 0), f.n("depthFailureOperation", 0),
                         f.n("stencilFailureOperation", 0), f.n("readMask", 0xffff_ffff), f.n("writeMask", 0xffff_ffff));
                     w.depth_words.insert(made_id, format!("depth compare {} write {}; front {}; back {}", d.n("depthCompareFunction", 7), d.n("depthWriteEnabled", 0), words(d.get("front")), words(d.get("back"))));
+                    let face = |f: &V| ["stencilCompareFunction", "stencilFailureOperation", "depthFailureOperation", "depthStencilPassOperation", "readMask", "writeMask"]
+                        .map(|k| f.n(k, if k == "stencilCompareFunction" { 7 } else if k.ends_with("Mask") { 0xffff_ffff } else { 0 }) as u32);
+                    w.states.insert(made_id, offload::RecDepthState { compare: d.n("depthCompareFunction", 7), write: d.n("depthWriteEnabled", 0) != 0, faces: [face(d.get("front")), face(d.get("back"))] });
+                    let face = |f: &V| f.n("stencilCompareFunction", 7) == 7 && f.n("depthStencilPassOperation", 0) == 0 && f.n("depthFailureOperation", 0) == 0 && f.n("stencilFailureOperation", 0) == 0;
                     w.depth.insert(made_id, d.n("depthCompareFunction", 7) != 7 || d.n("depthWriteEnabled", 0) != 0 || !face(d.get("front")) || !face(d.get("back")));
                 }
                 "MTLRenderPassDescriptor.new" | "MTLRenderPassDescriptor.renderPassDescriptor" => { w.passes.insert(made_id, vec![]); }
@@ -430,16 +451,28 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     p.retain(|x| x.0 != i);
                     p.push((i, a[1].clone()));
                 },
-                "m2v.setDepthAttachment" | "m2v.setStencilAttachment" => if let Some(p) = w.passes.get_mut(&on) { p.push((99, a[0].clone())) },
+                "m2v.setDepthAttachment" | "m2v.setStencilAttachment" => if let Some(p) = w.passes.get_mut(&on) {
+                    let i = if sel == "m2v.setDepthAttachment" { 99 } else { 98 };
+                    p.retain(|x| x.0 != i);
+                    p.push((i, a[0].clone()));
+                },
                 "renderCommandEncoderWithDescriptor:" => {
                     let mut rec = PassRecord::default();
                     let d = &w.passes[&a[0].obj().unwrap()];
-                    for c in d.iter().filter(|c| c.0 == 99) {
+                    for c in d.iter().filter(|c| c.0 >= 98) {
                         let c = &c.1;
                         *w.notes.borrow_mut().entry(format!("attachment: load {} store {} clear depth {} stencil {}", c.n("loadAction", 0), c.n("storeAction", 0), c.get("clearDepth").float(), c.n("clearStencil", 0))).or_default() += 1;
                     }
+                    let mut other = |i: u64, clear: &dyn Fn(&V) -> u64| {
+                        let c = &d.iter().find(|c| c.0 == i)?.1;
+                        let t = c.get("texture").obj()?;
+                        rec.textures.insert(t, w.textures.get(&t)?.clone());
+                        Some(offload::RecDepth { texture: t, level: c.n("level", 0), slice: c.n("slice", 0), load: c.n("loadAction", 0), store: c.n("storeAction", 0), clear: clear(c) })
+                    };
+                    let depth = (other(99, &|c| c.get("clearDepth").float().to_bits()), other(98, &|c| c.n("clearStencil", 0)));
+                    (rec.depth, rec.stencil) = depth;
                     let mut hidden = None;
-                    for (i, c) in d.iter().filter(|c| c.0 != 99) {
+                    for (i, c) in d.iter().filter(|c| c.0 < 98) {
                         let Some(t) = c.get("texture").obj() else { continue };
                         let Some(mut x) = w.textures.get(&t).cloned() else { continue };
                         // The hook leaves such an attachment out of the record. Here it is a texture of its own, of the level's size.
@@ -471,7 +504,7 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     if let Some(c) = rec.colors.iter().find(|c| c.index == 0) && !rec.textures.get(&c.texture).is_some_and(|t| offload::bytes_per_pixel(t.pixel_format).is_some() || cfg!(feature = "half") && t.pixel_format == 115) {
                         hidden = hidden.or(Some("a format"));
                     }
-                    open.insert(made_id, Pass { frame, rec, depth: d.iter().any(|c| c.0 == 99), hidden, writes: HashMap::new() });
+                    open.insert(made_id, Pass { frame, rec, depth: d.iter().any(|c| c.0 >= 98), hidden, writes: HashMap::new(), began: w.encoders - 1 });
                 }
                 s if s.starts_with("copyFrom") && s.contains(":toTexture:") => {
                     let at = s.split(':').position(|x| x == "toTexture").unwrap();
@@ -504,6 +537,14 @@ fn command(rec: &mut PassRecord, w: &World, sel: &str, a: &[V]) {
         let what = if sel == "setDepthStencilState:" { a[0].obj().and_then(|d| w.depth_words.get(&d)).cloned().unwrap_or("nil".into()) } else { format!("{:?}", a.iter().map(|x| x.int()).collect::<Vec<_>>()) };
         *w.notes.borrow_mut().entry(format!("{sel} {what}")).or_default() += 1;
     }
+    // `offload_rec::note` keeps what a state asks, and the reference values, by the command's place.
+    let at = rec.cmds.len();
+    if sel == "setDepthStencilState:" {
+        let none = offload::RecDepthState { compare: 7, write: false, faces: [[7, 0, 0, 0, !0, !0]; 2] };
+        rec.depth_states.insert(at, a[0].obj().and_then(|d| w.states.get(&d)).copied().unwrap_or(none));
+    }
+    if sel == "setStencilReferenceValue:" { rec.stencil_references.insert(at, [n(0) as u32; 2]); }
+    if sel == "setStencilFrontReferenceValue:backReferenceValue:" { rec.stencil_references.insert(at, [n(0) as u32, n(1) as u32]); }
     let c = match sel {
         "release" | "retain" | "setLabel:" => return,
         "setRenderPipelineState:" => {
@@ -580,7 +621,10 @@ fn lift(r: &mut PassRecord, no: &No) -> bool {
         "ui-store" => r.colors.iter_mut().for_each(|c| c.store = (c.index == 0) as u64),
         "ui-load" => r.colors.iter_mut().filter(|c| c.index != 0).for_each(|c| c.load = 0),
         "ui-clear-colour" => r.colors.iter_mut().for_each(|c| c.clear = [0; 4]),
-        "ui-depth" => pipes(r, &|p| (p.depth_pixel_format, p.stencil_pixel_format) = (0, 0)),
+        "ui-depth" | "ui-depth-store" | "ui-stencil-undefined" | "ui-stencil-faces" => {
+            pipes(r, &|p| (p.depth_pixel_format, p.stencil_pixel_format) = (0, 0));
+            (r.depth, r.stencil) = (None, None);
+        }
         "ui-vertex-step" => pipes(r, &|p| p.steps.iter_mut().for_each(|s| (s.1, s.2) = (1, 1))),
         "ui-push" => pipes(r, &|p| {
             let x = p.push.get_or_insert_default();
@@ -806,6 +850,39 @@ fn repeat(used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
     for (k, x) in differ { println!("REPEAT   from the last of its layout: {k} differs in {x}") }
 }
 
+/// How the kinds come of which a run sees few (`--rare`): how many load colour 0, of which sizes, and before how many of those a pass that loads the same size and format came at
+/// most two seconds (120 frames) earlier. Only such a one makes the hook copy what the next one loads (`uilive::Ui::before`).
+fn rare(used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
+    let mut last: HashMap<(u64, u64, u64), u64> = HashMap::new();
+    #[derive(Default)]
+    struct Of { passes: usize, loads: usize, asked: usize, small: usize, frames: BTreeSet<u64>, sizes: BTreeMap<(u64, u64), usize> }
+    let mut kinds: BTreeMap<&str, Of> = BTreeMap::new();
+    for p in used.iter().filter(|p| p.hidden.is_none()) {
+        let Some(c) = p.rec.colors.iter().find(|c| c.index == 0) else { continue };
+        let t = &p.rec.textures[&c.texture];
+        let key = (t.width, t.height, t.pixel_format);
+        let before = last.get(&key).is_some_and(|f| p.frame.abs_diff(*f) <= 120);
+        if c.load == 1 && p.rec.level == 0 { last.insert(key, p.frame); }
+        let Ok(x) = plan(&p.rec, sampled) else { continue };
+        let all = [("depth", x.depth.is_some()), ("ASTC", x.astc), ("nothing drawn", x.draws.is_empty()), ("554", x.ten), ("part", x.part.is_some()), ("RGBA16F", x.format == 115), ("every pass", true)];
+        for (k, _) in all.iter().filter(|k| k.1) {
+            let o = kinds.entry(k).or_default();
+            o.passes += 1;
+            o.loads += x.load as usize;
+            o.asked += (x.load && before) as usize;
+            o.small += (x.load && t.width * t.height <= 512 * 512) as usize;
+            o.frames.insert(p.frame);
+            *o.sizes.entry((t.width, t.height)).or_default() += 1;
+        }
+    }
+    for (k, o) in kinds {
+        let mut s: Vec<_> = o.sizes.iter().map(|(s, n)| (*n, format!("{}x{} {n}", s.0, s.1))).collect();
+        s.sort_by(|a, b| b.0.cmp(&a.0));
+        println!("RARE {k}: {} passes that plan takes in {} frames ({:?} to {:?}); {} load, {} of them behind one of the same size, {} of at most 512x512 pixels; {} sizes: {}", o.passes, o.frames.len(),
+            o.frames.first(), o.frames.last(), o.loads, o.asked, o.small, s.len(), s.iter().take(14).map(|x| x.1.as_str()).collect::<Vec<_>>().join(", "));
+    }
+}
+
 /// What of a frame can overlap, by the recorded order, and what a frame would take (`--frames`). A pass waits for an earlier one that draws what it samples or loads,
 /// or that samples or draws what it draws. Colour 0 alone: the others are never stored. A view counts as its texture, and any level as all of it.
 /// The times are a model with the phone's numbers (sess12, sess13), in microseconds: the CPU makes one pass after the other; the GPU takes `busy` for a pass and
@@ -901,6 +978,9 @@ fn main() {
     // The host's own present pass is no pass of iOS's.
     let own = |p: &Pass| p.rec.pipelines.values().any(|x| x.vertex.name == "displayPresentVertex");
     let used: Vec<&Pass> = all.iter().filter(|p| p.frame >= since && !own(p)).collect();
+    if a.iter().any(|x| x == "--rare") {
+        return rare(&used, sampled);
+    }
     if a.iter().any(|x| x == "--frames") {
         return frames(&w, &used, sampled);
     }
@@ -913,6 +993,9 @@ fn main() {
     if a.iter().any(|x| x == "--sources") {
         return copied(&w, &used, sampled);
     }
+    let by_rows = a.iter().any(|x| x == "--rows");
+    // Of every pass of the recording: the row's reader says itself which it wants. The host's own is named.
+    let used = if by_rows { all.iter().collect() } else { used };
     struct Row { sort: usize, draws: u64, first: Option<String>, all: BTreeSet<String>, detail: Vec<(String, String)> }
     let rows: Vec<Row> = used.iter().map(|p| {
         let c0 = p.rec.colors.iter().find(|c| c.index == 0);
@@ -965,8 +1048,17 @@ fn main() {
         if let Some(what) = p.hidden { row.all.insert(format!("hook: not offered, colour 0 is {what}")); }
         if p.depth { row.all.insert("(has a depth attachment)".into()); }
         row.first = row.detail.first().map(|x| x.0.clone());
+        if by_rows {
+            let t0 = c0.and_then(|c| p.rec.textures.get(&c.texture).map(|t| (c.texture & 0xffff_ffff, t)));
+            println!("PASS\t{}\t{}\t{}\t{t}\t{}\t{load}\t{}\t{}", p.began, p.frame, row.draws, t0.map_or("-".into(), |(id, t)| format!("{id} {}x{} f{} L{} l{} s{}", t.width, t.height, t.pixel_format, t.mipmap_level_count, p.rec.level, t.sample_count)),
+                if own(p) { "host" } else { "ios" }, row.all.iter().cloned().collect::<Vec<_>>().join("|"));
+        }
         row
     }).collect();
+    if by_rows {
+        for (b, o) in &w.order { println!("BUFFER\t{b}\t{}", o.join(" ")) }
+        return;
+    }
     {
         // The large passes: what they ask of the parameter memory at 16 output words a corner (no compile is at hand), and which nothing else stops.
         println!("== over 1000 triangles: step, passes, refused by nothing else, too much for uipass's bounds; most bytes of corners, most tiles");
@@ -1079,6 +1171,22 @@ fn main() {
         }
         println!("== passes into RGBA16F: (index, format, load action, store action, clear colour)");
         for (k, (n, s)) in n { println!("{n:6} {k} | {} sizes, {:?} to {:?}", s.len(), s.iter().min_by_key(|s| s.0 * s.1).unwrap(), s.iter().max_by_key(|s| s.0 * s.1).unwrap()) }
+    }
+    // Two kinds of target as the planner sees them: RGBA16F, and any beside a depth buffer.
+    for (what, is) in [("into RGBA16F", &(|p: &Pass, t: &RecTexture| !p.depth && t.pixel_format == 115) as &dyn Fn(&Pass, &RecTexture) -> bool), ("with a depth buffer", &|p, _| p.depth)] {
+        let mut n: BTreeMap<String, (usize, u64, BTreeSet<(u64, u64)>)> = BTreeMap::new();
+        for (p, r) in used.iter().zip(&rows) {
+            let Some(c) = p.rec.colors.iter().find(|c| c.index == 0) else { continue };
+            let t = &p.rec.textures[&c.texture];
+            if !is(p, t) { continue }
+            let not = r.all.iter().filter(|x| !x.starts_with('(')).cloned().collect::<Vec<_>>().join(" + ");
+            let key = format!("format {} load {} level {}{}: {}", t.pixel_format, c.load, p.rec.level.min(1), if p.rec.part.is_some() { " part" } else { "" }, if not.is_empty() { "TAKEN" } else { &not });
+            let e = n.entry(key).or_default();
+            (e.0, e.1) = (e.0 + 1, e.1 + r.draws);
+            e.2.insert(((t.width >> p.rec.level).max(1), (t.height >> p.rec.level).max(1)));
+        }
+        println!("== passes {what} as the planner has them: passes, draws, sizes");
+        for (k, (p, d, s)) in &n { println!("{p:6} {d:6} {:4} {k}", s.len()) }
     }
     #[cfg(feature = "levels")]
     {

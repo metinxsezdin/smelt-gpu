@@ -117,6 +117,9 @@ def run(P, sure, twice=False, last=None, names=None, picks=None):
         return w[n]
     def value(v, t):
         if t == 'x2': return (value(v, 'lo'), value(v, 'hi'))
+        if v[0] == 'f' and t != 'f32' and v[1][0] == 'bits':                                 # a register moved whole carries its two halves
+            if v[1][1 if t == 'lo' else 2] is None: raise No('a half nobody wrote')
+            return v[1][1 if t == 'lo' else 2]
         if v[0] == 'f': return v[1] if t == 'f32' else ('in', v[1][1], t) if v[1][0] == 'in' and v[1][2] == 'f32' else ('part', v[1], t)
         if t == 'f32': return ('bits', v[1], v[2])
         x = v[1 if t == 'lo' else 2]
@@ -196,6 +199,10 @@ def run(P, sure, twice=False, last=None, names=None, picks=None):
                     if pred is None: raise No('a choice without a condition')
                     x = conv(half, ite(pred[0], *((c, a) if pred[1] else (a, c))))
                 elif op in ('max', 'min'): x = conv(half, (op, (a, c)))
+                elif op == 'set':
+                    q = d['cond']; u, v, one_, zero = (a, c, ZERO, ONE) if d['inv'] else (a, c, ONE, ZERO)
+                    if q in ('lt', 'le'): u, v, q = v, u, {'lt': 'gt', 'le': 'ge'}[q]
+                    x = ite(('cmp', 'eq', u, v), zero, one_) if q == 'ne' else ite(('cmp', q, u, v), one_, zero)
                 elif op in ('dx', 'dy', 'fract'): x = rnd(half, (op, a))
                 else: raise No('operation %s' % op)
                 return x if not d.get('sat') or x[0] == 'sat' or x in (ZERO, ONE) else ('sat', x)

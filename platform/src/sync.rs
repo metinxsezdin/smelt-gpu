@@ -331,6 +331,20 @@ mod tests {
         )
     }
 
+    /// Limits that a busy Mac keeps, for a test in which a job must come in time: its fence is a `sleep` by the real clock, and a sleep of 1 ms may well end after the 5 ms of the defaults (2026-12-24: 1 of 50 with
+    /// the Mac awake, at a load of 18). That a job which comes too late is a hang is `late_signal_is_a_hang`'s to say, by the defaults.
+    fn widened(s: &mut Sync<'_>) {
+        (s.limits.after_kick, s.limits.total) = (Duration::from_millis(500), Duration::from_secs(1));
+    }
+
+    /// The numbers are the user's safety limits (PHONE-RUNS.md): 5 ms from the kick's return, 20 ms with the kick, 20 ms for Vulkan.
+    #[test]
+    fn the_defaults_are_the_agreed_limits() {
+        let ms = Duration::from_millis;
+        assert_eq!(Limits::default(), Limits { after_kick: ms(5), total: ms(20), vulkan: ms(20) });
+        assert_eq!(layer(Rc::default(), Rc::default()).limits, Limits::default());
+    }
+
     #[test]
     fn hazards_raw_war_waw() {
         let mut t = Tracker::default();
@@ -358,6 +372,7 @@ mod tests {
     fn on_time_job_completes_and_retires() {
         let (h, vk) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(true)));
         let mut s = layer(h.clone(), vk);
+        widened(&mut s);
         let now = Instant::now();
         let j = s.submitted(fake(Some(1)), now, now, &[], &[A]);
         assert_eq!(s.before(&[A], &[]), Ok(()));
@@ -396,8 +411,8 @@ mod tests {
     fn configurable_limits() {
         let (h, vk) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(true)));
         let mut s = layer(h.clone(), vk);
-        s.limits.after_kick = Duration::from_millis(50);
-        s.limits.total = Duration::from_millis(100);
+        // By the defaults a job of 10 ms is a hang.
+        widened(&mut s);
         let now = Instant::now();
         let j = s.submitted(fake(Some(10)), now, now, &[], &[]);
         assert_eq!(s.finish(j), Ok(()));
@@ -420,6 +435,7 @@ mod tests {
     fn vulkan_after_ours_finishes_ours_and_returns_vulkan_deps() {
         let (h, vk) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(true)));
         let mut s = layer(h, vk);
+        widened(&mut s);
         let now = Instant::now();
         s.vulkan_used(3, &[], &[B]);
         s.submitted(fake(Some(0)), now, now, &[B], &[A]);

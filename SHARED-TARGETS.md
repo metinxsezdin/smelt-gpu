@@ -327,6 +327,453 @@ different picture is out for the whole process; dropped pipelines take all proof
 - It is of the data it was drawn with. Other vertices, constants or texels can take another way through the same program.
 - It is of our list of placed words, which is written to the slots, not of the slots' memory.
 
+## Where the other passes land: iOS's images that are not shared (2026-12-24, on paper; nothing built or run)
+**Short answer.** These passes can leave Vulkan without sharing their images at all. Smelt draws into a buffer in rows that Vulkan exports, as today for its copies; Vulkan then copies that buffer into the level
+or the heap image ("the landing"). Vulkan's render pass is gone, one copy of Vulkan's stays. Sharing the images themselves is possible for few of them and costs more. The first proof needs no iOS.
+**What it is not:** one copy of Vulkan's for each pass stays. It is a step towards "no Vulkan drawing" (VULKAN-FREE-PLAN, goal 1), not towards "no Vulkan call" (goal 2): that needs iOS's images in memory of ours.
+**Rules stay:** our pixels then lie in iOS's image, though Vulkan writes them there. So it needs the user's yes as every step beyond shadow does, and the switches that are off with turns (matrix, copy and shape) stay off.
+
+Counts: [phone] the last `targets not shared` line of 12 runs; [rec] the recording run1 from frame 1245 on, read by a script of its own (`$PVRSP/landing/`); it is one older recording with all screens mixed.
+
+### 1. Why they are not shared
+`shared.rs` `unfit` asks for one level, 2D, one sample, three formats. A texture placed in a heap is never asked at all: a hardware buffer is memory of its own, and a heap texture has the heap's.
+| Kind | Of all passes [phone, step3 to step4e] | What stops it |
+|---|---|---|
+| BGRA8 with 4 levels, the blur chain | 27 to 46 % | `levels`, and [rec] the heap: 6,978 of the 7,352 passes into BGRA8 images with levels go into heap textures |
+| BGRA8 with 1 level | 16 to 28 % | [rec] the heap: 1,557 passes. The 780x1740 ones are textures of their own and are the shared ones |
+| RGBA8 with 1 level | 5 to 19 % | the display's own pass, not iOS's |
+
+- **Not known:** that the phone's home screen has them in heaps too. The logs so far give levels and format, not the memory. step3k's line `targets not shared, by memory` (`Texture::origin`) will say it.
+- **What they look like** [rec]: every one is made at an offset stated by iOS (`newTextureWithDescriptor:offset:`), in 2 heaps for the chains and 7 for the others. They are short-lived: 1,466 of 1,601 chain images are drawn in one frame alone. About half of the
+  heap targets (2,258 of 4,157) lie over bytes that another texture made in the same frame has as well (rough: sizes without the driver's rounding, and not a proof that both were in use at once).
+- **How they are drawn** [rec]: each level once, from 0 up, always cleared; no pass states a part of the level; nothing else is stored. Of the one-level BGRA8 ones 491 of 1,557 load.
+- **Which passes at home** [phone, sizes of the passes we drew]: a chain 68x72 with 34x36, 17x18, 8x9; 126x126; 178x208 and 146x208 (`glass_background_cr`); 224x336 and 224x112 with their levels.
+
+### 2. The image itself, exported: possible, but not for heap textures
+| Asked | Answer |
+|---|---|
+| The layout as a texture | Known: level behind level without gaps, Morton order (UICAP-NOTES section 7: 5 sizes, every texel) |
+| The layout as a target | Known: 5 levels of 3 images. The end-of-tile program names the level's address, the rest is a plain target of the level's size, uncompressed. **Refused until seen:** a level that begins off a multiple of 0x800, compressed images, other formats |
+| Does exporting change it | One size only, equal in all 152,880 texels. **Under three: a named refusal** |
+| Hardware buffers | Not with levels: the flag is `GPU_MIPMAP_COMPLETE`, a whole chain down to 1x1, and 4 levels of 68x72 are none. The phone made none either (`q_mips`) |
+| An exported ordinary image | Vulkan wants an allocation for it, so a heap texture would leave its heap. The driver backs only the pages that hold a texel; our import of such a memory has never been tried |
+| The whole heap exported | Every image in it must then be made for exported memory, sampled ones too. Not known: whether the driver takes that, and whether it changes their layout. No capture |
+
+**The price of it:** a make takes 0.6 to 1.8 ms on average [phone, `us a make`, hardware buffers]. Home has about 1.2 one-level passes and 0.6 chains a frame [phone], and [rec] most such images are new. Memory is no longer reused inside the heap. And a job of ours that hangs or comes late has already
+written into iOS's image.
+
+### 3. The landing
+| Segment of iOS's command buffer | Holds | Goes |
+|---|---|---|
+| hand-over | **new:** the copies of the sources that are not kept; then `done` | always |
+| taking back | waits for Smelt's word; the moves of heap textures the pass owes, as today | always |
+| **landing (new)** | a copy from the exported buffer into the target, at its level | **only if Smelt drew** |
+| the pass | Vulkan's | unless Smelt drew |
+
+- **iOS's image is never handed to us**, so it needs no release or acquire, and no copy of what the pass loads is taken back, and a hung, late or dropped job leaves no trace in it. What `shared-unchanged` looks for can be looked for in our own buffer.
+- **The heap stays as it is.** Vulkan's copy names iOS's own image; its memory, its overlaps and its layout stay the driver's business. The moves of overlapping heap textures already go with "taking back".
+- **No new words for Smelt.** Small passes are drawn into our 780x1740 target in rows of 3,120 bytes already, by copies, and those pictures are proved. The landing buffer is that target: 0x52e000 bytes, and Vulkan's copy names rows of 780 texels.
+  A buffer for each target and not pieces of one: Smelt refuses a target with an offset (`shared-offset`).
+- **One decision.** The landing reads the same word as the pass (`left_out`), the other way round, when it is staged. That is after the wait, and the word cannot change by then.
+- **The buffer changes hands by rt's own rule** [src, `handed.rs`]: every submission that uses an exported block takes it from the other driver at its head and gives it back at its end. The landing must only be noted for its own segment. In vk_wait, which has no rt, the barrier is written by hand.
+- **The buffer outlives the turn.** After a turn that ran into its limit our job may still write. The buffer is given again only after our own fence.
+
+**The sources are what blocks today** [src]. In Vulkan's stead a turn is given only if a kept copy of every source is there. A heap texture whose bytes others have too is never kept (`watch.rs`), and level n reads level n - 1, drawn just before. So a chain would never get a turn.
+Two ways, one after the other:
+1. The missing copies are recorded in the hand-over, ahead of `done`. Today they are refused only because they are recorded behind the pass. The place exists: what a loading pass loads is
+   copied in that very segment. Each copy needs a barrier against what wrote level n - 1 just before, and its mark, so that stale texels are noticed (a7648c1598bf253e4, by reading).
+2. **One turn for a run of passes.** A level that Smelt drew itself need not be copied at all: it is in our memory. [rec] For 1,346 of 1,601 chain images all passes lie next to each other in one command buffer; for 1,172 every reader of them is in it too. In all 1,741 command buffers with
+   heap targets there is nothing but render passes between the first and the last of them.
+   Not as the code is: rt's `must_run` allows exactly one encoder and four segments since `set_aside`, and `Turns::give` takes one pass. The word is then all or nothing: if our third job fails, the whole run goes back to Vulkan. That fits the landing, which writes nothing before the last job is known to be good.
+- **Between the two:** inside a chain Smelt can read level n - 1 as its own picture in rows (`SMELT_UI_CHAIN` does so by copies). Then only the first pass needs a source of Vulkan's. Whether the GPU answers a request for level 1 or more with the only level there is, is asked by the package lodpic.
+
+### 4. What it costs
+| | |
+|---|---|
+| Memory | 5.2 MiB for each target that is open at once. The heap's memory is not touched |
+| Copying | [rec] 614 KiB a frame at the median, 4.4 MiB at 95 %, in frames that have such BGRA8 passes. The home passes above copy 0.3 to 294 KiB each. The time is not measured |
+| **Waiting** | The real price. A turn holds Vulkan for 5 to 9 ms at the median [phone, step4b to step4e]. Home has about 3.6 of these passes a frame: turn by turn that is more than a frame at 60 Hz. **So single turns are for the proof, not for use** |
+| What cures it | One turn for the run (3.2), then Vulkan's queue waiting for our fence on the GPU instead of the CPU, which vkw3 showed (one run) |
+
+### 5. First proof, iOS off: RIGHT (land1 [phone], 2026-12-24)
+**All six cases as the frozen bar asked, not one texel off** (`vk_land`, package `$PVRSP/landing/run`): each of the 4 levels alone, a run of three of iOS's recorded passes with one group of four copies, and "not drawn", where Vulkan drew the level itself. Every other level kept its word each time.
+- **The copies' time is not resolved.** At 396 MHz sixteen timestamps around nothing gave 24 to 122 us, 42 at the median. The 68x72 chain 51 at the median, 126x126 107, 178x208 130, 224x336 with 4 levels 168, a whole screen 226. So a chain of 68x72 costs far less than the 300 us that would have
+  changed the plan; the other small sizes were above what was expected (under 40 to 100), and how much of that is the measuring cannot be told from this run.
+- **Not shown: our jobs of a run right behind each other.** Their kicks were 47 to 54 ms apart, all of it the CPU's: the session waits for the job before a kick into another driver's memory (`uisession.rs`, `foreign`), and reads back a slot's whole memory after its first jobs, here in a build without
+  optimisation. **A landing buffer is ours, so the wait has to go for it;** until then a run gains nothing.
+- **Near the limit:** a job's 3D was done 0.6 to 4.2 ms after its kick; the limit is 5 ms.
+
+What was asked:
+Half of it has been seen: in vkw3 our GPU drew into a buffer Vulkan had exported and Vulkan copied the finished picture out of it. New is only the copy into a level.
+- **`vk_wait` with one more step:** Vulkan makes a BGRA8 image with 4 levels and the usage iOS's have, fills every level with a word of its own, waits for our job, and copies its picture out of the buffer into level n. Then it copies all levels out.
+- **Right if** level n is our picture in every texel, every other level still has its word, and a control run without the copy shows the word in level n too.
+- **Cases:** 68x72 with 4 levels. Our jobs are iOS's own recorded passes of such a chain (68x72, 34x36, 8x9), whose Vulkan pictures we have; for level 2 a piece of 17x18 of one of them. Each level alone, then all in one group behind a run of our jobs. Then the same with the word "not
+  drawn": no copy, Vulkan draws the level itself. The time of the copies alone, at chain sizes and at the clock as it is.
+- It needs no export of an image and no layout. Images over the same bytes, as in iOS's heaps, are not in it: that is rt's own order, and rt's tests are the place for it.
+
+### 6. A run of passes in one turn, and the form it should end in
+| Segment | Holds | Goes |
+|---|---|---|
+| hand-over | the sources from outside the run that are not kept; `done` | always |
+| taking back | the wait; the moves of overlapping heap textures of the whole run | always |
+| landing | **all copies of the run, in the order of its passes** | if the word says drawn |
+| the passes | all of the run | if it does not |
+
+- **Smelt** draws the passes one after the other, each into a buffer of its own; a later one reads an earlier one's buffer. Kicks that follow each other take 11 to 40 us each (a7648c1598bf253e4).
+- **Only a part was drawn: all or nothing.** One word for the run; one job that fails, comes late or is refused gives the whole run back to Vulkan. That is always right, for nothing was written to iOS's images before the word, and Vulkan's passes find what they would have found.
+  Taking the finished beginning and letting Vulkan do the rest would be right too, if the copies keep the passes' order. It needs a word for each pass and saves work only when something fails. Not before the logs show that this happens often.
+- **Why the order of the copies matters:** images of one run may lie over the same bytes of a heap. Copied in the order of their passes they leave the bytes as Vulkan's passes would. The moves of such images must go in the same order, each ahead of its copy, not all at once: to be shown with rt's own tests.
+- **What ends a run:** a pass that cannot be ours, any encoder that is no render pass, an event, the end of the command buffer. rt learns only at the next encoder that the run goes on, so a run stays open until something ends it.
+- **With step A** (above: our kick, and Vulkan's queue waits for our last fence on the GPU) no thread is held and nobody waits: the landing waits for our last 3D as vkw3's copies did. That is the form it should end in. Then the word must be given at the kick, before anybody knows that the
+  jobs were drawn. A job the GPU drops would land an old buffer. The buffer is ours, so this can be seen afterwards and end the turns, but that one picture is wrong. So step A comes only after many runs with the look on, as its first risk says.
+
+### 7. The first dry run, written down before its code is done (2026-12-24)
+**The pass:** home's 126x126 (BGRA8, one level, not loaded, whole; `fixed_vert_lph_spc`+`fixed_frag_lph_cph`). It reads the 780x1740 screen image alone, which is shared, so no source has to be copied. Then, each in a run of its own: 34x36, then 68x72 to 8x9 as one run of four.
+**What happens for each pass:** Vulkan finishes what comes before and hands the screen image over; Smelt draws into the landing buffer and waits for its fence; the word is **always "not drawn"**; Vulkan takes the image back and draws its pass; its picture is copied out behind the pass, and the
+CPU compares it with the landing buffer. Nothing of ours is copied into iOS's image.
+| | |
+|---|---|
+| How many | At most 40 turns, one pass each, at least 0.25 s apart. Before them the shape must have been EQUAL by copies, as for every turn |
+| Right | Every compared pass has all 15,876 pixels equal, at least 20 of them are compared, and in at least 20 our job changed the buffer, which holds a word of its own before each job |
+| Says nothing | Under 20 compared; a picture of one colour; a buffer that still holds the word (a dropped job). It is said, and is not "right" |
+| Wrong | One pixel differs. No more turns in the process; the shape is barred |
+| Vulkan's wait | Said, not judged. Expected 5 to 10 ms, as the turns before |
+
+**If our picture comes later than 5 ms after the kick** (or 20 ms in all): it counts as a hang, as for every job of ours. No more submits in this process. The turn ends at once, and Vulkan draws its pass. It need not wait for the limit of 300 ms as with iOS's images: our late job writes into a buffer of
+ours, which is then never used again. iOS shows Vulkan's picture either way. The run is over, and the user is told before another one.
+**The same if nothing comes at all:** the limit of 300 ms ends the turn, with the same result.
+
+**Run (land2 [phone], 2026-12-24 16:01): it says nothing, for reason 1 of its bar.** 147,535 passes were set aside for a landing and none got a buffer: "a landing buffer whose memory is not as long as asked". Asked 0x52e000, the driver made 0x530000; asked 0xa5b000, 0xa60000. Five sizes over all logs (0x400000, 0x410000, 0x530000 come as asked) fit a multiple of 64 KiB, or of 32. vk_land never met it, for it takes the length from the memory itself. The rest of the run is clean: 63 of 63 compared pictures EQUAL (12 with depth, 2 with ASTC), 101 turns beside, nothing different, no hang. Cure: iDroid asks for a multiple of 64 KiB (`landing/diff-b3`), and our job's target gets that length before its own memory is placed behind it (uishared.rs).
+
+**Run (land3 [phone], 2026-12-25 01:44): again no landing, now for reason 4.** The length is right: "not as long as asked" 0 times, 181,725 passes set aside for a landing. Smelt never asked for one. The proof by copies came (submit 38, 126x126, EQUAL, all 15,876 pixels written), and from there on each pass of that size was refused as `turn-undefined`, 9,128 times: its load action is DontCare, always (455 of 455 recorded in all logs), and `wanted_landing` and `land` refuse a pass that neither loads nor clears. **So this size could never land, and the choice was mine:** the line above says "not loaded", and I took that for "cleared". The rest of the run is clean: 78 of 78 compared pictures EQUAL, 17 of them with depth; no fault.
+
+*What Metal's rule allows:* a pixel such a pass does not draw is undefined, so any value is right there. What it does not make right is a picture of another app's, left in the buffer from the landing before. So: a landing of such a pass only where a picture by copies has shown that it writes every pixel, or into a buffer cleared first. Sizes that iOS clears (all logs): 178x208 689 times, 68x72 567, 34x36 373, 224x336 249; most of them read a level or an RGBA16F picture that is not shared and was drawn just before, so they need `SMELT_SHARED_FRESH=1` too.
+
+**The next sizes, by counting** (`pvr/sh/landsizes.py fresh2`; the runs with landings leave the passes they set aside out of that list, so fresh2, the same way without landings, is the count; 24 of 412 kinds are named, 89 % of the passes). Of 132,821 passes that load nothing, into BGRA8 images that are neither shared nor drawables: 84 % cleared, 10 % DontCare, 6 % of a size we never submitted (16x7).
+| size | passes | load | reads (by our dumps; for the levels of 512x224 and 104x32 inferred from the 68x72 chain) |
+|---|---|---|---|
+| 178x208 | 9,686 | cleared | the chain of 68x72, drawn just before |
+| 126x126 | 9,629 | DontCare | the 780x1740 screen alone, which is shared |
+| the levels of 512x224, 6 of them | 7,806 each | cleared | the level before, or an RGBA16F picture |
+| the levels of 68x72, 4 of them | about 9,100 each | cleared | the same; level 0 a 42x46 of RGBA16F or BGRA8 |
+| the levels of 104x32, 3 of them | about 8,800 each | cleared | the same |
+| 164x164 | 3,494 | DontCare | not dumped; its neighbour 174x174, with the same programs, the screen alone |
+**So the two that read nothing but the shared screen are the two that say DontCare.** Every cleared one reads something Vulkan drew just before it and needs a copy ahead (`SMELT_SHARED_FRESH=1`). Order: 126x126, 164x164, then 68x72 with fresh copies.
+
+*The coordinator's form for DontCare:* for a landing the target is drawn as one that clears to zero. iDroid's half needs nothing for it, by reading: `lands` asks for "not loaded", the record tells Smelt the load action, a landing takes the level from undefined and covers all of it, and passes that render a part are refused. One thing for the compare: a pixel the pass leaves out is anything in Vulkan's picture and zero in ours.
+
+### 8. What step3k says (2026-12-24 [phone]: home, then Settings; 312,644 passes)
+**All of it is in heaps, as the recording had it:** of 234,149 passes into targets that are not shared 218,677 (93 %) lie in heaps, 154,135 of them (66 %) in bytes that other textures have too. The display's own (15,452) are the rest.
+| Settings, from its first chain of 6 levels on (13,468 frames, 21.6 passes each) | Passes a frame | Of all passes |
+|---|---|---|
+| 6 levels: 512x224, 256x112, 128x56, 64x28, 32x14, 16x7 | 5.8 (0.97 chains) | 27 % |
+| 4 levels: 68x72, 34x36, 17x18, 8x9 | 3.8 (0.94 chains) | 17 % |
+| 3 levels: 104x32, 52x16, 26x8 | 2.8 (0.94 chains) | 13 % |
+| 1 level: 178x208 and 126x126 (0.9 a frame each), then 164x164 | 2.9 | 13 % |
+
+24 of 371 kinds are 92 % of these passes. A landing for each would copy 0.8 MiB a frame.
+
+**How long the rows are the log does not say.** [rec] Settings in run1, 541 command buffers with that chain. The most frequent one (145 times) is, between two events:
+`screen, loads | 390x102 RGBA16F, loads | the 6 of 512x224 | 390x102 RGBA16F, loads | screen, loads | 92x20 RGBA16F, loads | the 3 of 104x32 | screen, loads`
+- So a row of our landings is 6, then 3: **two holds or more a command buffer, with passes between them that are no landings.** Some command buffers end in the middle of a chain.
+- **One turn for a chain is therefore not enough in Settings.** Its about 15 landings a frame would be some 6 holds of 8.1 ms on average (step3k), 50 ms a frame. What fits is one turn for the whole row from event to event. It needs, beside the landings: the screen's passes in the same turn (shared targets, known),
+  and RGBA16F passes that load, as landings (what they load is copied into the landing buffer ahead). [rec] In all 1,741 command buffers with heap targets nothing but render passes lies between the first and the last of them.
+- **The line that would say it on the phone:** `turn: rows: ...`, a count in the hook of the passes between two encoders or events that end a row, by length and by what the passes land in. To be added with the diff.
+
+**Does the landing depend on the number of levels or on the size?** No, by construction: a landing names one level and that level's sides, and Vulkan places the texels. Nothing in it counts levels or knows the layout. land1 had levels down to 72 texels; the smallest here has 112, though with a side of 7.
+**But one thing here was not in land1:** two thirds of these images share their bytes with others, and land1's had memory of its own. rt's order for it is tested on the Mac's driver alone. So a second small proof: 512x224 with 6 levels and other images over the same bytes, landed in one group. **It ran on 2026-12-24 (over1) and is right:** two rounds of three groups, no wrong texel on any level of what was landed last, no byte changed outside the images of a group. It took each image whole from undefined right ahead of its first copy, which is the move rt owes such an image; it did not have rt's second one, of each level by itself, which land1 had.
+
+**Where a command buffer ends inside a chain** [rec: 255 of 1,601 chain images are drawn by more than one command buffer] the turn ends there and the next begins. That costs one more hold, and one more copy: the first pass of the next row reads the level before it, which our memory has but iOS's image
+got only by the landing. So either Smelt keeps that buffer for the next row, or the chain is copied once more ahead of the turn: 0.6 MiB for 512x224 with 6 levels. Kept is right only if nobody wrote the image between the two, which the hook knows only for images whose bytes are nobody else's.
+So first the copy.
+
+### 9. In this order
+Each piece goes in alone, behind a switch, off by default.
+| | What | It shows |
+|---|---|---|
+| **A** | The line `turn: rows:` (how long the rows are, their order, what ends them), and `SMELT_SHARED_FRESH=1`: sources are copied right before the turn, in the hand-over's segment, where no kept copy can be relied on. In step3k 1,470 of 1,752 turns were given back because a source had been drawn anew | whether the recording's order holds on the phone; turns in Settings at all |
+| **B** | `SMELT_LANDING=dry` for single passes: 126x126, then one level of a chain (section 7) | our picture in the buffer is Vulkan's, in a turn |
+| **C** | The row from event to event: the screen's passes, the chains and the small RGBA16F passes in one turn, all or nothing, dry | the hold for a row against its budget |
+| then | The landing itself, for what was equal dry; then step A of the section above, without anybody waiting | |
+
+**Not covered:** format 542, targets over 780x1740 (4 passes [rec]), a row with a pass that cannot be ours: it is Vulkan's, whole.
+
+### 10. The row on paper, by the recording: expected before it was counted (2026-12-24)
+**What is counted.** In run1, the command buffers with the chain of 512x224 from frame 1245 on (Settings, 541). A row: the render passes between two events, encoders of another kind, or a command buffer's ends. *Taken whole:* the planner a run uses (`ui_census`, `uilive::plan`)
+says yes to every pass of the row, wherever it lands. *Not seen here:* what only the phone's compile tells, the changed sources, and Vulkan's own time.
+
+**What a row costs our CPU** is a sum over its passes, by their number of draws, of times measured on the phone in turns and jobs by copies (steps `copies` to `kick`, without looks and compares, which are the test's). *Today:* every pass made anew. *Kept:* a pass that one of the last 32 shapes
+has is patched (Mac: 1/10 of making and checking), its buffers lie in place and are cleaned; every other pass is made as today. What a turn costs once (the ask, the wait, the first kick) is counted once a row.
+
+**Expected:**
+1. A row has 12 to 16 passes; a command buffer has 1.1 to 1.5 rows.
+2. Whole with today's limit of 1,000 triangles: **10 to 25 %** of the rows. The one large pass of the screen breaks most of them (step3k: 13,674 passes refused for it in 13,468 frames). With 4,000 triangles: 75 to 90 %.
+3. After the triangles the passes break rows that have no push block of the known kind, then format 542.
+4. CPU a row today: 20 to 40 ms on a warm thread. Kept: 3 to 7 ms.
+5. So today's making is out for 120 pictures by a factor of about 4. Kept jobs come near 8.3 ms and leave little beside them; whether they fit depends on the large passes, which are the ones that are not kept (63 % of the draws are).
+**What would change the plan:** under 60 % whole with 4,000 triangles: then rows with a hole in them (a pass of Vulkan's between two turns) are needed first. Kept above 8.3 ms a row: then Settings at 120 is out with one thread, and the making has to begin ahead of the turn or on a second thread.
+
+**Counted, the same day** (`pvr/sh/rows.py` over `ui_census --rows`; 512 command buffers of Settings, 5,839 passes; the costs' lines `landing/row/cost.py`, `turns.py`):
+| | expected | counted |
+|---|---|---|
+| passes in a row | 12 to 16 | 11 (median), 21 at most |
+| rows a command buffer | 1.1 to 1.5 | 1.00: nothing ever breaks into one |
+| whole with 1,000 triangles | 10 to 25 % | **30 %** (155 of 512) |
+| whole with 4,000 triangles | 75 to 90 % | **100 %** (512 of 512). In all of the UI part 93.8 %; what breaks the rest is depth with stencil, 542, 554 and 550 as targets |
+| what else breaks a Settings row | the push block, 542 | nothing |
+| CPU a row as step3k ran | 20 to 40 ms | 22 ms (90 %: 32); with a7648c1598bf253e4's short copies 13 (18) |
+| CPU a row with kept jobs | 3 to 7 ms | **4.6 ms** (90 %: 8.3); thread kept warm as well, supposed: 4.1 (5.8) |
+
+**Wrong in the expectation:** the push block breaks nothing. The census said it of 511 of the 512 rows, but that is the Mac's device profile (128 bytes of push constants, few formats). The phone drew 103 passes of iOS's blur into RGBA16F in kinds1, every one EQUAL, 31 of them of the very size this row has.
+
+**Read from it:**
+1. **The row can be taken whole.** One limit stands in the way, 1,000 triangles, and it is our own: 357 rows have one pass of 2,000 to 3,238 triangles, none has more. In shadow such passes were EQUAL up to 4,000 (tria1 to tria3, kinds1); in iOS's image or a landing row none was tried. So the plan stays: no rows with holes. **Decided 2026-12-24, in the afternoon, as the coordinator passed it on:** the user wants the limit raised for iOS's own image too, so SMELT_UI_INTO_TRIANGLES may be 4,000 with `into`, after a dry run whose DRY lines for passes of 1,000 to 4,000 triangles are all EQUAL. The first run with SMELT_SHARED_FRESH=1 keeps step3k's limit.
+2. **Today's making is out,** as expected, by a factor of 1.5 to 3 a row, and a picture has about two such rows (step3k: 21.6 passes a picture).
+3. **Kept jobs come to the edge and not under it.** Two rows of 4.6 ms are 9.2 of the 8.3 ms a picture has, on one thread, with a thread that sleeps between; warm, supposed, 8.2. Nothing would be left for the rest. Kept jobs alone do not make 120 in Settings.
+4. **What is left is one pass.** Kept shapes have 95 % of the passes and 51 % of the draws. The 5 % that are made anew take 44 % of the time: the screen's large pass, 80 draws and more, some 4 ms each. Three quarters of all passes have one draw and cost, kept, under 0.3 ms. So the next thing worth building for the pace is that pass made
+quicker, or made before the turn begins, not the small ones.
+
+**What the figures rest on:** the costs are medians of jobs by copies and of turns on the phone, by draws, on a thread that mostly had slept; patching is a ratio measured on the Mac (1/10), buffers in place are supposed; the share of kept shapes is of the calls alone. The GPU's own time is not in here, nor what a changed source costs. One recording, of 2026-12-17.
+
+**The row on more threads, and begun at the commit: expected before it was counted (2026-12-24).** The coordinator's two questions; paper alone, no code.
+
+*(a) Can the passes of a row be made at once?* By reading the code:
+- **Making is free of the others:** `uipass::build` takes the base, the pipelines and the pass by shared reference and gives a job of its own. Checking the same.
+- **A kept job is not:** `Kept::patch` changes its template in place, and a chain's levels are passes of one shape, one behind the other. So each thread needs templates of its own, or a shape's passes stay with one thread.
+- **Shared, and to be written by one alone:** the session (which slot, `lay`, `kick`), the pipelines' table when a pass brings a new pipeline (`Pipes::add` places programs in the GPU's memory), the kept copies of sources and the buffers' pages, which are caches of one thread today. A pass that needs a new pipeline breaks the row anyway.
+- **In order:** the kicks, by one thread, for a later pass samples what an earlier one drew, and the GPU runs them in the order they come. What a job *is* does not depend on that order: it names addresses. So a slot's address has to be given to each pass before the making begins, in the row's order, by one thread.
+
+*(b) What is not final at the commit?*
+- Final: the calls, the buffers' bytes (Metal's rule: the CPU leaves them alone from the commit until the command buffer completed), pipelines, samplers, sizes, addresses of textures in place.
+- Not final, and of no matter to the making: the texels of any texture, for the job names their address alone. Whether a kept copy of a source is stale: known only with the signal; it decides whether the row is kicked, not what it is.
+- Not final and it matters: which copy a source is read from, if it is copied ahead of the turn. Its place is chosen as the turn is encoded, before the commit, so it is known by then.
+- Before the commit, at a pass's end, the bytes may still change: no earlier than the commit.
+So all of a row can be made between its commit and Vulkan's signal; what is left after the signal is the ask, the first kick and the kicks.
+
+*How it is counted:* each pass costs what it cost above (kept, buffers in place). Makers take the passes by their cost, the largest first. One thread kicks in the row's order, 35 us each, a pass no sooner than it is made; the ask, the wait and the first kick (1.1 ms in all) stand before the first. Waking a second or third thread: 50 us each, supposed.
+Begun at the commit: the makers have the time the signal takes after it, 1,958 us (`comes`, median of step3k), ahead.
+
+| a row, ms: median (90 %) | expected |
+|---|---|
+| 1 thread | 4.6 (8.3), as above |
+| 2 threads | 3.3 (5.6) |
+| 3 threads | 3.1 (5.4): the large pass of 4.2 ms cannot be split, so the third hardly helps |
+| 1 thread, begun at the commit | 2.8 (6.4) |
+| 2 threads, begun at the commit | 1.8 (3.7) |
+
+**What would decide:** if two threads bring less than a fifth, they are not worth their locks, and beginning early is all. If a row begun at the commit on one thread stays under 4 ms for 9 of 10 rows, threads are not needed for the first step.
+
+**Counted, the same day** (`pvr/sh/rowthreads.py`; it stops if a count with more threads comes out worse than one with fewer). From Vulkan's signal to the last kick of a row, ms, median (90 %):
+| | begun at the signal | expected | begun at the commit | expected |
+|---|---|---|---|---|
+| everything on one thread | 4.6 (8.3) | 4.6 (8.3) | **2.6 (6.3)** | 2.8 (6.4) |
+| two threads: one patches the kept passes, asks and kicks, the other makes the rest | 4.6 (5.3) | 3.3 (5.6) | **2.6 (3.3)** | 1.8 (3.7) |
+| two makers beside a thread that kicks | 1.8 (5.2) | | 1.6 (3.3) | |
+| three makers beside a thread that kicks | 1.6 (5.2) | 3.1 (5.4) | 1.6 (3.3) | |
+
+The expectation did not say whether the thread that kicks is one of those counted, so for two and three threads it can be held against either line. 211 of the 512 rows have a large pass that no kept shape has; for them alone, begun at the commit: 6.3 (6.8) on one thread, 3.3 (3.4) on two.
+
+**What the hold does not say: the work.** To begin early shortens what iOS waits, not what a thread has to do. A picture of Settings is 1.9 such rows:
+| work for a picture, ms, mean | one thread | the thread with the kept passes and the kicks | the other |
+|---|---|---|---|
+| all rows | **10.2** | 6.7 | 3.5 |
+| rows with such a large pass alone | 14.4 | 6.2 | **8.2** |
+
+**Read from it:**
+1. **One thread is not enough for 120 in Settings, whenever it begins:** 10.2 ms of work do not fit into 8.3. I had written "if a row begun at the commit stays under 4 ms for 9 of 10 rows, threads are not needed for the first step". It does not (6.3), and by the work it would not have been enough if it had.
+2. **Two threads fit, with this split:** all kept passes and the kicks on one, everything that is made anew on the other. No template is needed twice, since kept passes never leave their thread. A third thread takes 1 ms off the median row (2.6 to 1.6) and nothing off those with a large pass (3.3).
+3. **Where every row has a new large pass the second thread is full** (8.2 of 8.3). So that pass must also become cheaper: made with SMELT_UI_FAST (40 % less on the Mac), or its runs of draws kept.
+4. **Begin at the commit.** It costs no thread and takes 2 ms off every hold.
+
+**In which order:** the kept job in the live way first (one thread, at the signal); then the making moved to the commit; then the second thread for what is not kept.
+**Not in it:** the wait for a slot, two threads slowing each other down (memory, clock, small cores), the GPU's time. The lead of 1,958 us is a median of turns behind Vulkan's passes; where Smelt draws whole rows the wait is for our own GPU work instead.
+
+**The large passes, a question of the coordinator's: how many have a row of draws that did not change? Expected before it was counted (2026-12-24).** So far a kept shape had to have the same counts of indices and instances; `Kept::patch` lets them change. Of the 211 large passes in Settings that no kept shape had, by the looser rule: **a third** kept, for iOS draws
+the same list while it scrolls and only the glyphs' counts differ; of the rest most have a draw put in or taken out. With SMELT_UI_FAST (making and checking 40 % less, Mac) and that third: the second thread's work where every row has a new large pass falls from 8.2 to about 4 ms, one thread's for all rows from 10.2 to about 8.5.
+
+**Counted** (`landing/row/rowskept2.py`, `large.py`): the 512 rows have 357 large passes (over 40 draws, 135 at the median).
+| kept by which rule | of 357 |
+|---|---|
+| strict, as counted above | 146 |
+| as `Kept::patch` takes it: counts of indices and instances may change | 158 |
+| the same pipelines and number of draws, whatever else changed | 182 |
+
+**Wrong again: not a third of the 211 but 12.** What changes is the list itself: only 161 have as many draws as the large pass before; 175 have 1 to 5 more or fewer, 20 differ by more.
+
+| work for a picture, ms, mean | one thread | the thread with the kept passes and the kicks | the other | the other, where every row has a new large pass |
+|---|---|---|---|---|
+| as counted above | 10.2 | 6.7 | 3.5 | 8.2 |
+| with SMELT_UI_FAST (40 % off making and checking, Mac) | 9.0 | 6.7 | 2.3 | **5.4** |
+| kept as the patch takes it | 10.0 | 6.7 | 3.3 | 7.7 |
+| both | 8.9 | 6.7 | 2.2 | 5.0 |
+
+**Read from it:** FAST is what helps the second thread, and it exists: 5.4 of 8.3 ms leaves room. The looser rule brings next to nothing. One thread stays over 8.3 ms with both. Half of the large passes are the one before but for a few draws; that is where more could be won, but laying such a row anew in a kept job was measured and gained nothing (a7648c1598bf253e4,
+"Runs of draws"), so it would take keeping the runs themselves, which nobody has built. Now the thread with the kept passes is the fuller one: 6.7 ms, of it 2.1 the ask, the wait and the first kick of each row.
+
+**What may still change at the commit, corrected** (a7648c1598bf253e4, by reading; the figures from run1's UI part, `landing/row/final.py`, 3,906 command buffers with render passes). "Buffers' bytes are final" above was too simple:
+- Not while the GPU itself writes one. rt does not know that for a single buffer. Coarsely: while a command buffer with a compute encoder, a blit into a buffer or a draw that writes memory is under way. 9 have a compute encoder of their own, none a blit; how often one is still under way at a later commit is not counted.
+- Not while the command buffer waits for an event the CPU may signal: until then the app may write. 1,449 wait for an event, 43 (1.1 %) for a value that is not there yet at their commit.
+In both cases, and in doubt, the passes are made at the signal as today. Programs may also be moved between the making and the kick (`make_room`), so their stamp is looked at again.
+**Who:** the making at the commit and the second thread are a7648c1598bf253e4's, after the kept job; the call from iDroid's hook at the commit, with a word whether the bytes are final, is this branch's, after diff B.
+
+### 11. Before a landing that is not dry: what must be closed (2026-12-24)
+`SMELT_LANDING=dry` stays the only value the code takes until every line here is done, a dry run on the phone was read, and the user has said yes.
+1. **The withdrawal.** The landing's segment was submitted, the passes' is withdrawn for want of memory: rt records the passes' moves in their stead, from undefined, over the landed picture. Must not happen for a run whose landing went (`only_drawn`). Dry it does no harm. (a7648c1598bf253e4, second reading of diff B)
+2. **rt's own tests of heaps: closed for iDroid's tree at 319dbb9** (heap9 [phone], 2026-12-25; expected so in its pred.txt). All seven ok on the phone's driver: two images over the same bytes hold what the later write left, in one command buffer, in the next, on another queue, for arrays, run after run. That tree has the changed order of the moves, but not diff C, which gathers the commits' flushes; no layers looked on. It shows rt's order alone, not a landing into such an image.
+   Beside them: `no_attachment` ok; `storage_element` red, by reading because the test expects too much: over a Shared block this driver's linear image lacks a feature (`LinearFeatures`), and once the test refuses the extended image as well, iDroid names the missing image first (`Linear`). Both mean the same counted copy, the write landed, and no landing goes that way.
+3. **HOLE:** a pass whose draws were kept from Vulkan and that got no turn.
+4. **rt's own order on the phone:** the whole image from undefined, then each level from undefined and its copy. over1 showed the first with whole images over memory that others had written, land1 the second level by level (each right); the two together, as rt does them, only the first dry and then real landings show. A run of vk_land for it alone would say little more. (Corrected: it said here that over1 had no such move.)
+5. **A pass that loads:** rt takes one into a run, and only the hook keeps it out. When loading passes land, the buffer must hold what they load, or rt refuses.
+6. **After `Broken`** Smelt compares nothing (a846dece5ad5ac379: done, not run yet).
+**The GPU's side:** at 396 MHz a job cut to 8x9 costs 185 us in a row, one of 224x112 324; the full size 395 (`sizes`). A chain of six, cut, is 1.1 to 1.9 ms against the vendor's 1.4. So landing whole rows is for the order of things, not for the GPU's time.
+**The landing's rows** are the full 780 for the first dry run. After it a846dece5ad5ac379 takes rows of the pass's own width as well, width times bytes a pixel rounded up to 128, for the sizes that were captured first.
+
+### 12. fresh2 [phone]: the kept copies' cure costs nothing, and the wait is not theirs (2026-12-24)
+**Good by its frozen bar** (`landing/next-run/BAR.txt`): 270 of 270 DRY pictures EQUAL (home 161, Settings 109), 49 of them with more than 60 draws, 1 of 275 turns lost to a source (fresh1: 132 of 288). As the bar said beforehand, this does not show that the cure was needed in this run: tri4dry lost none with the old rule.
+
+**`comes`, 6.7 ms with copies ahead against 1.9 without, is not the copies.** It goes with the pass (`landing/next-run/comes.py`):
+| draws of the pass | with copies ahead | without | tri4dry, which copies nothing ahead |
+|---|---|---|---|
+| 0 to 10 | 7.0 ms (113 turns) | 5.9 (10) | 6.7 (129) |
+| 11 to 29 | 6.7 (6) | 1.7 (75) | 1.6 (64) |
+| 61 and more | none | 4.0 (52) | 2.9 (54) |
+The copies are asked for by the small passes, and those wait as long without any. Nor does it grow with the bytes: 6.4 ms up to 33 KiB, 6.7 for 100 to 400. The one row that says otherwise has 6 turns. Supposed, not measured: the small passes stand late in a long row, and the turn waits for all that Vulkan draws ahead of it. The whole row in one turn takes that wait once.
+
+**Flushes and invalidates: 0.39 to 0.60 ms of CPU a picture** (three minutes of the run, 854, 2,519 and 3,073 pictures; 3.8 to 5.2 flushes of 2 to 3 MB each), not the 3 ms that were feared. Bytes: 48 % for commands that reach a buffer, 29 % for events, 23 % at retirement. A dry run shows fewer pictures than a free one; work that comes once a picture is right in these figures, work that comes by time is too high.
+
+**Rows are longer than the recording's:** it had 21 passes at most; here 24 passes 982 times, 26 377 times, 31 280 times: both chains, the one of 512x224 and the one of 68x72, in one command buffer (996 times the same order).
+
+### 13. The landing's rows: 780 pixels or the pass's own, on paper (2026-12-25)
+**What it costs today.** Our job for a landing is the one of a shadow run: a target of 780x1740 in rows of 780, with the pass in its corner. It clears and stores all 1,375 tiles, whatever the pass's size.
+
+| pass (BGRA8) | tiles: today, own | bytes our end-of-tile program writes: today | own rows (width x 4 up to 128) | own bytes | memory asked in steps of 64 KiB |
+|---|---|---|---|---|---|
+| 512x224 | 1,375, 112 | 5,428,800 | 2,048 | 458,752 | 448 KiB |
+| 178x208 | 1,375, 42 | the same | 768 | 159,744 | 192 |
+| 164x164 | 1,375, 36 | the same | 768 | 125,952 | 128 |
+| 256x112 | 1,375, 32 | the same | 1,024 | 114,688 | 128 |
+| 126x126 | 1,375, 16 | the same | 512 | 64,512 | 64 |
+| 68x72 | 1,375, 9 | the same | 384 | 27,648 | 64 |
+| 104x32 | 1,375, 4 | the same | 512 | 16,384 | 64 |
+| 8x9 | 1,375, 1 | the same | 128 | 1,152 | 64 |
+
+**A picture of Settings** (step3k's rates, section 8: 14.5 such landings): 78.7 MB written today, 0.89 MB with own rows; 19,900 tiles against 235. RGBA16F is twice the bytes.
+**The GPU's time** [phone, `sizes`, 396 MHz]: 8x9 into the full target 395 us, into its own 185. So 210 us a landing are the size alone: 3.0 ms a picture of Settings at 396 MHz, 1.1 at 1,094 if it scales with the clock (not measured). What is left, 185 for 8x9
+and 324 for 224x112, is still more than the vendor's 60 to 80: own rows take the waste away, not the floor.
+**Vulkan's copy:** the same 0.86 MB of texels either way, for it copies the pass's pixels alone. With rows of 3,120 bytes they lie spread: 126x126 over 96 pages of 4 KiB, with its own over 16. What that is in time no run says (land1: 107 us for 126x126, 42 of them the measuring).
+**The CPU, in dry runs only:** each landing is filled before the job and read after it, whole: 5.4 MB twice, against 64 KB twice.
+
+**What my half needs** (behind the feature, `uishared.rs`):
+1. `Buffer::target` takes two kinds of rows and tells them apart by `bytes_per_row`: the full target's, as now, or the pass's own, width times bytes a pixel rounded up to 128, where these are shorter (not for widths of 769 to 780: 3,200 bytes against 3,120, and 1,740 of them do not fit into the full target's memory). The target is then as large as the pass (`Desc::with_rows`). These are the jobs `into` makes for iOS's own images, and
+   `sizes` drew two of them (8x9, 224x112) right on the phone. Any other length stays refused by name.
+2. The list of captured sizes does not hold for landings: a landing is dry until it was equal, so a new size is asked of the phone and not claimed. In iOS's own images the list stays.
+3. **A session's slot belongs to a target's length, and a new slot costs 12.5 ms of the CPU at the median** (191 slots of land3, land4 and kinds1). So lengths must be few. The other thing that moves with the size is one buffer the vendor allocates for sides over 128 and no command names
+   (`size::extra_size`): for sides up to 128 there is none.
+**What iDroid's half needs:** `bytes_per_row` by the rule above for the size of the pass's level, `rows` its height, and **lengths of few classes**: 64 KiB holds 12 of the 16 sizes of Settings, 512 KiB the other four, and today's two for anything larger. `memory.size` may be longer than the rows need; my half takes
+the memory's own length. Its copy into the texture goes by `bytes_per_row` already. `LANDINGS_MOST` (3) would have to hold for each class.
+**What the reading side needs: nothing** (a7648c1598bf253e4): `Picture::row` and `Span::row` bear any row, so a later pass of a row can sample such a buffer.
+
+**Expected, before any run:** a landing of 126x126 with its own rows is equal in every pixel, and its 3D ends some 200 us earlier at 396 MHz than with full rows. **It is not worth it if** the difference is under 60 us in a row of landings, for the slots then cost more care than they save.
+**Order:** first land5 (full rows) must be right. Then the same 126x126 with own rows, dry, as a run of its own. Then the sizes of the chains.
+
+**land5 was right** (2026-12-25): 40 of 40 landings of 126x126 EQUAL, with full rows.
+
+**A source copied ahead in the turn is looked for after the wait.** land68 (68x72, `SMELT_SHARED_FRESH=1`) landed nothing: 560 times "0 bytes of a 42x46 texture". `uishared::land` had asked before the wait which sources can be mapped, and such a copy
+is ready only with the turn; afterwards its texels were left out as mapped. The turns into iOS's images always waited first. What refuses a pass by its sources is asked when the turn is, in `wanted_landing`, so nothing is found out later than before.
+
+### 14. The whole row in one turn: our side (2026-12-25; of all this only the first step is written: `uishared/row.rs`, `uilive/row.rs`, off, not on the phone)
+**Decided by the run `row`** [phone, iOS off, 2026-12-25 01:55]: 198 of 198 pictures right, eleven connections taken; a job costs 749 us (661 to 1,173) when each waits for the one before on the CPU, 355 (345 to 388) when all are kicked together: 0.47, the bar was 0.50. So it is built. iDroid's half (one word for a run of passes, `encode_landing_before`) is there for landings alone.
+
+**What the row's time is made of** (the same log, `$PVRSP/hybrid/sources/rowlog.py`, medians of eight rows): some 3.9 ms from the return of the first call to the last 3D's end; 3.0 of it 3Ds, 0.6 the first job's TA, and **0.39 in which no 3D ran because the next TA was not over.** Calls after the first take 25 us; the first takes 2.3 to 4.0 ms with the GPU asleep and is not in the row's time.
+- *So what `hCheckFence3D` can win is at most those 0.39 ms, a tenth of a row,* and for a risk no other step has: a waiting job whose TA needs its partial render locks up with the one it waits for. Not now. It is taken up again when a row in iOS misses its budget by less than that.
+
+**What Settings' rows need, counted in run1** (512 rows, the chain of 512x224, frame 1245 on; `$PVRSP/hybrid/sources/rowneeds.py`; median, 90 %, most):
+| in a row | | |
+|---|---|---|
+| passes | 11 (16, 21) | |
+| into shared pictures / into heap textures, which land | 2 (3, 5) / 9 (13, 16) | |
+| passes that must wait for an earlier one of the row | 10 (15, 19) | nearly all: a row is a chain, not a heap of loose jobs |
+| how far back the oldest one waited for lies | 8 (9, 13) places | |
+| passes that draw where an earlier one of the row read | 5 (8, 9) | this order must be kept too, not only write before read |
+| textures of the row's own that its passes read | 10 (15, 19) | these need no copy of Vulkan's |
+| landings that load what the row did not draw | 2 (3, 3) | copied ahead into the landing buffer |
+| shared pictures loaded before the row drew there | 1 (1, 1) | see 1 below |
+| rows in which a pass has several levels bound that the row drew | 476 of 512; 394 can read them all | see 2 below |
+
+**Two things that are more than "kick them together":**
+1. **All or nothing does not hold by itself for the screen.** A landing leaves no trace before the word, but the screen's passes are drawn straight into iOS's picture. If the eighth job fails after the first one drew there, Vulkan would draw a loading pass over our picture: wrong. So the hand-over must copy what the first loading pass finds, and the segment `restore` puts it
+   back when the word is not "drawn". That form exists for one pass (`encode_turn_before`) and is needed once a row: never more than one such picture. The row's turn is both forms in one, which is aac's to say.
+2. **A chain read with several levels bound.** Counted by program (`rowreaders.py`, the programs' own code, the 21 samplers iOS made in run1):
+   | program | rows of 512 | what it can sample of the row's chain |
+   |---|---|---|
+   | `variable_blur_downsample_frag_lph`, inside the chain | 501 | one level, named in its data: the one before. One picture in rows is enough (lodpic2 [phone]) |
+   | `fixed_frag_lph_cph` | 388 | by the sampler iOS binds, and none of the 21 blends or chooses levels (`mipFilter` none): level 0 alone |
+   | `variable_blur_frag_lph` | 394 | levels it reckons for each pixel from a mask, the logarithm and the number of levels: any of them |
+   | `glass_background_cr_lph` | 304 | the same, from its data and the width: any of them |
+
+   So **394 of the 512 rows** (77 %) have a reader that needs the whole chain at once, and no smaller answer than that was found. The vendor's layout of levels is known as a texture, and as a target for 5 levels of 3 images, not for a level that begins off a multiple of 0x800. So, without a guess: such a reader begins a second group in the same turn. The CPU waits once for the levels,
+   places them as it does today (`uimips::place`), and goes on. Price: one gap, 250 us and more by `plug`. Levels drawn straight into one image of ours are a later step, for the sizes that were captured. The first step below has no such reader.
+
+**What the session must learn**
+| | today | for a row |
+|---|---|---|
+| Address spaces | 3, at most 6; a slot's memory is written only when its job is done | one for each pass under way. All laid before the first kick needs 11 to 21; 6 in turns would do only while the CPU lays a job faster than the GPU draws the five ahead of it, and five small passes are 0.3 ms |
+| Making one | 7 to 12 ms (medians of four runs) | never inside a turn: made while nothing waits, or the row is refused (`row-slots`) |
+| A new program | the slot is given up and made anew: 150 and 220 times in fresh2 and step3k a slot refused a job for that | the same with 11 slots would be some 0.1 s for each new compile. see "New programs" below. Until that is shown a new program costs a slot, as today |
+| A job into iOS's picture | the CPU waits for the job before it (`foreign`) | the GPU waits, but only for jobs of the same row; for any other the CPU as today |
+| Asking whether there is time | right before each kick | once before the first kick, with room for the whole row; before each later one only whether the turn is still ours, without waiting |
+| Limits of 5 and 20 ms | from the end of the job before | the same, for each job. The user's; not changed |
+| Memory of a slot | not counted | to be read in `row`'s run beside iOS's 11 connections |
+
+**New programs without a new slot: what is known** (2026-12-25, by reading; nothing is shown).
+- The driver's interface to the firmware (TI's `rgx_fwif_km.h`, the phone's build) has commands to clean and drop the GPU's second-level cache and its page tables' caches, and **none for the shaders' instruction cache.** Whether the firmware drops that at each kick it does not say. No capture of ours shows a program written where the GPU had read before and used after it.
+- So `SMELT_UI_APPEND=1` (a program where zeros were mapped) rests on a guess: the GPU may have fetched the zeros behind the program before it.
+- *A form that asks for less:* each program in pages of its own, mapped only when it first comes. An address that was never mapped cannot be in any cache, and a new mapping between two jobs is what every new texture of a session does already. Price: up to a page a program, of an area of 2 MiB.
+- *What is asked of the phone,* iOS off, a package of its own with its bar written before: job A in a slot; then a program A does not have, in pages newly mapped, in the same slot; its picture must be Vulkan's; A again after it. And once the form with zeros, to know whether the pages matter. **Not frozen; the user is asked for it by itself.**
+
+**When something fails:** nothing more is kicked; the CPU waits for what is under way, by the limits; then the word is "not drawn" for the whole row, and only then. A job that is late is a hang, as today: no more submits in this process. A dropped job shows in its fence's status and in the look at its landing buffer; into the screen's picture the look is as today, before the
+first and after the last of the row, so a drop in the middle is seen only by its fence. That is less than single turns have, so a row goes in Vulkan's stead only if each of its passes was proved alone.
+
+**Named refusals, each for the whole row:** `row-pass` (a pass that cannot be ours), `row-slots`, `row-levels` (a reader of several levels whose placing is not known), `row-order` (a pass draws where a job of another turn still reads), `row-restore` (more than one shared picture to put back).
+
+**The smallest first step that a run can judge: the four passes of home's small chain** (68x72, 34x36, 17x18, 8x9) in one turn, dry. All clear, all land, only the first reads something from outside; each of the others reads the one level before it. So it needs none of the hard parts: no picture of iOS's is drawn into, nothing is put back, no reader of several levels, 4 slots of the 6 there are.
+| | |
+|---|---|
+| New for us | jobs of one row wait for each other on the GPU; a job reads the landing buffer of the one before; one turn with four records |
+| New for iDroid | a row is held open until something ends it; one signal and one wait; four landings (`encode_landing_before` takes them already) |
+| The word | always "not drawn": Vulkan draws all four, and nothing of ours reaches iOS's image |
+| Right | all four pictures equal to Vulkan's in at least 20 turns, each changed by our job; not one different. *One wrong picture ends rows in the process* |
+| It shows besides, not judged | how long one turn for four holds Vulkan against four single ones, and the four 3Ds by the kernel's clock. Expected: 3 to 5 ms against 20 to 35 |
+| Says nothing | under 20 turns, or a level of one colour |
+
+**The seam with iDroid** (agreed with aac35f24977905329, 2026-12-25):
+1. iDroid says where a row ends: an encoder of another kind, an event, the command buffer's end. In the first step a row is a run of passes into the levels of one texture.
+2. When it has ended iDroid asks once, `set_rows(asked, given)`: `asked(&RowRecord)` on the guest's thread, quick, by names and records alone. No: the whole row is Vulkan's, and nothing was signalled.
+3. Yes: one signal, behind the copies of what the row reads from outside; one wait, ahead of the first pass; one `SharedTurn`, which counts as one. `given(RowRecord, SharedTurn)` on the hook's thread.
+4. `RowRecord.passes`, in order: `RowPass { seq, record, drawn }`. `drawn: Vec<RowSource { texture, levels }>` says for each texture, level by level, which pass of the row drew it last. iDroid copies nothing of those.
+5. Smelt reads its own landing buffer for them, and its own fence keeps the order (hCheckFence, the one that ran in `row`).
+6. All or nothing. A level that a draw reads and no pass drew, a job that fails or is late: "not drawn" for the whole row. In the first step the word is always that.
+7. The level a draw names is right only after the commit, so Smelt checks it once the turn is its own, before the first kick.
+8. The compare: all four levels are copied out behind the last pass, each into its own pass's `record.after`. (A copy between the passes would end the run.)
+9. A row with two targets over the same bytes is refused by iDroid, which alone sees it.
+10. Putting a loaded picture back *and* landing in one turn needs a fifth segment in rt. It is built when the screen's passes join a row, and no row draws into iOS's picture without it.
+
+**Conditions of the coordinator for the phone:** no row before land5 (126x126) is right, and before a chain's single levels have landed by themselves with fresh copies.
+
+**In this order,** each piece alone and off by default (`SMELT_UI_ROW`):
+0. The first step above.
+1. The plan of a row, without any GPU: from the passes' records to jobs, waits, groups, what is put back, or a refusal by name. Held on the Mac against run1's 512 rows and against the table above.
+2. The session with up to 24 slots and GPU waits inside one row, on the Mac's fake kernel: a failure at each place of a row of 11; nothing kicked after it; no memory written before its reader is done.
+3. iOS off, a full row whose passes really read each other, each picture against Vulkan's: `row` had each pass's own recorded sources and does not show this. (The first step shows it for four.)
+4. In a turn, dry; then with the user's yes.
+
+**Expected, before anything is measured:** a row of 11 holds Vulkan for 5 to 7 ms at the signal, 3 to 4.5 if it was made at the commit (CPU by section 10: 4.6 and 2.6, the GPU's 2.0 to 3.5 beside it, one more gap for the levels); eleven single turns are some 50 to 90. Two rows a picture do not fit into 8.3 ms with the first and just may with the second, so making at the commit is part of the goal, not an extra.
+**Would end it:** the GPU not seeing programs in memory that held zeros, for then every compile costs 11 slots; or more than 12 MiB a slot that is not shared, beside iOS (a choice: some 130 MiB for 11).
+
+### 15. The first pictures that landed (land5 [phone], 2026-12-25), and why land68 has none
+**land5: right by its frozen bar.** 40 of 40 dry landings of 126x126 are EQUAL to Vulkan's picture; Vulkan was held 3.3 ms (median). land2 to land4 landed nothing: the job's length was not the buffer's (cured, diff b3), then a size whose passes neither load nor clear (they are drawn as clears now).
+**land68 says nothing:** each of its 560 passes had its source copied ahead (a 42x46 picture, 16 KiB), and none was drawn. Our landing looked for the copies before it waited for its turn, when they had not run; behind the wait they were there, and were taken for mapped. The way into shared images waits first. Found by reading; the cure is a846dece5ad5ac379's.
+
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).
@@ -408,4 +855,260 @@ Read off step4d (100 real turns) and step4e (39), `hybrid/sources/cpusplit.py`. 
 **Measured on the Mac** (release, 29 recorded passes of 12 to 43 draws, the two ways in turns of 4 s, last three of four rounds; medians): build 507 to 302 us, 40 % shorter; check 239 to 148, 38 %; both together 747 to 452, 40 %. So the build saved more than expected and the check less. 298 jobs as a session makes them and 298 whole ones are the same in every word, command and count, and in the list of what was written, by which a slot knows what to compare (`fewer_copies_make_the_same_jobs`).
 **For the phone, not measured there:** 40 % of making and checking would be 0.7 ms of a cold turn (1,769 us) and 0.35 of a warm one. The Mac's memory and caches are another's, so the share may be another too.
 
+**joint4 against joint1, written before either ran.** Shadow, by copies: there `build` and `check` are the same code as in a turn, but `build` also carries every texture through the job, which a turn does not. So the runs can show that the switch gains on the phone and by what share, not how much a turn becomes shorter.
+- *What is compared* (`hybrid/sources/fastcmp.py joint1 joint4`): the thread's own time over making and checking (`cpu-us`), and the laps `build` and `check`; each pass against the same one of the other run (functions, size, number of draws), later jobs of a slot with under 100 faults, at least 4 jobs in each run; the median of the passes' ratios.
+- *How far two runs without a difference lie apart:* set6, set7 and planes2 against each other 0.98 to 1.06, planes3 against set7 1.06, with 7 to 16 such passes; planes3 against planes2 1.26 with only 3.
+- *Expected:* `cpu-us` 0.65, between 0.60 and 0.75; `build` 0.60, `check` 0.62, as on the Mac.
+- *No gain:* a median over 0.90. Between 0.75 and 0.90: a gain, but the Mac's share does not hold. **Says nothing** with fewer than 7 such passes, or if the phone was hotter or slower in one run (`SMELT_GPU_CLOCK` tells only the GPU's side).
+- All other laps should be as they were: `slot`, `write`, `kick`, `gpu`. If `write` grows, the list of what was written is not what it was, and that would be a fault.
+- The pictures decide first: one DIFFERENT in joint4 that joint1 does not have, and the switch stays off whatever it gains.
+
 **Seen on the way, not begun:** iOS binds rings of 128 and 256 KB, and a job brings them whole, 260 to 650 KB in the recorded jobs of these runs, of which some 65 KB are new to the slot. They are gone through three times: out of iOS's pages (`copies`, 687 us cold), into the job (part of `build`), against the slot's copy (`write`, 275). Going through them once would touch all three laps, some 1 ms cold at most. It changes what the check looks at, so it needs a design of its own first.
+
+## The shape that fits a frame (2026-12-24, before any code)
+
+**The goal.** 120 frames a second leave 8.3 ms. With one pass after the other that is 1.1 ms a pass at home (7.2 passes a frame) and **0.4 ms in Settings (21)**, waiting for the GPU included. The recording run1 has 6.9 passes a present. Today's 8.7 ms are twenty times too much, so what counts is not what a part saves but whether it can come under 0.4 at all.
+
+**What each part can become** (warm figures from step3j, where nothing else is said)
+
+| part | warm now | can it fit | by which shape |
+|---|---|---|---|
+| copies, and again in build and write | 488, + some of 580, + 240 | no: 260 to 650 KB go by three times | iOS's buffers in place (1) |
+| make + check | 850 for 16 draws; on the Mac 40 % less with SMELT_UI_FAST | no | last job kept, its differences written (2) |
+| slot | unknown | yes, 2 to 22 in jobs by copies | first the new lap `counted` |
+| looks, both | 340 + about as much | not needed in the pass's time | step A: late, by the GPU (3) |
+| kick | 519 | **yes: 13 to 40 while the GPU is awake** | kicks without waiting (4) |
+| GPU's end waited for | 554 (step4d) | no: a frame's passes would run one by one with gaps | one wait a frame (4) |
+
+**1. iOS's buffers in place.** *Known:* gpu-host keeps every buffer of iOS's in one shared memory, and the GPU has read such memory through a wrap of ours on the phone (`guestmem.rs`, MEMSHARE-NOTES 6). iOS binds the same few rings pass after pass. *Supposed:* that they stay wrapped for long; that what the wrap costs is paid once; that the CPU's caches need no cleaning of ours before a kick, or little. The check could then no longer look at an index before the job is sent and be sure that it is the one the GPU will read. Vulkan has the same condition, but its robustness is not ours. *Counted in run1* (`hybrid/sources/buffers.py`): in 3,121 presents iOS binds 72 different buffers for its render passes, 1 a pass at the median (2 at 90 %), 4 a present, and the 20 most used are 98.5 % of all uses. They are its rings of 128 and 256 KB. So a few wraps, made once, would do. *Decides the rest,* on the phone, iOS off: one job of ours whose vertices and constants lie in wrapped memory, against the same job with copies.
+
+**2. Last frame's job kept.** *Known,* from all 21,563 passes with draws of run1 (`hybrid/sources/repeats.py`, against the last 64 passes, some nine frames; Metal's fences left out, for they mean nothing to us):
+
+| the pass is an earlier one again | passes | draws |
+|---|---|---|
+| the same calls to the word | 25.8 % | 14.9 % |
+| but for where in the buffers | 18.8 % | 17.8 % |
+| and for which textures | 34.3 % | 11.1 % |
+| and for scissors and viewport | 11.6 % | 17.1 % |
+| the same pipelines and number of draws only | 1.0 % | 2.7 % |
+| none of these | 8.5 % | 36.3 % |
+
+So **90.5 % of the passes need no new layout**: what differs are words that `multi::build` marks as the draw's own (`Origin::Draw`). The new 8.5 % are the large ones, a third of all draws, and are built as today. Against the last 8 passes it is 56 %, so more than a frame's have to be kept (how many: "The kept job", below). What the buffers hold was not looked at; without shape 1 it still has to be copied. *Supposed:* that patching costs tens of microseconds. *Decides it, on the Mac:* the pairs of recorded passes that are each other again, patched and built anew, word for word (the proof asked for), and the time of both.
+
+**3. No looks in the pass's time.** They are the test's, not the driver's. By stages: (a) now, both looks at every pass; (b) a pipeline whose passes were right in place 20 times in a row with both looks goes on without the CPU's look before the kick, and begins again at zero when one of its passes comes out different or is refused in between; (c) in step A none is in the held time at all: the GPU copies the places before and after, and the comparison comes after the frame. Decided earlier and unchanged: at first every pass gets the late look; it becomes a sample only after the 500 and a long run without one dropped pass, never none. The 20 of (b) is a choice (agreed 2026-12-24), not a measured number.
+
+**4. Kicks without waiting, one wait a frame.** *Known:*
+- The vendor's driver kicks **once for each render**: 355 capture logs, 369 kicks. The 14 with several renders (2 to 5) have as many kicks, on one render context, with two render data sets in turns, no check fence between them, no other call to the kernel between two, and a fence for the geometry only at the last. So there is no kick of several passes to be found there, and none is needed.
+- The kick is not dear, waking the GPU is. In 480 kicks of our bursts: 29 and 40 us (medians) when nothing of ours had run for under 0.5 and 1 ms, 467 to 606 after longer. In vkw3 the first of six kicks took 2,084 us, the other five 11 to 15. The 8,776 kicks of all sessions fall into the same two heaps.
+- 21 kicks would then be some 0.3 to 0.8 ms a frame.
+- Several of our jobs under way at once ran right hundreds of times (bursts, all equal). With each job made and checked anew that took 692 / 1,492 / 3,674 us a job (10 %, median, 90 %; three at once; iOS beside it): already below today's 8 ms, still above the goal.
+*Supposed:* that Vulkan bears it when several passes in a row are ours, each waiting for the one before by the GPU's order alone. *Decides it:* vkl4 for the long wait, then step A.
+
+**5. Building while Vulkan still works on the frame before.** *Known:* the calls of a pass are there when its encoder ends; what its buffers hold only after the commit. *Supposed:* that this leaves 1 to 3 ms (`comes`: 689 / 2,989 in step4d). With shapes 1 and 2 there is little left to build ahead, so it comes last, and perhaps not at all.
+
+**The sum, if every supposition holds:** patch and check some 50 to 100 us, kick 13 to 40, nothing else in the pass's time: **0.1 to 0.2 ms a pass, 2 to 4 ms in Settings.** That fits. Without shape 1 the copies alone (some 0.5 to 1 ms a pass) do not. Without shape 4 nothing does.
+
+**Order I propose:** 2 on the Mac first, for it is provable there and needs nothing of anybody; 1's count from the recording beside it; then 1's job with iOS off; 4 comes with step A.
+
+**The cold thread, one run in parts,** plain, `SMELT_UI_CPU=1`, `SMELT_UI_HINT=1`, plain again (else the phone's warming up looks like a gain); each a switch and each for our own thread alone: `SMELT_UI_CPU=1` (off the slowest cores, nice -8) answers a slow core; `SMELT_UI_HINT=1` (a session of Android's performance hints with this one thread, which is told what each turn took) answers a low clock; the plain parts have neither, and show with `cpu-us`, `faults` and `core` what it was. Cold caches would show as neither helping while `cpu-us` stays near the wall time: against them only turns in every frame help. iDroid already has such a session for all its threads, but takes at most 32 of them, and step4d's log says 32: whether ours was among them is not known.
+
+### The kept job: rules and figures, written before the code
+
+**How many** (run1, `hybrid/sources/kept.py`; a shape = the pass's calls but for places in buffers, textures, scissors and viewport; the shapes used last are kept):
+
+| shapes kept | 4 | 8 | 16 | 32 | 64 | 128 | 256 |
+|---|---|---|---|---|---|---|---|
+| of the passes | 44.3 % | 65.2 | 84.0 | **91.7** | 92.9 | 94.6 | 94.9 |
+| of the draws | 28.8 % | 38.5 | 58.1 | **63.8** | 64.9 | 70.6 | 71.2 |
+
+32 catch nearly what 64 do. (The table above counts the last 64 *passes*; this one the last N *shapes*.) run1 has 1,079 shapes in all. It is one recording, more like home than Settings.
+
+**Two things that are kept, and not the same number of each**
+- *The template,* one for each shape, in the CPU's memory alone: the words as laid out, and where each word of a draw's own stands. The GPU never reads it, so it is never busy.
+- *The place in the GPU's memory,* one for each kick under way, of any shape. 45.2 % of the repeated passes have their shape's last use in the same present, 38.6 % in the one before, so one copy for each shape would mostly be busy. A template is written into any place that is free.
+- **Who says that a place is free:** the 3D fence of the kick that had it, signalled without an error, and nothing else. A place whose fence ended with an error, or never, is not used again and ends the session, as today. No free place: a new one up to a limit; at the limit the pass is refused and Vulkan draws it. A frame has some 7 passes at home and 21 in Settings, and two frames may be under way: 48 places.
+
+**Memory.** In the recorded jobs of the step and tria runs a job has 8 to 16 KB of stream and 4 to 56 of constants for 1 to 139 draws, 36 to 60 KB of texture state, and 60 to 116 KB of PDS memory, in which the programs lie too. Taken whole that is **at most 190 KB a place up to 34 draws, 240 at 139**. Programs (up to 308 KB more) and the driver's own memory are one for all. So 48 places are 9 to 12 MB at most, 32 templates 6 to 8. How much of the PDS memory is the draws' own the dumps do not say apart; it can only be less. Today's slot holds up to 128 MB.
+Whether the GPU's working memory (parameter lists, render data sets) can be one for all places: the vendor uses two render data sets in turns on one context for renders in a row. Seen in 14 captures, never tried by us.
+
+**The check, as a rule.** *Once for a shape* what no pass can change: that the programs are where and what they were placed as (their print), the layout and its pointers among each other, the pipelines' blocks, the term block, the record, the commands. *At every patch, for every word written:* it is one of the template's marked words and no other; a pushed address and its length lie in the buffer named, and that is mapped; no index or vertex count reaches past its buffer; a texture's entry is made anew from the texture and its memory is mapped; sampler entries are there; scissor inside the target, their number as in the template; viewport inside the target; clear words and target state are this target's. A pass that has a word to change that is not marked is not patched but built. **In the tests the patched job must pass the FULL check of today, always, and be word for word the one built anew.** On the phone, in shadow, both are made and compared for the first 20 patches of every shape and at every power of two after them.
+
+**Figures, set before.** Measured on the Mac, release, warm, pictures outside, on the recorded passes that are each other again:
+- expected: a patch with its check takes 1/8 of making and checking anew with SMELT_UI_FAST;
+- **dead if it takes more than 1/3.** Then the layout is not the cost, and the shape is given up;
+- expected share caught: at least 90 % of the passes with 32 shapes (that is counted, not yet shown to patch); dead under 70 %, for then the built ones alone fill the frame;
+- the copying of iOS's buffers is timed apart: it is shape 1's, not this one's.
+On the phone nothing follows from these figures but that it is worth a run.
+
+**Measured** (2026-12-24, Mac, release, both with SMELT_UI_FAST; 29 recorded passes of 12 to 43 draws, with every place in every buffer moved on, half the scissors and viewports, the counts and all textures changed, 96 words written at the median, 463 at most; `platform/src/uipass/keep.rs`, three rounds of 5 s):
+
+| | median, by round | 90 % |
+|---|---|---|
+| made and checked anew | 487, 609, 609 us | 663 to 737 |
+| patched, with the patch's own checks | 47, 57, 58 us | 65 to 73 |
+| patched, and the bytes of the pass's buffers copied | 160, 182, 186 us | 190 to 219 |
+
+**A patch takes 1/10**; 1/8 was expected, over 1/3 would have been the end. The copying is twice the patch: shape 1's part. 1,982 patched jobs are word for word the ones built anew, in memory, commands and all they say of themselves, and each passed today's full check: 1,937 of passes made alike on purpose and 45 of 138 recorded pairs. The other 93 pairs were refused, 53 for another target, clear colour or number of something, 38 for a buffer of another length (a grab's buffers end where the pass stops reading, a ring's do not), 2 for another pipeline.
+*Not shown:* the share caught in a live run (the 91.7 % are of the calls alone; a pass that clears to another colour is refused today, and `repeats.py` does not look at that); the writing into the GPU's memory; several kicks under way. Nothing calls it yet.
+
+**The refused ones looked at** (2026-12-24, second step). A clear colour is four words behind the term block, marked and written like a draw's own. A buffer of another length moves what lies behind it: all that goes through the job is then laid anew and every word that names it follows, by the same rule as before. The pass's own size is in no word but by the target's. Refused stay another target size, format or load action, another pipeline, another number of buffers, textures or samplers, depth, lines, points and texels in blocks. The first pairs also took passes of other pipelines for "like": with the same pipelines there are 128, and **123 are patched**; 5 have another number of buffers. 2,358 patched jobs, all word for word the ones built anew and through the full check.
+
+*The share again, as an estimate from run1's calls* (`hybrid/sources/kept3.py`; shapes now also differ by where scissor and viewport turn, load and store action, target size and format, number of textures and buffers):
+
+| shapes kept | 16 | 32 | 64 |
+|---|---|---|---|
+| passes, by the calls alone | 84.0 % | 91.7 | 92.9 |
+| and by where scissor and viewport turn, load and store | 79.2 | 90.8 | 92.2 |
+| **and by the target's size and format** | 60.3 | **80.6** | 83.9 |
+| draws, the last line | 46.8 | 60.4 | 62.5 |
+
+So over the 70 % for passes and under the 90 % I expected; by draws 60 %, for the passes with many draws repeat least. The numbers of textures and buffers cost nothing (the same calls bring the same numbers). The target's size costs 10 points: what of it is in the words is the next thing to look at, if the share turns out to matter. Whether the live passes behave like run1's calls is not shown.
+
+**The draws outside the kept shapes** (run1, `hybrid/sources/parts.py`; a shape here also lets the counts of indices and instances change, as the patch does; 32 kept: 85.8 % of passes, 63.1 % of draws):
+
+| passes of | all | draws in them | missed passes | missed draws | of the size's draws |
+|---|---|---|---|---|---|
+| 1 to 3 draws | 16,054 | 20,026 | 1,874 | 2,837 | 14 % |
+| 4 to 15 | 2,557 | 20,603 | 420 | 3,429 | 17 % |
+| 16 to 63 | 1,779 | 35,095 | 198 | 6,005 | 17 % |
+| **64 to 255** | 1,173 | 116,341 | **561** | **58,676** | **50 %** |
+
+So it is as supposed: every second of the large passes, 561 of them, holds 83 % of the missed draws. They are not new, though: of the draws in passes whose row of draws no kept shape has, **82 % lie in runs of 8 or more that one of the kept shapes has too** (87 % for runs of 4, 73 % for 16, 64 % for 32), and 58 % are the beginning and the end of the nearest one alone, with something put in or taken out between. 64 kept shapes change little (86 and 62 %).
+*What it is worth at most:* with runs of 8 some 93 % of all draws would be kept ones, with beginning and end alone some 84 %, against 63 % now. *What it costs, not known:* behind the place where a draw was put in or taken out everything stands elsewhere, so each later draw also gets its pointers anew (state, record, PDS data, constants: about ten words a draw, by reading `multi::build`), and where a run begins, the state block must be built, because it says what changed since the draw before. It is therefore dearer than a patch; whether it is under half of making anew must be measured first.
+
+### One frame: where we stand (2026-12-24)
+
+A pass of ours in Vulkan's stead, microseconds. **P** measured on the phone, **M** measured on the Mac as a ratio and laid on the phone's figure, **S** supposed.
+
+| part | as step4d ran (P, median of 100) | thread kept warm (P, passes 11 ms apart) | as the shapes hope |
+|---|---|---|---|
+| make and check | 1,806 | 848 | 510 with FAST (M), 235 with kept jobs (S: 46 % of it) |
+| copy iOS's buffers and what else is copied | 687 | 488 | 40, a clean instead (S) |
+| slot, write | 1,155 | not told apart | 60 (S) |
+| bring, wait for the one before | 177 | 80 | 80 |
+| ask | 1,097 | 338 | 0, built ahead (S) |
+| kick | 781 | 30 to 40, if the GPU is awake (P); the first of a frame 470 to 610 (P) | 35 |
+| looks and end | 1,316 | not told apart | 0 on most passes (S) |
+| **the CPU's, a pass** | **about 7,000** | | **about 450** |
+| the GPU's, a pass | 554 | | 554 |
+
+**The GPU's figures here are too high for small passes.** All of them come from jobs whose target is the full size. A small pass that clears pays for all of those tiles in a shadow run (some 270 to 600 us of 3D), and half of iOS's passes are that small. The 554 may stand only for passes of the full size.
+
+| a frame at 120 Hz has 8,300 | passes | as step4d ran | the CPU as hoped, with one first kick of 550 | the GPU at 554 a pass |
+|---|---|---|---|---|
+| home | 7.2 | 63 ms (8.7 a pass held) | 3.8 ms | 4.0 ms |
+| Settings | 21 | 183 ms | **10.0 ms** | **11.6 ms** |
+
+Home would fit, if everything supposed comes true and the GPU works while the CPU makes the next pass. Settings would not, by either column (but see step3k below: the vendor's own 6.8 ms there). The GPU's 554 is the median of turns, not of the passes of Settings, and at whatever clock the phone had: what the vendor's driver needs for the same passes has to be measured before anything is said about Settings. These sums leave out what stays with Vulkan.
+
+**Runs of draws, by the simplest way first (written before it ran, 2026-12-24).** A pass whose row of draws no kept shape has could keep the runs it shares and move them. But the kept job's memory can also take a whole new row: programs, base, regions, samplers' pages and constants stay, and the stream, the state, the constants and what names them are laid anew by the very code that lays them today (`Kept::relay`). It needs no run to be found, takes any pass with the same target whose pipelines are placed, and is the upper bound of what moving runs could cost. *Measured as before,* Mac, release, warm, the same 29 passes, against making and checking anew with FAST. *Expected:* laying 30 %, with today's whole check 60 to 65 %. **Dead over 50 %,** the check included that the phone would do. So with the whole check I expect it to fail; then the question is what of the check may be done once for the memory (that no buffer lies over another, that the programs are what was placed) and what each time (the stream read back, every address, the pass's words). *The proof:* word for word the job built anew, each through today's full check.
+
+*It ran and is dead* (three rounds, medians; the Mac was busy, the ratios are of one round each): anew, made and checked, 715, 897 and 890 us; laid anew in a kept job 533, 747 and 757, and the check 197, 244 and 243: **102 to 112 %.** It was right: 148 jobs, 113 with another number of draws or pipelines, word for word and through the full check. So with FAST the programs, the base and the pages cost next to nothing any more, and keeping them saves nothing. The code is not in the tree.
+*Where making and checking spend their time now* (profile, 8 s, of one job in 954 samples): 355 the bytes of the pass's buffers into the job, half of it zeros behind them; 229 the check, a third of that reading the stream back; some 100 `multi::build`, some 60 the draws; the rest spread. **The first is an artefact here:** the recorded passes have a buffer for each place a draw names, some 150 with two pages each, a live pass 3 to 5. No single place stands out. One thing outside the job does: a pass's description has its pipelines by value, and each brought the process's three sampler arrays along, page by page. They are shared now. That was in the live lap `copies`, too.
+
+**Behind its switch: `SMELT_UI_KEEP=1`** (`platform/src/uikeep.rs`, written before it was measured). The places are the session's slots: a kept job is written into whichever is free, and is busy nowhere itself. A slot looks only where jobs say that they wrote; a kept job brings the list of its making, and what a patch writes lies in it. A shape is kept when it comes for the second time (a copy of its job), 32 of them or 64 MB. The first 20 patches of a shape and every power of two are held against the job made anew, which passes the whole check; the first difference ends the keeping in the process. *Not patched yet:* passes with programs of ours, depth, lines, points, two planes, ASTC. *Expected, Mac, release:* 15 to 25 % of making and checking anew, the bytes of the pass's buffers and the pictures' places included.
+
+### Buffers in place, on paper
+
+- **Who may write while the GPU reads.** By Metal's rule the app must not change a buffer's bytes that a command buffer uses until that has completed. iOS's rings follow that rule, or its own pictures would break. But "completed" is what iDroid tells iOS. So a job of ours that reads in place must be over before iDroid reports the command buffer as completed: today it is, for Vulkan waits for our turn; in step A it is, for Vulkan's own submit waits for our fence. A pass drawn BESIDE Vulkan (shadow, by copies) has no such order and may not read in place.
+- **What we check would no longer be what the GPU reads.** Indices are read by the check to hold them to the vertex buffer's length. In place, iOS's CPU could change them after the check (it must not, but it can). Vulkan has that risk too, only the reach differs: our kick has no robustness of the vendor's driver around it. An index past the end reads what is mapped behind the buffer, or faults. The case to test first, iOS off, is a wrapped buffer whose end is the end of the mapping.
+- **Caches.** Measured: what the GPU writes the CPU does not see without an invalidate. We only read iOS's buffers, so that is not our case; whether the CPU's writes must be cleaned before the GPU reads them was never tested (MEMSHARE-NOTES 6). If they must, 130 KB for each pass is a cost of its own.
+- **What a wrap costs and how long it lives.** Pages are pinned when wrapped. 200 wraps of 11 MiB one after the other worked without a leak (PX4), and a fill into 64 KiB; what one takes is not written down. It would be made once for each block of memory iOS's buffers come from, and ended when iDroid lets the memory go; iDroid would have to tell us that, which today it does for textures only.
+- **Order of experiments, all with iOS off:** (1) time and success of wrapping 256 KB and 4 MB; (2) one recorded job with its data in wrapped memory instead of the job's, EQUAL with and without a clean before the kick; (3) the same job twice, the CPU having written the ring anew in between.
+- **What iDroid's word "bytes final" does not cover** (aac's diff C): a buffer over the pages of a shared picture that a pass draws into. Such a pass counts as writing no buffer.
+  *Searched* in run1 by block and byte (all 21,563 passes with draws; a buffer counts from the offset it is bound at to its end): the 69 buffers that stand for a surface, the 78 ranges under textures that passes draw into and the 73 that copies write meet none of the 7,465 ranges draws read. The recording does not say which pages of iOS's a block lies over, so two blocks over the same pages would not be seen. The phone's runs (step3k, fresh2) hold no address of a buffer at all.
+  *By reading iDroid* (`surface_cache.rs`): the picture has memory of its own. Its texels reach iOS's pages by a copy, mostly a blit into a buffer, which counts; but where a surface is read back (`SyncLanding`) the CPU copies them on a thread of the caches' own, begun when the command buffer completed, so the `Writer` may be gone by then.
+  *Therefore* `turn::apart`: until iDroid says of a buffer that no shared picture lies in its pages, neither way takes the pass, by the name `buffer-maybe-picture` in the job's line. iDroid says it with aac's diff D (2026-12-25, read here): surely none for memory of a buffer's own and for a block granted to one process; a surface's for `BUFFER_OVER_SURFACE_PAGES` and for whatever iOS makes a surface's texture over; not known for the app's own pages. Without D that is every pass, so both switches do nothing in a library.
+
+### step3k: which targets are not shared, in Settings (2026-12-24, dry, home and then 160 s of Settings; 312,644 passes seen, 15,452 pictures for the display)
+
+| target of the pass | passes | share | for each picture | pixels |
+|---|---|---|---|---|
+| shared today (an IOSurface or the like) | 78,489 | 25 % | 5.1 | not counted |
+| the display's drawable (RGBA8, 780x1740) | 15,452 | 5 % | 1.0 | 20,971 M |
+| a texture of a heap, alone at its bytes | 64,542 | 21 % | 4.2 | 117 M |
+| **a texture of a heap whose bytes other textures have too** | **154,135** | **49 %** | **10.0** | 3,000 M |
+| others | 26 | | | 9 M |
+
+So 70 % of the passes draw into heaps, and they are small: together 15 % of the drawables' pixels. The 24 commonest kinds of 371 are blur chains (levels 512x224 to 16x7, 104x32 to 26x8, 68x72 to 8x9), 178x208 and 126x126; into a level after the first go at least 41 % of all passes. Sharing the plain heap textures would reach 21 % more; for the 49 % the memory itself has to be shared, with all textures that lie in it.
+
+*It ran* (Mac, release, 29 recorded passes, 3 rounds each way turn about, medians): 91, 91 and 91 us against 401, 379 and 432: **21 to 24 %**, at 90 % of the jobs 188 to 203 against 450 to 539. As expected. 202 jobs through two slots came out as those made anew, 105 of 190 patches held against one. Not on the phone yet.
+
+**Switches turned about inside one run** (`platform/src/ways.rs`). joint4 (FAST=1) against joint1: 612 of 612 EQUAL, but every step was 1.1 to 2.1 times slower, those the switch does not touch, too (the battery stood at 43.3 C); and joint3c against joint1, with the same settings, 0.84. So two runs decide nothing here. `SMELT_UI_FAST=2` and `SMELT_UI_KEEP=2` give each job the one way or the other by a hash of its number (not every other one: a screen's passes come in a fixed order), `SMELT_UI_CPU=2` and `SMELT_UI_HINT=2` in blocks of 4 s, off, on, on, off. The job's line says `with-fast=0` or `1`; `hybrid/sources/waycmp.py RUN fast` holds each shape against itself and shows the steps no switch touches: they must come out at 1.0, or the comparison is no good.
+*What it cannot tell:* one way may leave something for the other. A job without FAST or KEEP leaves the slot and the caches as they are for the next with it.
+
+**The vendor's driver on the same page** (iDroid's own line a second, `hybrid/sources/gpushare.py step3k`; Vulkan drew every pass): in the 112 seconds at 90 pictures or more 24.5 render passes and 176 draws a picture, **6.8 ms of the GPU a picture** (90 %: 7.8), 284 us a pass (262 to 311). The clock went from 396 to 1,094 MHz, 640 at the mean. So the GPU has some 1.5 ms left of 8.3 even without us. The figure is the length of the command buffers: one that waits is counted as busy, and passes are not told apart. Our 554 us are of passes of the full size only.
+
+**Why Settings stood still** (139 lines STANDSTILL, all but a few from pass 20,000 on, which is Settings; the longest 104,488 passes without a submit). In the first 20,000 passes, home, 249 were drawn in turns. In the 290,000 after that 34 were:
+- 1,470 turns were given back at once because a source had changed since its copy was kept, 1,137 of them for one and the same texture. iOS draws that picture anew for every frame, so a copy kept from the frame before is always stale. Held: 0.4 ms at the median. *What would help:* the copy recorded in the hand-over's own segment, ahead of the turn's signal (`encode_turn_before` refuses a copy recorded behind the pass; by reading, nothing speaks against the other place).
+- 13,674 passes, almost one for each picture, have 2,210 triangles; the switch allows 1,000. **The bound in iOS's own image** (2026-12-24, about 14:40, the user's word as the coordinator passed it on: "iosun kendi resminde de yükselt"): `SMELT_UI_INTO_TRIANGLES` may be 4,000 for `into`, too; more is asked anew. First a dry run whose DRY lines for passes of 1,000 to 4,000 triangles are EQUAL. Unset it stays 1,000.
+  *What speaks against it, by reading:* nothing new. The turns' jobs have no memory behind a partial render, just as the shadow's have none, so a pass that filled the parameter memory would store to unmapped addresses: a fault or a hang, dry or not. What keeps us from there is the same check in both ways (`uipass::Load::fits`, over 1,000 triangles: at most 912,261 bytes of corners, under half of what is there before it first grows; iOS's largest pass has 621,696). Only the tiles' lists are not in that sum: their bytes for each entry are not known, and 2.2 million tiles in the draws' scissors are the most that came out equal.
+- 12,442 passes waited for a proof by copies, which the two reasons above keep them from.
+
+**Repeated passes** (294 that we drew, all of the full size, most of them at home): 44 % are the last one of their kind again, 47 % one of the last four, and of those the buffers are as long. Of the other 156 some 76 differ by where in a buffer, texture or scissor alone, which a kept job takes; 80 by pipelines or the number of draws. That makes about 73 %, of few passes and only of those that got a turn.
+
+**For `into` 500:** 245 of 245 dry ones and 315 of 315 submits EQUAL, no hole, no fault. The longest hold, 131 ms, was a dry one, which draws each pass twice and compares; less the first of the two the dry holds are 34 ms, against 8.7 in step4d's `into`, at the median. 500 will not come together in Settings.
+
+### Buffers in place, on the phone (hostbuf, 2026-12-24, iOS off, 396 MHz; bars written before)
+
+- **The GPU reads memory of ours that we wrapped right,** 12 of 12 pictures of 139 draws, and as fast: 1,958 and 1,965 us against 1,936 and 1,943 from the job's own memory (1.01).
+- **The CPU's writes must be cleaned:** left out, the first picture was wrong in every one of the 1,100,418 pixels the pass draws: the GPU saw the zeros from before.
+- **Costs:** a wrap of 256 KB 15 us, of 4 MB 156, of 16 MB 755, its end about half; a clean by the CPU's own instruction 3.9 us for 64 KB, 7.6 for 128, 47.5 for 1 MB, by the kernel's call 2.2 to 2.5 times that; a copy into the job's memory 10.9, 21.5 and 166.
+- **Weighed,** since 0.35 lies between the bars of 1/3 and 2/3: step3k says what a pass's buffers hold anew against the same pass before: 58 to 64 KB of 262 to 393 KB at the median for the two common kinds, 26 of 655 and 102 of 524 for two others. Nobody tells us which bytes; to compare them took 184 to 346 us, so all that the pass reads must be cleaned: 393 KB some 20 us against some 65 for the copy. The live lap `copies` is 488 us on a warm thread, eight times what the copying of so many bytes takes here: see "What `copies` is", below. In place takes away only the bytes' part. **Worth it, by hand; the kernel's call is not needed.**
+
+### What `copies` is (by reading, 2026-12-24)
+
+In a turn it holds three things: each buffer of the pass, whole, into memory of its own (`turn::buffers`; no lock, no search); the pass's description, for which every pipeline and draw is cloned; and, until now, **for each picture of iOS's that the pass samples in place, a block of zeros as large as the picture** (`turn::textures`). Nobody read them. A picture of the full size is 5.4 MB, and there was one for each such picture. Android's allocator gives a freed block of that size back and fills it with zeros first, as far as I know it; at some 12 GB/s that would be 450 us a picture. It fits that there were no page faults, and that the lap grew from 505 us (step4d) to 1,188 (step3k, Settings). It is not shown.
+**The description was no small part either** (measured on the Mac, 29 recorded passes, 6 pipelines at the median): each pipeline brought the process's three sampler arrays along by value, 192 KB each, so 1.15 MB a pass, 92 to 95 us of copying there. They are shared since; the pipelines' clones cost 4 us now. A pass of Settings has up to 16 pipelines, 3 MB. That, too, fits what the logs show.
+**Changed:** such a texture has no texels at all now, as the kept copies have had none before. If a job were to take them from its own memory after all, `uipass::image` refuses it for their number; until now it would have drawn zeros. The lap is three now: `buffers`, `textures`, and `copies` for what is left. *Expected on the phone:* `buffers` 50 to 120 us, `textures` under 10, `copies` 20 to 100. (Written before the sampler arrays were found; with them shared `copies` should be under 30.) If the sum stays over 300, the zeros were not it.
+
+**On the phone** (fresh1, 2026-12-24, 172 dry turns with a job, passes far apart; 10 %, median, 90 %): `buffers` 160, **307**, 501 us; `textures` 4, 18, 84; `copies` 17, 52, 2,117. Together some 380 against step3k's 1,188 (not the same passes), so the zeros and the sampler arrays were the larger part. `buffers` is three to six times what I expected. Hostbuf copied 393 KB in 65 us, warm and into memory that was there; here each buffer goes into fresh memory, whose page faults are my guess. The 2 ms of `copies` at 90 % are not explained.
+
+### Buffers in place, before the code (2026-12-24)
+
+By the rule set beforehand (not worth it under 60 us) it is worth building. *Expected,* on a thread as cold as fresh1's: `buffers` under 60 us (the clean by hand, reading the indices); `build` some 100 less and `write` some 150 less, for the same bytes are copied once more into the job and once more into the slot. 450 to 500 us a pass in all. **Dead** if the three together save less than 200.
+
+**What is read today, and what in place reads** (by reading, 2026-12-24; I had it wrong at first). iOS's buffers lie in pages that iDroid shares with iOS. The driver refuses to import them (51 of 51 in vtimes1), so iDroid keeps a copy of each block in memory of Vulkan's, brings it up to date at each commit (38 ms a second, 0.2 ms a commit) and writes back what the GPU changed when the command buffer has completed. `RecBuffer::bytes` reads that COPY. It is of the type that `M2V_SHARED_COHERENT` decides on: with iDroid's default it is uncached, so 0 is needed as long as we read it.
+In place means iOS's own pages, a shared mapping of a file, as in hostbuf. So (1) they are not cleaned by anybody but us; (2) what the GPU wrote is not there before the command buffer has completed: in place only where iDroid said at the commit that nothing under way writes a buffer; (3) the pages stay mapped as long as the hook's buffer object is held, and iOS's release of them waits: a slot lets go after two seconds.
+
+### The making at the commit: `SMELT_UI_EARLY=1` (2026-12-24, written before it was measured)
+
+Needs iDroid's word at the commit (`offload::set_committed`, the agent aac's diff C; cargo feature `commit`). A job into iOS's own image, dry or not, is made as soon as its command buffer was committed and the word was "final"; only then our thread waits for Vulkan to come to the turn, takes the pictures, and asks once more right before the kick, as before. Word "not final", or none in 100 ms: as before. Only where every picture of the pass lies in shared memory: where a copy the turn brings will lie is known to us only once it is there (iDroid knows it earlier; a later step).
+One pass at a time, as today: our thread takes the next one when this one is over. So it shortens each hold, and starts no second job.
+*Expected* from fresh1's medians: what goes out of the hold is `buffers` 307, `textures` and `copies` 70, `prepare` and `build` with the check some 800: **1.1 to 1.2 ms of each hold on a cold thread, about half of that on a warm one.** The lead there is to use: `comes` was 3.5 ms at the median, 0.65 at 10 %; the part of it before the commit I do not know. **Dead** if the hold shrinks by less than 0.4 ms at the median, of the same shapes in one run.
+
+**The first runs of KEEP, EARLY and RINGS** (bar frozen 2026-12-25, `$PVRSP/hybrid/sources/cpu12/BAR.txt`). KEEP alone first, by copies: a proof makes its job anew right after the patch, so each has both times. Then KEEP on, with EARLY and RINGS each turned about inside the run (`=2`, blocks of 4 s, one block out of step). The measure is not `cpu-us` a turn: in dry turns that is 50 to 85 ms, nearly all of it the test's compares. EARLY is judged by what Vulkan waited before our first submit: the hook's `held` less our `asked-to-end-us`; in fresh2 that was 1,531 us at the median. (`asked-after-us` looks like it and is not: for a job made ahead it is 0 by construction.) Two runs with nothing changed differ by 0.77 to 1.23, so nothing is compared between runs.
+
+### What a job costs in front of its 3D, and what its 3D costs (from logs, 2026-12-24)
+
+- **Alone,** some 350 us go from the kick's return to the TA's end, whatever the pass. **In a row** they go beside the 3D of the one before: in vkw3 the TAs of four jobs kicked together ended within 16 us of each other, the 3Ds 430 to 490 us apart.
+- **The 3D goes by the tiles that are written, not by the target's size as such.** A full-size target, loaded, with no triangle in it: 43 us (hostbuf's `zeros`). Turns that load and change little: 48 us at 10 %. But a job that CLEARS the full-size target for a pass of under 1/256 of it: 273 us at 10 %, 600 at the median (587 jobs), as much as one of 1/16. In a shadow run every small pass that clears pays that; in iOS's own image it would clear its own few tiles. The package `sizes` measures those.
+
+- **The vendor's small passes** (vtimes1, 2026-12-24, `hybrid/sources/chains.py`; 2,303 command buffers with a time for each pass). A small pass costs 226 to 254 us in a row of two to eight, whatever its size: 256 for 8x9, 268 for 64x28, 168 for 512x224. In a command buffer the passes lie end to end (the whole is 1.16 times their sum), so this is time that goes by, and nearly none of it is pixels. The same 8x9 took 12 us at the least, 64 at 10 %, 256 at the median; the clock explains a factor of 2.8 at most (396 to 1,094 MHz), so part of it is waiting: how much, these figures do not say. At 90 pictures a second and more: 24.5 passes, 7.11 ms of the GPU a picture, 292 us a pass.
+
+**`sizes` ran** (2026-12-24 14:43, iOS off, 396 MHz throughout, 108 submits, every picture right). A job in a row, each in an address space of its own, medians: 8x9 FULL **395 us** (270 to 450 expected), 8x9 CUT **185** (30 to 100 expected), 224x112 CUT **324** (40 to 130 expected). CUT over FULL 0.47: what is cleared and stored is what a small pass pays for in a shadow run, some 210 us for 1,375 tiles. **My expectation for the cut jobs was wrong:** I had taken the 3D alone, 43 us, for the price in a row.
+- **There is a floor of some 150 us a job.** 8x9 is one tile. What it is made of is not measured. (hostbuf's 43 us from a TA's end to its 3D's say nothing here: each of those jobs was waited for, so what lies between two hides in front of the TA; pointed out by the agent for the GPU's time.) Against the change of address space speaks that the vendor, in ONE address space, pays about as much: 64 us for 8x9 at 10 % and 256 at the median, at clocks up to 2.8 times ours.
+- **224x112 costs 139 us more, and that is not its tiles:** 28 tiles against one, when 1,375 cost 210. Its pixels do: 25,088 of a blur, some 5.5 ns each.
+- The single distances jump (2 to 515 us): two ends often come in one go. A row's sum over five is steadier: 152 to 226 us for 8x9 CUT.
+
+**For the landing** (the bar was: up to 130 a pass it saves, at 240 nothing): a chain of six levels costs us 185 to 324 a pass, 1.1 to 1.9 ms, against the vendor's 1.4 and our 2.4 into the full size. So by the GPU's time the cut landing is worth it against our own full-size one, and no gain against the vendor. A gain needs the floor to go.
+
+**What the floor is not** (vkrows, the vendor's driver alone, 396 MHz, by the agent for the GPU's time): the address space. His 8x9 pass in a row costs 62 us in six submits, 99 with a fence each, and from two devices in turn no more. So no second set of places is built. But his rows waited behind a long pass, and `sizes` began on an idle GPU.
+**`plug` settled it** (2026-12-24, iOS off, 396 MHz, 81 submits, every picture right; eight rows counted): behind a long job of ours the same cut 8x9 job costs **58 us** (43 to 68) from the long job's end, 62 from the first of the six to the last, against the vendor's 81 and 96. Alone, on an idle GPU, 249. The 58 rest on the long job's end stamp, which may be late: its 3D took 1,640 us here and 1,310 alone in hostbuf. If all of that extra is the six small jobs', ours cost 108 (77 to 200); so 58 to 108, not surely 58 (`hybrid/sources/gputime/pluglate.py`, by the agent for the GPU's time). By the bar set before, **"our job is dearer than his" is withdrawn**, the 176 of `sizes` were the start on an idle GPU, and no figure of `sizes` is the price of a job in a busy queue. What a chain of six costs cut is open again, for its larger levels were not measured so.
+**What follows:** what costs us is not the job but the gap between two: every pass that begins on an idle GPU pays some 200 us and more. A row kicked together does not. The package `row` asks how much that is for a row shaped like Settings' own.
+
+**A wait for the pixels alone** (the same agent's find, 12 kicks of the vendor's in vkrows): where a submit waits at the pixel stages, the fence goes into the kick's `hCheckFence` of the 3D (+180) and the TA's (+176) stays -1; where it waits at every stage both are set. Ours always holds back the TA (`RenderContext::kick_after`), so a job that samples the picture before it cannot do its geometry meanwhile. Only right where the vertex stage reads nothing of the earlier job. Not written; which fence the vendor passes there (I take it for the end of the submit before) the captures do not show.
+
+### Memory behind a partial render: `SMELT_UI_SPILL=1` (2026-12-24, asked for by the coordinator, not on the phone)
+
+The session's jobs named an address with nothing behind it. With the switch each slot makes the vendor's buffer when it is made (its own: an address space of one connection is not another's): 32 MiB of addresses, which the kernel backs only when the firmware asks, three calls to the kernel, once. A job differs in two words of the 3D command, its image state and its store program; its kick hands the buffer over. For every pass into BGRA8 of 780x1740 or 832x1792; the vendor does it with a depth buffer (capui2 `d_780x1740`, `d_832x1792`) and without a draw (capempty `e_780x1740`), too. A job that names this memory is refused on any other path (`kickopts::homeless`).
+**What nothing shows yet:** no job of ours with this buffer has drawn. The kick series of 2026-12-23 was dropped with it as without (the scissors' table was the reason), and what drew with one were the vendor's own jobs. So first with iOS off: recorded passes of ours, clearing and loading, EQUAL. And no partial render was ever seen, so no bound rests on it: 4,000 triangles stand on `Load::fits` alone.
+`uireplay::cut` refuses jobs dumped with the switch on: it looks for the old address in the store program.
+
+### vkl5, and an end to the gauge
+
+vkl5 was NOT QUIET in the dark too, and again the gauge is at fault: since it counts from before the call, the call's own time is in it (median 1,958 us, 751 before), and its bar of 2,550 lies a mere 600 above the median. It is given up. Its 66 of 2,614 passes over 5 ms (2.5 %) have the call's own time in them and prove nothing about the GPU. **That a job of ours can break the limit of 5 ms with nothing wrong in it** rests on others: lodpic's second job, 5,968 us in the light of the lock screen, and the same job right and in time in the dark; and vkl4, where passes of Vulkan's took up to 10.4 ms from the call's return while that screen was lit, and none over 2.7 in the dark. **What it was for:** (b), whether Vulkan's queue bears to stand, the turns have shown at length: in step3k it stood 1,752 times, up to 131 ms, in turn3 300 ms, without a fault. It waits there for an event the CPU sets, not for a fence of our kernel's; with that it stood 0.8 ms in vkw3, in the right order. Longer than our limit of 5 ms it would wait for a fence of ours only after a hang; how Vulkan takes that is not shown and is part of step A's worst case. (a), whether our kick waits for Vulkan's fence, only step B needs.
+
+### A run on the locked phone waits for the dark
+
+The run's own preparation wakes the phone, and the GPU then draws the lock screen for some ten seconds. vkl4's list (2026-12-24): 88 passes of Vulkan's held up for 2.7 to 10.4 ms in the first 5.3 s, none of 2,767 in the 24 s after, all at 396 MHz. lodpic, sent in the light: 3D 4.3 and 5.7 ms behind the TA. lodpic2, the same program in the dark: 0.58 and 0.39 ms, but the kick call itself 5.6 and 3.3 ms, for the GPU slept. So: **every run of ours on a locked phone goes through `hybrid/sources/dark.sh` right before its first submit**; it presses no key. What is timed in the dark needs a submit before it that wakes the GPU.

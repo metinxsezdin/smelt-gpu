@@ -710,7 +710,7 @@ fn put(programs: &mut Programs, made: &mut Pipe, found: &[Candidate], most: u32)
 /// Why draw `d` is not for our program `o`: a number out of its range, a buffer it does not have, more instances or vertices than its page. The same questions [`page`], [`buffers`] and [`fill`]
 /// ask, before the pass is built. A draw whose indices lie past their buffer fits nobody: it is refused as before.
 fn misfit(p: &Pipe, o: &Placed, d: &Draw, ui: &Ui) -> Option<String> {
-    let last = crate::uipass::last_vertex(d, &ui.buffers).ok()?;
+    let last = crate::uipass::last_vertex(d, &ui.buffers, &crate::uipass::Outside::default()).ok()?;
     let all = || -> Result<(), String> {
         o.data.words(d, ui)?;
         if let Fetch::Table { record, .. } = &o.fetch { records(record, d, ui)?; }
@@ -943,25 +943,37 @@ pub(crate) mod tests {
         true
     }
 
-    /// Every dumped pass with `fixed_vert_lph_spc` in it, by name, each pass once.
-    fn passes() -> Vec<String> {
-        let Ok(sp) = std::env::var("PVRSP") else { return vec![] };
-        let out = std::path::PathBuf::from(sp).join("hybrid/shadow1/out");
-        let list = |d: std::path::PathBuf| { let mut v: Vec<_> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap()).collect(); v.sort(); v };
-        // `VERT_DUMP`: only the dumps with this in their name.
-        let only = std::env::var("VERT_DUMP").ok();
-        let (mut names, mut seen) = (vec![], BTreeSet::new());
-        for run in list(out.clone()) {
-            for p in list(out.join(&run).join("smelt-ui")) {
-                let name = format!("{run}/smelt-ui/{p}");
-                if only.as_ref().is_some_and(|o| !name.contains(o.as_str())) { continue }
-                let Ok(t) = std::fs::read_to_string(out.join(&name).join("pass.txt")) else { continue };
-                if !t.contains("vertex: RecFn") || !["fixed_vert_lph_spc", "displayPresentVertex"].iter().any(|n| t.contains(&format!("name: \"{n}\""))) || !out.join(&name).join("tri_va.bin").exists() { continue }
+    /// The dumped passes with `fixed_vert_lph_spc` in them, by name, each pass once: those listed in `tests/recorded-dumps.txt`, or with `SMELT_DUMPS=all` every one there is.
+    fn passes() -> &'static [String] {
+        static ALL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        ALL.get_or_init(|| {
+            use crate::testdumps;
+            let Some(out) = testdumps::out() else { return vec![] };
+            let list = testdumps::listed("vert", &out);
+            // `VERT_DUMP`: only the dumps with this in their name.
+            let only = std::env::var("VERT_DUMP").ok();
+            let (mut names, mut new, mut seen) = (vec![], vec![], BTreeSet::new());
+            // The listed first: what is a copy of one of them is not new.
+            for (name, is_listed) in list.iter().map(|n| (n.clone(), true)).chain(testdumps::on_disk(&out).into_iter().filter(|n| !list.contains(n)).map(|n| (n, false))) {
+                let t = std::fs::read_to_string(out.join(&name).join("pass.txt")).unwrap_or_default();
+                let ours = t.contains("vertex: RecFn") && ["fixed_vert_lph_spc", "displayPresentVertex"].iter().any(|n| t.contains(&format!("name: \"{n}\""))) && out.join(&name).join("tri_va.bin").exists();
                 // `last` is a copy of another dump.
-                if seen.insert(t[t.find("pipelines ").unwrap_or(0)..].to_string()) { names.push(name) }
+                let once = ours && seen.insert(t[t.find("pipelines ").unwrap_or(0)..].to_string());
+                assert!(once || !is_listed, "{name}: listed, and it is no pass with these functions, or a copy of another");
+                if !once { continue }
+                if !is_listed { new.push(name.clone()) }
+                if (is_listed || testdumps::whole()) && only.as_ref().is_none_or(|o| name.contains(o.as_str())) { names.push(name) }
             }
-        }
-        names
+            testdumps::not_listed("vert", &new);
+            names
+        })
+    }
+
+    /// The first recording with path blit that can be made again. None: there are no recordings or no library, or `VERT_DUMP` leaves this one out.
+    fn with_path_blit() -> Option<String> {
+        let found = passes().iter().find(|n| dumped(n).is_some_and(|p| p.recs.iter().any(|r| r.vertex.name == "path_blit_vert_lph")) && two(n, None, "7").is_some()).cloned();
+        assert!(found.is_some() || crate::testdumps::out().is_none() || vert("7").is_none() || std::env::var_os("VERT_DUMP").is_some(), "no recording with path blit that can be made again");
+        found
     }
 
     /// The strides of the buffers a fetch of our own has, in their order, by its kind: masks or a table by vertices, what follows by instances or vertices. Said here once more, not asked of [`buffers`].
@@ -1070,46 +1082,168 @@ pub(crate) mod tests {
         }
     }
 
+    /// What [`walk`] found in the recordings: for [`recorded_passes_with_our_vertex_programs`] the first five, for [`no_changed_bit_passes`] the forms, the rest for
+    /// [`the_session_with_our_programs`].
+    #[derive(Default)]
+    struct Found {
+        count: BTreeMap<(String, String), usize>,
+        /// How many draws, and the first: the recording's number and the text.
+        kinds: BTreeMap<(String, Vec<u32>), (usize, usize, String)>,
+        passes_ours: usize,
+        n: usize,
+        skipped: usize,
+        /// Each form of our program, without and with our fragment programs beside it: the first recording that has it, and the draw there.
+        forms: BTreeMap<(Vec<u32>, Option<&'static str>), (usize, usize)>,
+        jobs: usize,
+        both: usize,
+        /// The recordings, jobs and draws with both programs ours each thread's session had.
+        shares: Vec<[usize; 3]>,
+        /// The recordings that failed in the first test and in the last, and with what.
+        failed: [Vec<(usize, String)>; 2],
+    }
+
+    /// The session of [`the_session_with_our_programs`].
+    struct Rounds { k: crate::iosgpu::ReplayKicker, w: Arc<std::sync::Mutex<crate::uisession::tests::World>>, maker: crate::uisession::TestMaker, base: crate::iosgpu::IosBase, times: BTreeMap<&'static str, Vec<u64>> }
+
+    impl Rounds {
+        fn new() -> Option<Rounds> {
+            let (dir, base) = crate::uipass::tests::base()?;
+            let (k, w) = crate::uisession::tests::kicker(&dir, &base);
+            let maker = crate::uisession::TestMaker::new(&base);
+            k.exec.ui_rest(maker.rest.clone());
+            assert_eq!(k.exec.ui_slots(), 3);
+            Some(Rounds { k, w, maker, base, times: BTreeMap::new() })
+        }
+
+        /// The rounds of recording `i`: how many jobs.
+        fn round(&mut self, i: usize, name: &str, t: &Two) -> usize {
+            let (k, w, maker, base, times) = (&self.k, &self.w, &mut self.maker, &self.base, &mut self.times);
+            let mut jobs = 0;
+            let mut half = t.ui.clone();
+            half.draws.truncate(half.draws.len().div_ceil(2));
+            // Another matrix in every draw of ours.
+            let mut moved = t.ui.clone();
+            for d in &t.ui.draws {
+                if let Some(o) = &t.ui.pipes[d.pipe].vert {
+                    let b = o.data.block.iter().filter_map(|b| match b { BlockWord::F32 { binding, .. } => Some(*binding), _ => None }).min();
+                    // `displayPresentVertex` has no constants to move.
+                    let Some(b) = b else { continue };
+                    let b = d.buffers[&(Stage::Vertex, b)];
+                    let bytes = &mut Arc::make_mut(&mut moved.buffers[b.buffer])[b.offset as usize..][..64];
+                    bytes[48] ^= 1 + i as u8 % 7;
+                }
+            }
+            let cleared = Ui { load: false, ..t.ui.clone() };
+            for ui in [&t.ui, &t.ui, &moved, &half, &cleared, &t.ui] {
+                crate::uisession::tests::slim_is_whole(name, (k, w), maker, base, &t.pipes, ui, &reload(), times);
+                jobs += 1;
+            }
+            jobs
+        }
+    }
+
+    /// `f`, and what it panicked with if it did: the other recordings are looked at all the same, and each test says its own.
+    fn caught(f: impl FnOnce()) -> Option<String> {
+        let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err()?;
+        Some(e.downcast_ref::<String>().cloned().or(e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "a panic without words".into()))
+    }
+
+    /// Every recording's jobs, built once for the three tests that take them all: they were two thirds of these tests' time. Three threads, for three of the harness's four wait here
+    /// meanwhile. Each takes every third recording, always the same ones, and has a session of its own: nothing found depends on which was faster.
+    fn walk() -> &'static Found {
+        static ALL: std::sync::OnceLock<Found> = std::sync::OnceLock::new();
+        const THREADS: usize = 3;
+        ALL.get_or_init(|| {
+            let passes = passes();
+            let some = |mine: usize| {
+                let (mut f, mut rounds, mut rounds_of) = (Found::default(), None, 0);
+                for (i, name) in passes.iter().enumerate().skip(mine).step_by(THREADS) {
+                    for own in [None, Some("4")] {
+                        let mut t = None;
+                        // What `two` itself does not forgive is a failure of both tests.
+                        if let Some(e) = caught(|| t = two(name, own, "7")) { f.failed.iter_mut().for_each(|v| v.push((i, format!("{name}: {e}")))); continue }
+                        let Some(t) = t else { f.skipped += 1; continue };
+                        if let Some(e) = caught(|| f.compare(i, name, own, &t)) { f.failed[0].push((i, e)) }
+                        if own.is_none() || draws(&t.ui) == 0 || crate::uipass::target_for(t.ui.width, t.ui.height) != crate::uipass::TARGET { continue }
+                        rounds_of += 1;
+                        f.both += t.ui.draws.iter().filter(|d| t.ui.pipes[d.pipe].vert.is_some() && t.ui.pipes[d.pipe].own.is_some()).count();
+                        if let Some(e) = caught(|| f.jobs += rounds.get_or_insert_with(|| Rounds::new().unwrap()).round(i, name, &t)) {
+                            f.failed[1].push((i, format!("{name}: {e}")));
+                            // What it left behind is nobody's to go on from, nor to take down: its fake GPU is locked for good, and a panic there would end all tests.
+                            std::mem::forget(rounds.take());
+                        }
+                    }
+                }
+                f.shares.push([rounds_of, f.jobs, f.both]);
+                f
+            };
+            let all: Vec<Found> = std::thread::scope(|s| (0..THREADS).map(|n| { let some = &some; s.spawn(move || some(n)) }).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect());
+            let mut f = Found::default();
+            for g in all {
+                (f.passes_ours, f.n, f.skipped, f.jobs, f.both) = (f.passes_ours + g.passes_ours, f.n + g.n, f.skipped + g.skipped, f.jobs + g.jobs, f.both + g.both);
+                f.shares.extend(g.shares);
+                for (k, n) in g.count { *f.count.entry(k).or_default() += n }
+                for (k, (n, i, first)) in g.kinds { let e = f.kinds.entry(k).or_insert((0, i, first.clone())); e.0 += n; if i < e.1 { (e.1, e.2) = (i, first) } }
+                for (k, at) in g.forms { f.forms.entry(k).and_modify(|x| *x = at.min(*x)).or_insert(at); }
+                for (all, mine) in f.failed.iter_mut().zip(g.failed) { all.extend(mine) }
+            }
+            f.failed.iter_mut().for_each(|v| v.sort());
+            f
+        })
+    }
+
+    impl Found {
+        fn compare(&mut self, i: usize, name: &str, own: Option<&'static str>, t: &Two) {
+            // Before anything can fail: a form is looked at whatever else is wrong with its recording.
+            for (k, d) in t.ui.draws.iter().enumerate() {
+                if let Some(o) = &t.ui.pipes[d.pipe].vert { self.forms.entry((o.program.1.clone(), own)).or_insert((i, k)); }
+            }
+            t.run(&t.ours, &t.ui).unwrap_or_else(|e| panic!("{name}: {e}"));
+            t.same_but_for_ours(name);
+            for (k, d) in t.ui.draws.iter().enumerate() {
+                if let Some(o) = t.ui.pipes[d.pipe].vert.as_ref().filter(|o| o.code.is_some()) { self.kinds.entry((t.p.recs[d.pipe].vertex.name.clone(), strides(&o.fetch))).or_insert((0, i, format!("{name} draw {k}"))).0 += 1 }
+            }
+            self.n += 1;
+            self.passes_ours += (draws(&t.ui) == t.ui.draws.len()) as usize;
+            for d in &t.ui.draws {
+                let p = &t.ui.pipes[d.pipe];
+                let v = &t.p.recs[d.pipe].vertex;
+                let on: Vec<u32> = v.constants.iter().filter(|c| c.2.iter().any(|&b| b != 0)).map(|c| c.0).collect();
+                let what = match &p.vert { Some(o) => format!("OURS, {} words, {} outputs", o.program.1.len(), o.outputs >> 24), None => "the vendor's".into() };
+                *self.count.entry((format!("{}{on:?}{}", v.name, if own.is_some() { " with SMELT_UI_OWN=4" } else { "" }), what)).or_default() += 1;
+            }
+            assert_eq!(draws(&t.vendors), 0);
+        }
+    }
+
+    fn none_failed(v: &[(usize, String)]) {
+        assert!(v.is_empty(), "{} recordings failed:\n{}", v.len(), v.iter().map(|x| x.1.as_str()).collect::<Vec<_>>().join("\n"));
+    }
+
     /// All of iOS's dumped passes with that vertex function, at level 3, alone and next to our fragment programs: which draws are ours, by the function's
     /// constants, and that the jobs differ in our words alone.
     #[test]
     fn recorded_passes_with_our_vertex_programs() {
-        let mut count = BTreeMap::<(String, String), usize>::new();
-        let mut kinds = BTreeMap::<(String, Vec<u32>), (usize, String)>::new();
-        let (mut passes_ours, mut n, mut skipped) = (0, 0, 0);
-        for name in passes() {
-            for own in [None, Some("4")] {
-                let Some(t) = two(&name, own, "7") else { skipped += 1; continue };
-                t.run(&t.ours, &t.ui).unwrap_or_else(|e| panic!("{name}: {e}"));
-                t.same_but_for_ours(&name);
-                for (k, d) in t.ui.draws.iter().enumerate() {
-                    if let Some(o) = t.ui.pipes[d.pipe].vert.as_ref().filter(|o| o.code.is_some()) { kinds.entry((t.p.recs[d.pipe].vertex.name.clone(), strides(&o.fetch))).or_insert((0, format!("{name} draw {k}"))).0 += 1 }
-                }
-                n += 1;
-                passes_ours += (draws(&t.ui) == t.ui.draws.len()) as usize;
-                for d in &t.ui.draws {
-                    let p = &t.ui.pipes[d.pipe];
-                    let v = &t.p.recs[d.pipe].vertex;
-                    let on: Vec<u32> = v.constants.iter().filter(|c| c.2.iter().any(|&b| b != 0)).map(|c| c.0).collect();
-                    let what = match &p.vert { Some(o) => format!("OURS, {} words, {} outputs", o.program.1.len(), o.outputs >> 24), None => "the vendor's".into() };
-                    *count.entry((format!("{}{on:?}{}", v.name, if own.is_some() { " with SMELT_UI_OWN=4" } else { "" }), what)).or_default() += 1;
-                }
-                assert_eq!(draws(&t.vendors), 0);
-            }
-        }
-        for ((f, w), n) in &count { println!("VERT {n} draws {f}: {w}") }
-        for ((f, s), (n, first)) in &kinds { println!("VERT fetch of our own: {f}: strides {s:?}: {n} draws, the first {first}") }
-        println!("VERT {n} jobs, {passes_ours} of them with our vertex program in every draw; {skipped} not made again");
+        let f = walk();
+        for ((f, w), n) in &f.count { println!("VERT {n} draws {f}: {w}") }
+        for ((f, s), (n, _, first)) in &f.kinds { println!("VERT fetch of our own: {f}: strides {s:?}: {n} draws, the first {first}") }
+        println!("VERT {} jobs, {} of them with our vertex program in every draw; {} not made again", f.n, f.passes_ours, f.skipped);
+        none_failed(&f.failed[0]);
     }
 
     /// One pass of each form: every changed bit of our words, and of the words of the stream, state, PDS data and constants that hold them, is refused.
     #[test]
     fn no_changed_bit_passes() {
-        let mut forms = BTreeSet::new();
-        for name in passes() {
-            for own in [None, Some("4")] {
-                let Some(t) = two(&name, own, "7") else { continue };
-                let Some(k) = (0..t.ui.draws.len()).find(|&k| t.ui.pipes[t.ui.draws[k].pipe].vert.as_ref().is_some_and(|o| forms.insert((o.program.1.clone(), own)))) else { continue };
+        let forms = &walk().forms;
+        // The recordings that have a form first, made again: a few of them all.
+        let mut by = BTreeMap::<(usize, Option<&str>), Vec<usize>>::new();
+        for ((_, own), (i, k)) in forms { by.entry((*i, *own)).or_default().push(*k) }
+        // One recording has nothing to do with another: three at a time, whichever thread is free. Alone, this test was the end of the suite that all others waited for.
+        let (by, next, failed) = (by.into_iter().collect::<Vec<_>>(), std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new(Vec::new()));
+        let one = |i: usize, own: Option<&str>, draws: &[usize]| {
+            let name = &passes()[i];
+            let t = two(name, own, "7").unwrap();
+            for &k in draws {
                 let pipe = &t.ui.pipes[t.ui.draws[k].pipe];
                 let o = pipe.vert.as_ref().unwrap();
                 let mut places: BTreeSet<u64> = [&o.program, &o.shared].into_iter().chain(&o.code).flat_map(|(a, w)| (0..w.len()).map(move |i| a + 4 * i as u64)).collect();
@@ -1162,7 +1296,12 @@ pub(crate) mod tests {
                 ui.draws[k].pipe = i;
                 assert!(check(&|a, n| rd(&t.ours, a, n), &back, &ui).unwrap_err().contains("another pipeline"));
             }
-        }
+        };
+        let some = || while let Some(((i, own), draws)) = by.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            if let Some(e) = caught(|| one(*i, *own, draws)) { failed.lock().unwrap().push((*i, format!("{}: {e}", passes()[*i]))) }
+        };
+        std::thread::scope(|s| for _ in 0..3 { s.spawn(some); });
+        none_failed(&failed.into_inner().unwrap());
         assert!(vert("3").is_none() || forms.len() >= 4, "{} forms", forms.len());
     }
 
@@ -1170,39 +1309,14 @@ pub(crate) mod tests {
     /// whole job word for word, in the slot when it is kicked too; other constants, fewer draws and other pipelines leave nothing of the last ones.
     #[test]
     fn the_session_with_our_programs() {
-        let Some((dir, base)) = crate::uipass::tests::base() else { return println!("SKIP: no pm4") };
-        let (k, w) = crate::uisession::tests::kicker(&dir, &base);
-        let mut maker = crate::uisession::TestMaker::new(&base);
-        k.exec.ui_rest(maker.rest.clone());
-        assert_eq!(k.exec.ui_slots(), 3);
-        let (mut jobs, mut both, mut times) = (0, 0, BTreeMap::new());
-        for (i, name) in passes().iter().enumerate() {
-            let Some(t) = two(name, Some("4"), "7") else { continue };
-            if draws(&t.ui) == 0 || crate::uipass::target_for(t.ui.width, t.ui.height) != crate::uipass::TARGET { continue }
-            both += t.ui.draws.iter().filter(|d| t.ui.pipes[d.pipe].vert.is_some() && t.ui.pipes[d.pipe].own.is_some()).count();
-            let mut half = t.ui.clone();
-            half.draws.truncate(half.draws.len().div_ceil(2));
-            // Another matrix in every draw of ours.
-            let mut moved = t.ui.clone();
-            for d in &t.ui.draws {
-                if let Some(o) = &t.ui.pipes[d.pipe].vert {
-                    let b = o.data.block.iter().filter_map(|b| match b { BlockWord::F32 { binding, .. } => Some(*binding), _ => None }).min();
-                    // `displayPresentVertex` has no constants to move.
-                    let Some(b) = b else { continue };
-                    let b = d.buffers[&(Stage::Vertex, b)];
-                    let bytes = &mut Arc::make_mut(&mut moved.buffers[b.buffer])[b.offset as usize..][..64];
-                    bytes[48] ^= 1 + i as u8 % 7;
-                }
-            }
-            let cleared = Ui { load: false, ..t.ui.clone() };
-            for ui in [&t.ui, &t.ui, &moved, &half, &cleared, &t.ui] {
-                crate::uisession::tests::slim_is_whole(name, (&k, &w), &mut maker, &base, &t.pipes, ui, &reload(), &mut times);
-                jobs += 1;
-            }
-        }
-        println!("VERT session: {jobs} jobs, {both} draws a round with both programs ours, each the whole job word for word");
-        assert!(vert("3").is_none() || jobs > 0 && both > 0);
-        drop(k);
+        if crate::uipass::tests::base().is_none() { return println!("SKIP: no pm4") }
+        let f = walk();
+        println!("VERT session: {} jobs, {} draws a round with both programs ours, each the whole job word for word", f.jobs, f.both);
+        for (n, [passes, jobs, both]) in f.shares.iter().enumerate() { println!("VERT session {n}: {passes} recordings, {jobs} jobs, {both} draws a round with both programs ours") }
+        none_failed(&f.failed[1]);
+        assert!(vert("3").is_none() || f.jobs > 0 && f.both > 0);
+        // Each session, not their sum; `VERT_DUMP` may leave one without a recording.
+        assert!(vert("3").is_none() || std::env::var_os("VERT_DUMP").is_some() || f.shares.iter().all(|s| s[1] > 0 && s[2] > 0), "a session had nothing to do: {:?}", f.shares);
     }
 
     /// A pipeline that is dropped gives back the room of our programs too.
@@ -1330,7 +1444,7 @@ pub(crate) mod tests {
     fn tables_and_records_become_jobs() {
         const HASH: &str = "88b0364afbfa19ed4fd0abf59b4b489448a1ff698b93001b45b2c57b74aece84";
         let Some(dir) = std::env::var("PVRSP").ok().map(|p| p + "/hybrid/vert/air").filter(|d| std::path::Path::new(d).join(HASH).exists()) else { return println!("SKIP: no folder with the library") };
-        let Some(name) = passes().into_iter().find(|n| dumped(n).is_some_and(|p| p.recs.iter().any(|r| r.vertex.name == "path_blit_vert_lph")) && two(n, None, "7").is_some()) else { return println!("SKIP: no recording with path blit") };
+        let Some(name) = with_path_blit() else { return println!("SKIP: no recording with path blit") };
         let mut v = read(Some("7"), Some(&dir)).unwrap().unwrap();
         for (function, varyings, instances) in [("plane__vertex", 0, 1), ("mask__vertex", 3, 5)] {
             let p = dumped(&name).unwrap();
@@ -1392,7 +1506,7 @@ pub(crate) mod tests {
     /// writes as much as theirs: built, read back and checked as any job, and refused when a parameter, a record's place or the number of instances is another.
     #[test]
     fn path_shapes_become_jobs() {
-        let Some(name) = passes().into_iter().find(|n| dumped(n).is_some_and(|p| p.recs.iter().any(|r| r.vertex.name == "path_blit_vert_lph")) && two(n, None, "7").is_some()) else { return println!("SKIP: no recording with path blit") };
+        let Some(name) = with_path_blit() else { return println!("SKIP: no recording with path blit") };
         let Some(mut v) = vert("5") else { return println!("SKIP: no library folder") };
         // The state words are those of iOS's live pipelines (set2).
         for (function, word, varyings, instances) in [("path_blit_vert_lph", 0x400, 4, 2), ("path_rect_vert_lph", 3, 3, 3), ("path_cubic_vert_1_lph", 6, 6, 40), ("path_cubic_vert_1_lph", 6, 6, 1)] {

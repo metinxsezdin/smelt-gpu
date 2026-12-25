@@ -42,6 +42,34 @@ fn wrap_host_packets_and_cleanup() {
     unsafe { std::alloc::dealloc(host, layout) };
 }
 
+/// Memory of iOS's: made as every wrap, mapped without the GPU's right to write, and nothing else changed.
+#[test]
+fn wrap_host_to_read_maps_without_the_right_to_write() {
+    let rec = Recorder::new(false);
+    let log = rec.packets.clone();
+    let dev = Device::connect(Box::new(rec)).unwrap();
+    let layout = std::alloc::Layout::from_size_align(0x2000, 0x1000).unwrap();
+    let host = unsafe { std::alloc::alloc_zeroed(layout) };
+    {
+        let mem = MemContext::new(&dev).unwrap();
+        mem.open_heap(1).unwrap();
+        let start = log.borrow().len();
+        let place = || Place::Heap { index: 1, align: 0x1000 };
+        // SAFETY: `host` is our own page-aligned allocation, freed only after the device is closed; no GPU job runs.
+        let (a, b) = unsafe { (mem.wrap_host(place(), host, 0x2000, 0x1833).unwrap(), mem.wrap_host_to_read(place(), host, 0x2000, 0x1833).unwrap()) };
+        let p = log.borrow()[start..].to_vec();
+        assert_eq!(p.iter().map(|p| (p.group, p.func)).collect::<Vec<_>>(), [(22, 0), (6, 16), (22, 0), (6, 16)]);
+        assert_eq!(p[0].input, p[2].input, "the memory is made alike");
+        assert_eq!((u64_at(&p[1].input, 8), u64_at(&p[3].input, 8)), (0x1833, 0x1831), "the map's flags");
+        assert_eq!((u64_at(&p[3].input, 0), u64_at(&p[3].input, 32)), (b.va(), b.pmr()));
+        assert_ne!(a.va(), b.va());
+        // SAFETY: refused before any use.
+        assert!(matches!(unsafe { mem.wrap_host_to_read(place(), 0x1234 as *mut u8, 0x1000, RW) }, Err(Error::Input(_))));
+    }
+    dev.close().unwrap();
+    unsafe { std::alloc::dealloc(host, layout) };
+}
+
 #[test]
 fn wrap_host_refuses_unaligned_without_a_call() {
     let rec = Recorder::new(false);

@@ -108,15 +108,27 @@ pub fn crowded(d: &smelt_cmd::Desc, d3: &[u32], rd: &dyn Fn(u64, usize) -> Optio
     (n > room).then(|| format!("refused: ui-scissors: {n} changes of the scissor, a table for {room}"))
 }
 
-/// Ends a job's table of scissors where the vendor would, in its 3D command; the address is for `Layout::geom_b`, of which the TA command is built.
-pub fn table(s: &mut smelt_cmd::snap::Snapshot) -> Result<u64, String> {
-    let end = scissors_end(changes(s)?)?;
+/// Where a job's table of scissors begins and ends. A pass without a draw has none, and its commands say 0 for both (capempty, 8 of 8, and
+/// `$PVRSP/tri` `r05_clear`).
+pub fn ends(s: &smelt_cmd::snap::Snapshot) -> Result<[u64; 2], String> {
+    if s.find(0xeb_0000_2000, 2).is_some_and(|(i, k)| s.bufs[i].words[k + 1] == 0x0100_c020) { return Ok([0; 2]) }
+    Ok([SCISSORS_AT, scissors_end(changes(s)?)?])
+}
+
+/// Ends a job's table of scissors where the vendor would, in its 3D command; the addresses are for `Layout::geom_a` and `geom_b`, of which the TA command
+/// is built.
+pub fn table(s: &mut smelt_cmd::snap::Snapshot) -> Result<[u64; 2], String> {
+    let [from, end] = ends(s)?;
     let d3 = s.parts.get_mut("3D").filter(|w| w.len() > 0xac / 4).ok_or("refused: ui-scissors: no 3D command")?;
     if [d3[0x98 / 4], d3[0x9c / 4], d3[0xa4 / 4], d3[0xac / 4]] != [SCISSORS_AT as u32, 0x80, 0x80, 0x80] || d3[0xa0 / 4] != d3[0xa8 / 4] {
         return Err(format!("refused: ui-scissors: the 3D command names another table: {:08x?}", &d3[0x98 / 4..0xb0 / 4]));
     }
-    (d3[0xa0 / 4], d3[0xa8 / 4]) = (end as u32, end as u32);
-    Ok(end)
+    if from == 0 {
+        d3[0x98 / 4..0xb0 / 4].fill(0);
+    } else {
+        (d3[0xa0 / 4], d3[0xa8 / 4]) = (end as u32, end as u32);
+    }
+    Ok([from, end])
 }
 
 /// `scissors`: the end of the job's table in both commands. Returns the changes and the end.
@@ -162,7 +174,9 @@ pub struct Spill {
 /// Where the spill buffer goes. The place our jobs' store program names (`uipass::spill_va`, the vendor's rule) is not free: 32 MiB from there on run
 /// over the job's vertices and readback at 0x8003000000. Nothing of a job lies between those and its data at 0x8010000000.
 #[cfg(feature = "hybrid")]
-const PLACE: u64 = 0x80_0800_0000;
+pub const PLACE: u64 = 0x80_0800_0000;
+/// 3D +0x220: the job's kick hands a spill buffer over.
+pub const HAS_SPILL: u32 = 0x0008_0000;
 
 /// Only sizes and the pixel measured: capui2 `d_780x1740`, `d_832x1792`, `x_*`.
 #[cfg(not(feature = "hybrid"))]
@@ -186,10 +200,31 @@ pub fn spill(w: u32, h: u32) -> Result<Spill, String> {
     Ok(Spill { va, size: 1024 * 2048 * 16, state: (STATE, state), store: (smelt_cmd::fixed::U_SPM, store(crate::uipass::spill_va())?, store(va)?) })
 }
 
+/// Why a job must not go without a spill buffer: its commands say that there is one, at our place, where nobody but the UI session makes any. (A capture of the vendor's names its own place, and drew
+/// without.)
+#[cfg(feature = "hybrid")]
+pub fn homeless(s: &smelt_cmd::snap::Snapshot) -> Option<String> {
+    let says = s.parts.get("3D").and_then(|w| w.get(0x220 / 4)).is_some_and(|w| w & HAS_SPILL != 0);
+    let ours = || s.find(STATE + 8, 2).is_some_and(|(i, k)| s.bufs[i].words[k..k + 2] == [PLACE as u32, 0x4000_0000 | (PLACE >> 32) as u32]);
+    (says && ours()).then(|| "refused: ui-spill: the job names memory behind a partial render that only the UI session makes".into())
+}
+
 impl Spill {
+    /// A finished job of ours made without it, as the session makes it with `SMELT_UI_SPILL=1`: for tools that send recorded jobs.
+    pub fn lay(&self, s: &mut smelt_cmd::snap::Snapshot) -> Result<(), String> {
+        let no = |what: &str| format!("refused: ui-spill: {what}");
+        let (i, k) = s.find(self.store.0, 4).ok_or_else(|| no("no store program in the job"))?;
+        let (j, n) = s.find(self.state.0, 8).ok_or_else(|| no("no place for the image state in the job"))?;
+        if s.bufs[i].words[k..k + 4] != self.store.1 { return Err(no("the job's store program is not the one we know")) }
+        s.bufs[i].words[k..k + 4].copy_from_slice(&self.store.2);
+        s.bufs[j].words[n..n + 8].copy_from_slice(&self.state.1);
+        self.command(s.parts.get_mut("3D").filter(|w| w.len() > 0x220 / 4).ok_or_else(|| no("no 3D command"))?);
+        Ok(())
+    }
+
     /// The words of the 3D command that differ between the vendor's passes with a spill buffer (42 captures) and those without whose colours are transient (56).
     pub fn command(&self, d3: &mut [u32]) {
-        d3[0x220 / 4] |= 0x0008_0000;
+        d3[0x220 / 4] |= HAS_SPILL;
         d3[0x1f0 / 4] = 0x0800_0001;
     }
 }
@@ -267,7 +302,7 @@ mod tests {
         assert_eq!(said(&d, &d3), "");
         assert!(crowded(&d, &d3, &|a, n| if a >> 32 == 0xeb { rd(a, n) } else { None }).unwrap().contains("no TA record"));
         assert_eq!(crowded(&d, &d3, &|_, _| None), None);
-        assert_eq!((table(&mut t), t.parts["3D"] == d3, t.bufs == same.bufs), (Ok(0x80_0011_f180), true, true));
+        assert_eq!((table(&mut t), t.parts["3D"] == d3, t.bufs == same.bufs), (Ok([SCISSORS_AT, 0x80_0011_f180]), true, true));
     }
 
     /// Size, image state and the two bits of the 3D command are the vendor's, in every capture of these sizes with three colours like iOS's.

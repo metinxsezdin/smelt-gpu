@@ -12,6 +12,8 @@
 //! An import lives as long as its job: `PvrExecutor::run_replay_to` maps each picture whole, waits for the job and unmaps it. A refused
 //! import, a hang or a late fence ends the executor for the process.
 
+pub mod row;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -27,7 +29,7 @@ use crate::pvrexec::HostRegion;
 use crate::sync::FenceWait;
 use crate::turn::lap;
 use crate::uimips;
-use crate::uisession::{Ask, Texels};
+use crate::uisession::{Ask, Landing, Texels};
 use crate::uilive::{difference, Difference, No, Plan};
 use crate::uipass::{self, Checked, Outside, Pipes, Reload, Span, Ui, BGRA8};
 
@@ -77,6 +79,8 @@ pub struct Picture {
 const COPIES: u64 = 1 << 63;
 /// Texels of ours made of a kept copy: its number and this.
 const PLACED: u64 = 1 << 62;
+/// The same for blocks of memory that iOS's buffers lie in.
+const BLOCK: u64 = 1 << 61;
 /// The most of them this thread keeps, in bytes.
 const PLACED_MOST: usize = 24 << 20;
 
@@ -217,16 +221,23 @@ pub struct Pictures {
     pub textures: BTreeMap<usize, Picture>,
     /// Those with levels that a session keeps placed ([`placed`]): their number and bytes.
     pub placed: BTreeMap<usize, (u64, Arc<Vec<u8>>)>,
+    /// By index into `Plan::buffers`: those the GPU reads where iOS wrote them ([`crate::uirings`]).
+    pub rings: BTreeMap<usize, crate::uirings::Ring>,
 }
 
 /// What of `rec` lies in shared memory. A shared texture that does not fit what we know refuses the pass.
 pub fn pictures(rec: &PassRecord, plan: &Plan) -> Result<Pictures, No> {
+    pictures_but(rec, plan, &BTreeMap::new())
+}
+
+/// The same without the textures that an earlier pass of its row drew ([`row`]): those are pictures of ours.
+pub fn pictures_but(rec: &PassRecord, plan: &Plan, drawn: &BTreeMap<usize, usize>) -> Result<Pictures, No> {
     // Its picture is a level cut out of a copy, and has no place in shared memory.
-    if plan.one.is_some() { return no("ui-chain-turn", "the level before of its own texture comes by copies alone") }
+    if plan.one.is_some_and(|o| !drawn.contains_key(&o.texture)) { return no("ui-chain-turn", "the level before of its own texture comes by copies alone") }
     let t0 = rec.colors.iter().find(|c| c.index == 0).and_then(|c| rec.textures.get(&c.texture));
     let Some(t0) = t0 else { return no("shared-none", "no colour 0") };
     let (mut textures, mut placed) = (BTreeMap::new(), BTreeMap::new());
-    for (i, (id, ..)) in plan.textures.iter().enumerate() {
+    for (i, (id, ..)) in plan.textures.iter().enumerate().filter(|x| !drawn.contains_key(&x.0)) {
         let Some(t) = rec.textures.get(id) else { return no("ui-texture", "not recorded") };
         let p = match Picture::of(t)? {
             Some(p) => p,
@@ -245,7 +256,7 @@ pub fn pictures(rec: &PassRecord, plan: &Plan) -> Result<Pictures, No> {
         textures.insert(i, p);
     }
     let target = Picture::of(t0).and_then(|p| p.map_or_else(|| no("shared-none", "colour 0 is Vulkan's alone"), Ok)).and_then(|p| p.target().map(|_| p));
-    Ok(Pictures { target, textures, placed })
+    Ok(Pictures { target, textures, placed, rings: BTreeMap::new() })
 }
 
 /// The parts of `uilive`'s worker a job is made from.
@@ -254,6 +265,8 @@ pub struct Maker<'a> {
     pub base: &'a IosBase,
     pub pipes: &'a Pipes,
     pub reload: Option<&'a Reload>,
+    /// The passes' buffers stay where they are ([`crate::turn::rings`]), and `Ui::buffers` has none of their bytes.
+    pub rings: bool,
 }
 
 /// A checked job, ready to submit.
@@ -266,6 +279,8 @@ pub struct Prepared {
     pub textures: Vec<(u64, Arc<HostRegion>)>,
     /// Those of ours that a session keeps.
     pub texels: Vec<Texels>,
+    /// What it reads where iOS wrote it: cleaned before it goes.
+    pub rings: Vec<(u64, crate::uirings::Ring)>,
     pub checked: Checked,
 }
 
@@ -357,7 +372,10 @@ pub(crate) fn lay(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -
         Ok(p) => Some(p.target()?),
         Err(_) => None,
     };
-    let mut outside = Outside { own_size: desc.is_some(), textures: BTreeMap::new(), tight: false };
+    // iOS's own image, or a landing buffer in rows of the pass's own.
+    let (at, pass) = ((m.kicker.desc.target.width, m.kicker.desc.target.height), (ui.width, ui.height));
+    let own_size = desc.is_some() || at == pass && at != uipass::target_for(ui.width, ui.height);
+    let mut outside = Outside { own_size, ..Outside::default() };
     let mut places = Places::take();
     let mut mapped: BTreeMap<u64, (u64, Picture)> = BTreeMap::new();
     for (&i, p) in &pics.textures {
@@ -384,6 +402,20 @@ pub(crate) fn lay(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -
         outside.textures.insert(*i, Span { va, size: (x.1.len() as u64).next_multiple_of(0x1000), row: 0, placed: true });
         texels.push(Texels { va, id: x.0, bytes: x.1.clone() });
     }
+    let mut blocks: BTreeMap<u64, (u64, Arc<HostRegion>)> = BTreeMap::new();
+    for (&i, r) in &pics.rings {
+        let Some(id) = r.block.block() else { return no("ui-rings", "a buffer in a block without a number") };
+        let va = match blocks.get(&id) {
+            Some((va, b)) if (b.ptr(), b.len()) == (r.block.ptr(), r.block.len()) => *va,
+            Some(_) => return no("ui-rings", format!("block {id} is told of in two ways")),
+            None => {
+                let va = places.of(BLOCK | id, r.block.len() as u64).ok_or_else(|| No("shared-address".into(), format!("no {:#x} bytes free for a block of buffers", r.block.len())))?;
+                blocks.insert(id, (va, Arc::clone(&r.block)));
+                va
+            }
+        };
+        outside.buffers.insert(i, (va + r.offset, r.clone()));
+    }
     let kicker = m.kicker.beside(desc.unwrap_or_else(|| m.kicker.desc.clone()));
     let size = (kicker.desc.target.width, kicker.desc.target.height);
     let s = spill(size.0, size.1);
@@ -391,7 +423,7 @@ pub(crate) fn lay(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -
     if let Some(o) = mapped.values().map(|(va, p)| (*va, p.size)).chain([target]).find(|o| o.0 < s.0 + s.1 && s.0 < o.0 + o.1) {
         return no("shared-address", format!("{:#x}+{:#x} lies where a partial render would store {:#x}+{:#x}", o.0, o.1, s.0, s.1));
     }
-    Ok(Laid { kicker, outside, textures: mapped.values().map(|(va, p)| (*va, p.region(keep))).collect(), texels })
+    Ok(Laid { kicker, outside, textures: mapped.values().map(|(va, p)| (*va, p.region(keep))).chain(blocks.into_values()).collect(), texels })
 }
 
 /// The job of `ui` with `pics` in place, checked. `keep` is held as long as the kernel may use the pictures.
@@ -401,11 +433,13 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
     // What still goes through the job: the texels of what is not mapped.
     let copied = ui.textures.iter().enumerate().filter(|(i, _)| !outside.textures.contains_key(i)).map(|(_, t)| t.bytes.len() as u64).sum();
     crate::uisession::say("texel-bytes", copied);
+    let rings: Vec<_> = outside.buffers.values().cloned().collect();
+    crate::uisession::say("ring-bytes", rings.iter().map(|r| r.1.len).sum());
     lap("prepare");
     if crate::uisession::slim() {
         let m = crate::uisession::make_beside(m.base, &kicker, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
         lap("build");
-        return Ok(Prepared { kicker, desc: m.desc, snap: m.job.snap, ta: m.ta, textures, texels, checked: m.checked });
+        return Ok(Prepared { kicker, desc: m.desc, snap: m.job.snap, ta: m.ta, textures, texels, rings, checked: m.checked });
     }
     let job = uipass::build_beside(m.base, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
     lap("build");
@@ -415,14 +449,17 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
     let ta = if outside.own_size { round_to_8(&desc, &mut snap)? } else { vec![] };
     let checked = uipass::check_beside(m.base, &snap, &job, ui, m.pipes, &desc, &crate::pvrexec::reserved(&desc), &outside).map_err(|e| refused(&e))?;
     lap("check");
-    Ok(Prepared { kicker, desc, snap, ta, textures, texels, checked })
+    Ok(Prepared { kicker, desc, snap, ta, textures, texels, rings, checked })
 }
 
 impl Prepared {
     /// Submits it and waits for its fence; `ask` is asked right before the kick. [`Step::Refuse`]: nothing was sent. [`Step::Fault`] is the end of
     /// Smelt in this process, and `keep` then stays for good: the kernel or the GPU may still have the pictures.
-    fn submit(&mut self, into: Option<i32>, before: Option<(&[u8], usize)>, ask: Option<&Ask>, keep: &Arc<PassRecord>) -> Result<(), Step> {
-        let ended = match self.kicker.kick_beside(&self.desc, &self.snap, self.ta.clone(), &self.textures, &self.texels, into, before, ask) {
+    fn submit(&mut self, into: Option<i32>, landing: Option<&Landing>, before: Option<(&[u8], usize)>, ask: Option<&Ask>, keep: &Arc<PassRecord>) -> Result<(), Step> {
+        // The commit is behind us, so they are what they will be.
+        self.rings.iter().for_each(|r| r.1.clean());
+        if !self.rings.is_empty() { crate::uisession::lap("rings-clean") }
+        let ended = match self.kicker.kick_beside(&self.desc, &self.snap, self.ta.clone(), &self.textures, &self.texels, into, landing, before, ask) {
             Ok(Kicked { fence, .. }) => match fence.wait(Duration::ZERO) {
                 FenceWait::Signalled => return Ok(()),
                 f => format!("the GPU's fence {f:?}"),
@@ -435,9 +472,27 @@ impl Prepared {
         Err(Step::Fault(ended))
     }
 
+    /// The job with what it reads elsewhere in it, for a dump: so it can be sent again.
+    pub fn whole(&self) -> std::borrow::Cow<'_, Snapshot> {
+        if self.rings.is_empty() { return std::borrow::Cow::Borrowed(&self.snap) }
+        let mut s = self.snap.clone();
+        for (va, r) in &self.rings {
+            // Whole pages; two buffers may share one.
+            for page in (va & !0xfff..(va + r.len).next_multiple_of(0x1000)).step_by(0x1000) {
+                if s.bufs.iter().any(|b| b.va == page) { continue }
+                let block = va - r.offset;
+                let whole = crate::uirings::Ring { block: r.block.clone(), offset: page - block, len: 0x1000 };
+                let Some(b) = whole.read(0, 0x1000) else { continue };
+                s.bufs.push(smelt_cmd::snap::Buf { va: page, flags: 0x333, words: b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect() });
+            }
+        }
+        std::borrow::Cow::Owned(s)
+    }
+
     /// Our picture in the executor's own memory: `h` rows of `w` pixels, without gaps.
     fn picture(&mut self, w: u32, h: u32) -> Result<Vec<u8>, String> {
-        let (stride, row) = (4 * self.desc.row_pixels() as usize, 4 * w as usize);
+        let bpp = self.desc.target.bytes_per_pixel() as usize;
+        let (stride, row) = (bpp * self.desc.row_pixels() as usize, bpp * w as usize);
         self.kicker.picture(stride * h as usize).map(|b| b.chunks_exact(stride).flat_map(|r| &r[..row]).copied().collect())
     }
 }
@@ -472,9 +527,9 @@ pub struct Loaded {
 }
 
 impl Loaded {
-    /// Tight rows of four bytes a pixel: what was loaded, the picture to go by, and ours.
-    fn of(before: &[u8], theirs: &[u8], ours: &[u8]) -> Loaded {
-        let changed = before.chunks_exact(4).zip(theirs.chunks_exact(4)).filter(|(a, b)| a != b).count() as u64;
+    /// Tight rows of `bpp` bytes a pixel: what was loaded, the picture to go by, and ours.
+    fn of(before: &[u8], theirs: &[u8], ours: &[u8], bpp: usize) -> Loaded {
+        let changed = before.chunks_exact(bpp).zip(theirs.chunks_exact(bpp)).filter(|(a, b)| a != b).count() as u64;
         Loaded { changed, dropped: changed > 0 && before == ours }
     }
 }
@@ -530,7 +585,7 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, theirs: &[
         Err(why) => return End::NotDrawn(why),
     };
     let row = 4 * ui.width as usize;
-    match job.submit(None, before.map(|b| (b, row)), ask, rec) {
+    match job.submit(None, None, before.map(|b| (b, row)), ask, rec) {
         Ok(()) => {}
         Err(Step::Refuse(why)) => return End::NotDrawn(No("shared-job".into(), why)),
         Err(Step::Fault(why)) => return End::Over(why),
@@ -544,7 +599,7 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, theirs: &[
     match job.picture(ui.width, ui.height) {
         Ok(mut ours) => {
             if ui.undefined { uipass::unmark(theirs, &mut ours, 4); }
-            let loaded = before.map(|b| Loaded::of(b, theirs, &ours));
+            let loaded = before.map(|b| Loaded::of(b, theirs, &ours, 4));
             End::Compared(difference(theirs, &ours, ui.width), held, loaded)
         }
         Err(e) => End::Over(format!("no picture: {e}")),
@@ -587,6 +642,8 @@ pub trait Cpu {
     fn look(&self, fd: i32, size: u64) -> Option<Vec<u8>>;
     /// Puts [`MARK`] at these offsets.
     fn mark(&self, fd: i32, size: u64, at: &[u64]) -> bool;
+    /// Every byte of it.
+    fn fill(&self, fd: i32, size: u64, byte: u8) -> bool;
     /// The words at these offsets.
     fn words(&self, fd: i32, size: u64, at: &[u64]) -> Option<Vec<[u8; 4]>>;
 }
@@ -622,7 +679,8 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
     let mut held = Held(turn, TurnEnd::Untouched);
     let instead = !turn.vulkan_drew();
     let row = 4 * ui.width as usize;
-    let made = pictures(rec, plan).and_then(|pics| {
+    let made = pictures(rec, plan).and_then(|mut pics| {
+        if m.rings { pics.rings = crate::turn::rings(rec, plan) }
         let target = pics.target.clone()?;
         if ui.pipes.iter().any(|p| p.vert.is_some()) {
             return no("shared-vert", "a vertex program of ours never draws into iOS's image");
@@ -657,7 +715,7 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
             Ok(b) => b.map(|b| tight(&b)),
             Err(why) => return End::NotDrawn(No("shared-look".into(), why)),
         };
-        let r = job.submit(None, before.as_deref().map(|b| (b, row)), Some(&|| turn.wait(Duration::ZERO)), rec);
+        let r = job.submit(None, None, before.as_deref().map(|b| (b, row)), Some(&|| turn.wait(Duration::ZERO)), rec);
         lap("own");
         match r.and_then(|()| job.picture(ui.width, ui.height).map_err(Step::Fault)) {
             Ok(b) => Some(b),
@@ -684,7 +742,7 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
         sent.set(true);
         Ok(())
     };
-    let r = job.submit(Some(target.fd), None, Some(&ask), rec);
+    let r = job.submit(Some(target.fd), None, None, Some(&ask), rec);
     lap("job");
     let end = match r {
         Err(why) => {
@@ -718,7 +776,7 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
                 (Some(0), ..) if ui.load && !dry => End::NotDrawn(No(UNCHANGED.into(), "the GPU signalled, and nothing of iOS's image changed".into())),
                 (_, Some(b), Some(own)) => {
                     let seen = tight(&b);
-                    End::Dry(difference(&own, &seen, ui.width), before.as_ref().map(|b| Loaded::of(b, &own, &seen)))
+                    End::Dry(difference(&own, &seen, ui.width), before.as_ref().map(|b| Loaded::of(b, &own, &seen, 4)))
                 }
                 _ => {
                     held.1 = TurnEnd::Drawn;
@@ -734,6 +792,143 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
     job.kicker.exec.ui_look_due();
     crate::uisession::done(job.snap);
     end
+}
+
+/// A buffer that another driver made for one picture of ours (iDroid's `RecLanding`): its rows are as long as those of our own target, whatever the pass's size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Buffer {
+    pub fd: i32,
+    pub offset: u64,
+    /// The whole memory's bytes.
+    pub size: u64,
+    pub bytes_per_row: u64,
+    pub rows: u32,
+    /// It holds what the pass loads, as large as the pass.
+    pub loaded: bool,
+}
+
+impl Buffer {
+    /// The buffer as the target of a pass of `size`, where one drawn by copies has `desc`. Two kinds of rows are taken, and `bytes_per_row` says which: `desc`'s, with the pass in the corner of a full
+    /// target; or the pass's own, its width rounded up to 128 bytes as an AHardwareBuffer has it, where these are shorter, and then the target is as large as the pass and the job the one of [`into`] for an image of that
+    /// size (SHARED-TARGETS.md, 13). That such a size was captured is not asked: a landing is dry until it was equal.
+    /// Nothing in the job's words says otherwise than its own target would: the length alone is the buffer's, and what else the job has is held clear of it.
+    /// (Android's Vulkan makes exported memory longer than asked, in steps of 64 KiB as far as seen: land2, 0x530000 for 0x52e000.)
+    fn target(&self, desc: &Desc, size: (u32, u32)) -> Result<Desc, No> {
+        let (bpp, full) = (desc.target.bytes_per_pixel(), desc.target.bytes_per_pixel() * desc.row_pixels() as u64);
+        let own = (size.0 as u64 * bpp).next_multiple_of(128);
+        let mut d = if self.bytes_per_row == own && own < full {
+            let mut d = Desc::with_rows(Target { width: size.0, height: size.1, ..desc.target }, (own / bpp) as u32);
+            (d.layout.image, d.force) = (desc.layout.image, true);
+            d
+        } else {
+            desc.clone()
+        };
+        let (row, h) = (bpp * d.row_pixels() as u64, d.target.height);
+        if self.offset != 0 {
+            return no("landing-offset", format!("a buffer {:#x} bytes into its memory", self.offset));
+        }
+        if self.bytes_per_row != row {
+            return no("landing-row", format!("rows of {} bytes, our target's have {full}, the pass's own {own}", self.bytes_per_row));
+        }
+        // The kernel maps a dma-buf whole or not at all, and an import of another length than the memory has ends every submit: `size` is what the memory has. At most what is mapped there
+        // for our own largest target.
+        if self.rows < h || self.size < row * h as u64 || self.size % 0x1000 != 0 || self.size > uipass::ROOM as u64 {
+            return no("landing-length", format!("{} rows and {:#x} bytes for {h} rows of {row}, at most {:#x}", self.rows, self.size, uipass::ROOM));
+        }
+        if self.fd < 0 {
+            return no("shared-fd", format!("descriptor {}", self.fd));
+        }
+        d.layout.image_size = self.size;
+        Ok(d)
+    }
+
+    /// The first `h` rows of `row` bytes.
+    fn rows(&self, b: &[u8], row: usize, h: u32) -> Vec<u8> {
+        b.chunks(self.bytes_per_row as usize).take(h as usize).flat_map(|r| &r[..row]).copied().collect()
+    }
+}
+
+/// What [`land`] left.
+#[derive(Debug, PartialEq)]
+pub enum Landed {
+    /// Nothing was submitted.
+    NotDrawn(No),
+    /// Our picture as the buffer holds it, and what the pass had loaded. Nobody compared it yet.
+    Drawn { ours: Vec<u8>, before: Option<Vec<u8>> },
+    /// Submitted, and no picture: nothing more is submitted in this process.
+    Over(String),
+}
+
+/// Draws `make`'s pass into a landing buffer while Vulkan waits, for a target that is Vulkan's alone. Dry: the turn always ends `Untouched`, right after our fence, and Vulkan draws the
+/// pass. Nothing of iOS's is written, so the CPU leaves no marks there; the buffer holds [`UNWRITTEN`](crate::iosgpu::UNWRITTEN) before the job, or what the pass loads.
+#[allow(clippy::too_many_arguments)]
+pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut dyn FnMut() -> Result<Ui, No>, at: &Buffer, landing: &Landing, turn: &dyn Turn, cpu: &dyn Cpu,
+    submit: &mut dyn FnMut(&Prepared) -> Result<(), No>) -> Landed {
+    let mut held = Held(turn, TurnEnd::Untouched);
+    let made = (|| {
+        if plan.load != at.loaded {
+            return no("landing-load", if plan.load { "the pass loads, and nothing of it is in the buffer" } else { "the buffer holds something, and the pass clears" });
+        }
+        if let Some((w, h)) = plan.part {
+            return no("turn-part", format!("renders {w}x{h} of its target"));
+        }
+        let kicker = m.kicker.beside(at.target(&m.kicker.desc, (plan.width, plan.height))?);
+        let m = &Maker { kicker: &kicker, base: m.base, pipes: m.pipes, reload: m.reload, rings: false };
+        // Before Vulkan waits: the buffer is nobody else's.
+        if !at.loaded && !cpu.fill(at.fd, at.size, crate::iosgpu::UNWRITTEN) {
+            return no("landing-look", "the CPU cannot write the buffer");
+        }
+        turn.wait(TURN_WAIT).map_err(|e| No("shared-fence".into(), e))?;
+        // Not before the turn: a source copied ahead in it is ready only now, and `make` leaves out the texels of every one that is mapped here (land68: 0 bytes, 560 times).
+        let pics = pictures(rec, plan)?;
+        let mut ui = make()?;
+        // Contents nobody defined may be anything, so they are cleared to zero, with the words of any pass that clears. Then nothing of what the buffer held shows through, whatever the
+        // draws leave out. (By copies such a pass is cleared to a mark instead, which must not come into a picture that is to be used.)
+        if ui.undefined { (ui.undefined, ui.clear) = (false, [0; 2]) }
+        if ui.pipes.iter().any(|p| p.vert.is_some()) {
+            return no("shared-vert", "a vertex program of ours draws beside Vulkan's picture only");
+        }
+        if let Some(i) = (0..plan.textures.len()).find(|i| !pics.textures.contains_key(i) && rec.textures[&plan.textures[*i].0].late.is_none()) {
+            return no("shared-copy", format!("texture {i} is not in shared memory"));
+        }
+        // The job is the one of a pass by copies: our own target's words, whose memory is the buffer.
+        let job = prepare(m, &ui, &Pictures { target: no("shared-none", "it lands"), ..pics }, rec)?;
+        if job.desc.layout.image_size != at.size {
+            return no("landing-length", format!("the job was laid for a target of {:#x} bytes, the buffer has {:#x}", job.desc.layout.image_size, at.size));
+        }
+        let row = (job.desc.target.bytes_per_pixel() * ui.width as u64) as usize;
+        let read = || cpu.look(at.fd, at.size).map(|b| at.rows(&b, row, ui.height));
+        let before = match at.loaded {
+            true => Some(read().ok_or_else(|| No("landing-look".into(), "the CPU cannot read the buffer".into()))?),
+            false => None,
+        };
+        submit(&job)?;
+        Ok((job, before, row, ui.height))
+    })();
+    let (mut job, before, row, h) = match made {
+        Ok(x) => x,
+        Err(why) => return Landed::NotDrawn(why),
+    };
+    let r = job.submit(None, Some(landing), None, Some(&|| turn.wait(Duration::ZERO)), rec);
+    lap("job");
+    // Nothing of iOS's holds our picture, so Vulkan goes on whatever became of it. But a job that never ended may still read iOS's.
+    if matches!(r, Err(Step::Fault(_))) { held.1 = TurnEnd::Broken }
+    drop(held);
+    lap("ends");
+    match r {
+        Ok(()) => {}
+        Err(Step::Refuse(why)) => return Landed::NotDrawn(No("shared-job".into(), why)),
+        Err(Step::Fault(why)) => return Landed::Over(why),
+    }
+    crate::uisession::mark_end();
+    let ours = cpu.look(at.fd, at.size).map(|b| at.rows(&b, row, h));
+    lap("look");
+    job.kicker.exec.ui_look_due();
+    crate::uisession::done(std::mem::take(&mut job.snap));
+    match ours {
+        Some(ours) => Landed::Drawn { ours, before },
+        None => Landed::Over("the CPU cannot read the landing buffer".into()),
+    }
 }
 
 /// `f` on the CPU's map of a whole dma-buf, between the kernel's begin and end of CPU access. None: it cannot be mapped, or the kernel refused.
@@ -796,6 +991,10 @@ impl Cpu for Phone {
             at.iter().for_each(|&a| unsafe { (p.add(a as usize) as *mut u32).write_volatile(u32::from_le_bytes(MARK)) })
         }).is_some()
     }
+    fn fill(&self, fd: i32, size: u64, byte: u8) -> bool {
+        // SAFETY: `n` mapped bytes, ours to write: the caller's word.
+        mapped(fd, size, true, |p, n| unsafe { std::ptr::write_bytes(p, byte, n) }).is_some()
+    }
     fn words(&self, fd: i32, size: u64, at: &[u64]) -> Option<Vec<[u8; 4]>> {
         if !at.iter().all(|a| a + 4 <= size && a % 4 == 0) {
             return None;
@@ -835,6 +1034,9 @@ pub(crate) mod tests {
         pub(crate) kicks: Vec<(Vec<u32>, Vec<u32>)>,
         /// In order: "wait", "import FD", "kick", "done END".
         pub(crate) order: Vec<String>,
+        /// If given: a fence is open until it was waited for (its descriptor is here then), and each submit says in `behind` whether the kernel was told of another's.
+        pub(crate) open: Option<std::collections::HashSet<i32>>,
+        pub(crate) behind: Vec<bool>,
         /// Descriptor whose mapping was taken down, and what had happened last in `order`.
         gone: Vec<(i32, String)>,
     }
@@ -878,6 +1080,10 @@ pub(crate) mod tests {
                     };
                     log.kicks.push((cmd(offset_of!(InRender, cmd_ta), offset_of!(InRender, size_ta)), cmd(offset_of!(InRender, cmd_3d), offset_of!(InRender, size_3d))));
                     log.order.push("kick".into());
+                    // Its fence has the number of every other here, and is open until somebody waits.
+                    if let Some(open) = &mut log.open { open.clear() }
+                    log.behind.push(i32_at(offset_of!(InRender, check_ta)) != -1);
+                    assert_eq!(i32_at(offset_of!(InRender, check_3d)), -1, "a 3D alone waits for nobody");
                 }
                 _ => {}
             }
@@ -887,7 +1093,12 @@ pub(crate) mod tests {
         // SAFETY: the caller's contract.
         unsafe fn unmap(&self, ptr: *mut u8, size: usize) { unsafe { self.0.unmap(ptr, size) } }
         fn open_timeline(&self, name: &[u8; 32]) -> Result<i32, i32> { self.0.open_timeline(name) }
-        fn poll(&self, fd: i32, timeout_ms: i32) -> Result<bool, i32> { self.0.poll(fd, timeout_ms) }
+        fn poll(&self, fd: i32, timeout_ms: i32) -> Result<bool, i32> {
+            let r = self.0.poll(fd, timeout_ms);
+            if let (Some(open), Ok(true)) = (&mut self.2.lock().unwrap().open, &r) { open.insert(fd); }
+            r
+        }
+        fn status(&self, fd: i32) -> Option<i32> { self.2.lock().unwrap().open.as_ref().map(|o| o.contains(&fd) as i32) }
         fn close(&self, fd: i32) { self.0.close(fd) }
     }
 
@@ -975,7 +1186,7 @@ pub(crate) mod tests {
             (rec, plan, ui)
         }
         pub(crate) fn maker<'a>(&'a self, kicker: &'a ReplayKicker) -> Maker<'a> {
-            Maker { kicker, base: &self.base, pipes: &self.pipes, reload: Some(&self.reload) }
+            Maker { kicker, base: &self.base, pipes: &self.pipes, reload: Some(&self.reload), rings: false }
         }
         pub(crate) fn sizes(&self) -> Vec<(i32, u64)> {
             [1, 3].iter().map(|t| self.rec.textures[t].shared.unwrap()).map(|s| (s.fd, s.size)).collect()
@@ -1190,10 +1401,10 @@ pub(crate) mod tests {
         let (mut k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
         let p = prepare(&c.maker(&k), &ui, &pictures(&rec, &plan).unwrap(), &rec).unwrap();
         let bad = vec![(0x80_1100_0000, p.textures[0].1.clone())];
-        assert!(matches!(k.kick_beside(&p.desc, &p.snap, p.ta.clone(), &bad, &[], None, None, None), Err(Step::Refuse(w)) if w.contains("lies under a texture")));
+        assert!(matches!(k.kick_beside(&p.desc, &p.snap, p.ta.clone(), &bad, &[], None, None, None, None), Err(Step::Refuse(w)) if w.contains("lies under a texture")));
         assert_eq!((seen.lock().unwrap().opened, k.exec.hung()), (0, false));
         // The check says so too, and holds each entry to its picture.
-        let mut out = Outside { own_size: true, textures: [(0, Span { va: GUEST_WINDOW.0, size: 0x2000, row: 48, placed: false })].into(), tight: false };
+        let mut out = Outside { own_size: true, textures: [(0, Span { va: GUEST_WINDOW.0, size: 0x2000, row: 48, placed: false })].into(), ..Outside::default() };
         let job = uipass::build_beside(&c.base, &c.pipes, &ui, None, &out).unwrap();
         let hidden = crate::pvrexec::reserved(&p.desc);
         let check = |s: &Snapshot, out: &Outside| uipass::check_beside(&c.base, s, &job, &ui, &c.pipes, &p.desc, &hidden, out).map(|_| ()).err().unwrap_or_default();
@@ -1213,12 +1424,12 @@ pub(crate) mod tests {
     /// The CPU's hands on a target that a fake GPU draws into, or does not.
     #[derive(Default)]
     pub(crate) struct Hands {
-        seen: Option<Seen>,
+        pub(crate) seen: Option<Seen>,
         /// Marks a job leaves; the marks cannot be put.
-        left: usize,
-        no_marks: bool,
+        pub(crate) left: usize,
+        pub(crate) no_marks: bool,
         /// What the target holds at each look: the last stays.
-        looks: RefCell<Vec<u8>>,
+        pub(crate) looks: RefCell<Vec<u8>>,
     }
     /// Everything of ours arrives.
     pub(crate) const CPU: Hands = Hands { seen: None, left: 0, no_marks: false, looks: RefCell::new(Vec::new()) };
@@ -1241,6 +1452,10 @@ pub(crate) mod tests {
         fn mark(&self, _: i32, size: u64, at: &[u64]) -> bool {
             assert!(at.iter().all(|a| a + 4 <= size));
             self.say("mark");
+            !self.no_marks
+        }
+        fn fill(&self, _: i32, _: u64, _: u8) -> bool {
+            self.say("fill");
             !self.no_marks
         }
         fn words(&self, _: i32, _: u64, at: &[u64]) -> Option<Vec<[u8; 4]>> {
@@ -1401,6 +1616,7 @@ pub(crate) mod tests {
         impl Cpu for Between {
             fn look(&self, _: i32, _: u64) -> Option<Vec<u8>> { Some(self.0.borrow_mut().remove(0)) }
             fn mark(&self, _: i32, _: u64, _: &[u64]) -> bool { panic!() }
+            fn fill(&self, _: i32, _: u64, _: u8) -> bool { panic!() }
             fn words(&self, _: i32, _: u64, at: &[u64]) -> Option<Vec<[u8; 4]>> { Some(vec![[1; 4]; at.len()]) }
         }
         let size = c.sizes()[0].1 as usize;
@@ -1415,7 +1631,7 @@ pub(crate) mod tests {
         let mut one = vec![7; size];
         one[4 * 3] = 8;
         assert!(matches!(go(one), End::Dry(d, Some(_)) if d.pixels == 1));
-        assert_eq!(Loaded::of(&[7; 8], &[7, 7, 7, 7, 8, 7, 7, 7], &[7; 8]), Loaded { changed: 1, dropped: true });
+        assert_eq!(Loaded::of(&[7; 8], &[7, 7, 7, 7, 8, 7, 7, 7], &[7; 8], 4), Loaded { changed: 1, dropped: true });
     }
 
     /// Of a pass that loads: how much Vulkan changed, and whether ours is what was loaded.
@@ -1437,11 +1653,243 @@ pub(crate) mod tests {
         assert_eq!(go(&theirs), (2, Loaded { changed: 2, dropped: true }));
     }
 
-    struct Fake { drew: bool, gives: Result<(), String>, seen: Seen, ends: RefCell<Vec<TurnEnd>> }
+    pub(crate) struct Fake { pub drew: bool, pub gives: Result<(), String>, pub seen: Seen, pub ends: RefCell<Vec<TurnEnd>> }
     impl Turn for Fake {
         fn vulkan_drew(&self) -> bool { self.drew }
         fn wait(&self, _: Duration) -> Result<(), String> { self.seen.lock().unwrap().order.push("wait".into()); self.gives.clone() }
         fn done(&self, end: TurnEnd) { self.seen.lock().unwrap().order.push(format!("done {end:?}")); self.ends.borrow_mut().push(end) }
+    }
+
+    /// Into a landing buffer: it is filled before Vulkan is waited for, the job has the buffer as its target and iOS's image nowhere, Vulkan goes on right after the kick with "untouched",
+    /// and only then the picture is read. Of BGRA8 and of RGBA16F, whose rows are twice as long. What does not fit is refused by name, and nothing is sent.
+    #[test]
+    fn a_landing_is_drawn_into_the_buffer_and_nowhere_else() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::tests::a_landing_is_drawn_into_the_buffer_and_nowhere_else") { return }
+        const BUFFER_FD: i32 = 70;
+        for (format, bpp) in [(BGRA8, 4u64), (uipass::RGBA16F, 8)] {
+            // As long as our target, and as Android's Vulkan makes it: the job is the same word for word, and the kernel is asked for the memory's whole length.
+            let exact = (780 * bpp * 1740).next_multiple_of(0x1000);
+            let mut jobs = Vec::new();
+            for size in [exact, exact.next_multiple_of(0x10000)] {
+            let Some(mut c) = case(100, 36, 128) else { return };
+            c.rec.textures.get_mut(&1).unwrap().shared = None;
+            c.rec.textures.get_mut(&1).unwrap().pixel_format = format;
+            c.rec.pipelines.values_mut().for_each(|p| Arc::make_mut(p).colors[0].1 = format);
+            let good = Buffer { fd: BUFFER_FD, offset: 0, size, bytes_per_row: 780 * bpp, rows: 1740, loaded: false };
+            let source = c.rec.textures[&3].shared.unwrap();
+            for load in [false, true] {
+                if load { c.load() }
+                let (rec, plan, mut ui) = c.made();
+                ui.format = format;
+                let (k, seen) = kicker(&c.dir, &c.base, &[(source.fd, source.size), (BUFFER_FD, size)], false);
+                let k = k.on((780, 1740), uipass::target_format(format).unwrap());
+                let mut m = c.maker(&k);
+                let reload = Reload([((BGRA8, 0), vec![1; 19]), ((uipass::RGBA16F, 0), vec![3; 15])].into());
+                m.reload = Some(&reload);
+                let laid = RefCell::new(Vec::new());
+                let go = |at: Buffer, cpu: Hands, gives: Result<(), String>| {
+                    let mut buffer = crate::uisession::LandingBuffer::made(BUFFER_FD, Arc::new(()));
+                    let landing = buffer.next().unwrap();
+                    seen.lock().unwrap().order.clear();
+                    let t = Fake { drew: false, gives, seen: seen.clone(), ends: Default::default() };
+                    let end = land(&m, &rec, &plan, &mut || Ok(ui.clone()), &at, &landing, &t, &Hands { seen: Some(seen.clone()), ..cpu }, &mut |p| { laid.borrow_mut().push((load, p.snap.bufs.clone(), p.snap.parts.clone(), p.ta.clone())); Ok(()) });
+                    assert_eq!(t.ends.take(), [TurnEnd::Untouched]);
+                    drop(landing);
+                    (end, std::mem::take(&mut seen.lock().unwrap().order).join(" "), buffer.next().is_some())
+                };
+                let at = Buffer { loaded: load, ..good };
+                let (end, order, free) = go(at, Hands { looks: vec![1, 2].into(), ..Hands::default() }, Ok(()));
+                let picture = |b: u8| vec![b; (100 * bpp * 36) as usize];
+                let want = if load { Landed::Drawn { ours: picture(2), before: Some(picture(1)) } } else { Landed::Drawn { ours: picture(1), before: None } };
+                assert!(end == want, "{format} {load}: {:?}", if let Landed::Drawn { .. } = end { "another picture".into() } else { format!("{end:?}") });
+                let first = if load { "wait look" } else { "fill wait" };
+                assert_eq!(order, format!("{first} import {} import {BUFFER_FD} wait kick done Untouched look", source.fd), "{format} {load}");
+                assert!(free, "the job is over and nobody reads the picture: the buffer may be drawn into again");
+                let why = |x: (Landed, String, bool)| { assert!(!x.1.contains("kick"), "{}", x.1); match x.0 { Landed::NotDrawn(n) => n.0, e => format!("{e:?}") } };
+                assert_eq!(why(go(Buffer { bytes_per_row: at.bytes_per_row + 64, ..at }, Hands::default(), Ok(()))), "landing-row");
+                assert_eq!(why(go(Buffer { offset: 0x1000, ..at }, Hands::default(), Ok(()))), "landing-offset");
+                assert_eq!(why(go(Buffer { rows: 1739, ..at }, Hands::default(), Ok(()))), "landing-length");
+                for wrong in [exact - 0x1000, size + 0x800, uipass::ROOM as u64 + 0x1000] { assert_eq!(why(go(Buffer { size: wrong, ..at }, Hands::default(), Ok(()))), "landing-length", "{wrong:#x}") }
+                assert!(seen.lock().unwrap().imported.contains(&(BUFFER_FD, RELOCATED_TARGET_VA, size)), "mapped whole: {:x?}", seen.lock().unwrap().imported);
+                jobs.extend(laid.take().into_iter().take(1));
+                assert_eq!(why(go(Buffer { loaded: !load, ..at }, Hands::default(), Ok(()))), "landing-load");
+                assert_eq!(why(go(at, Hands::default(), Err("too late".into()))), "shared-fence");
+                if !load { assert_eq!(why(go(at, Hands { no_marks: true, ..Hands::default() }, Ok(()))), "landing-look") }
+                println!("KIND landing format {format} load {load}, {size:#x} bytes: {order}");
+            }
+            }
+            let (short, long) = jobs.split_at(2);
+            assert!(long.len() == 2 && short == long, "{format}: a longer buffer makes another job");
+        }
+    }
+
+    /// A pass that neither loads nor clears (iOS's 126x126, in every run) lands as one that clears to zero: the same job word for word. And of what the buffer held before nothing is left, here
+    /// on a GPU that draws nothing at all.
+    #[test]
+    fn a_landing_of_undefined_contents_is_a_clear() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::tests::a_landing_of_undefined_contents_is_a_clear") { return }
+        struct Memory(RefCell<Vec<u8>>);
+        impl Cpu for Memory {
+            fn look(&self, _: i32, size: u64) -> Option<Vec<u8>> { Some(self.0.borrow()[..size as usize].to_vec()) }
+            fn mark(&self, _: i32, _: u64, _: &[u64]) -> bool { panic!() }
+            fn fill(&self, _: i32, size: u64, byte: u8) -> bool { self.0.borrow_mut()[..size as usize].fill(byte); true }
+            fn words(&self, _: i32, _: u64, _: &[u64]) -> Option<Vec<[u8; 4]>> { panic!() }
+        }
+        const OLD: u8 = 0x77;
+        for (format, bpp, w, h) in [(BGRA8, 4u64, 126, 126), (BGRA8, 4, 164, 164), (uipass::RGBA16F, 8, 98, 98)] {
+            let size = (780 * bpp * 1740).next_multiple_of(0x10000);
+            let mut jobs = Vec::new();
+            for load in [0, 2] {
+                let Some(mut c) = case(w, h, w.next_multiple_of(32)) else { return };
+                c.rec.textures.get_mut(&1).unwrap().shared = None;
+                c.rec.textures.get_mut(&1).unwrap().pixel_format = format;
+                c.rec.pipelines.values_mut().for_each(|p| Arc::make_mut(p).colors[0].1 = format);
+                c.rec.colors[0].load = load;
+                let source = c.rec.textures[&3].shared.unwrap();
+                let (rec, plan, mut ui) = c.made();
+                ui.format = format;
+                assert_eq!((plan.undefined, plan.load, plan.clear), (load == 0, false, [0; 2]));
+                let (k, seen) = kicker(&c.dir, &c.base, &[(source.fd, source.size), (70, size)], false);
+                let k = k.on((780, 1740), uipass::target_format(format).unwrap());
+                let mut buffer = crate::uisession::LandingBuffer::made(70, Arc::new(()));
+                let landing = buffer.next().unwrap();
+                let at = Buffer { fd: 70, offset: 0, size, bytes_per_row: 780 * bpp, rows: 1740, loaded: false };
+                let memory = Memory(vec![OLD; size as usize].into());
+                let t = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+                let end = land(&c.maker(&k), &rec, &plan, &mut || Ok(ui.clone()), &at, &landing, &t, &memory, &mut |p| { jobs.push((p.snap.bufs.clone(), p.snap.parts.clone(), p.ta.clone())); Ok(()) });
+                let Landed::Drawn { ours, before: None } = end else { panic!("{format} {w}x{h} load {load}: {end:?}") };
+                assert!(ours.len() as u64 == w as u64 * h as u64 * bpp && ours.iter().all(|&b| b == crate::iosgpu::UNWRITTEN) && !memory.0.borrow().contains(&OLD), "{format} {w}x{h}: something old is left");
+            }
+            assert!(jobs.len() == 2 && jobs[0] == jobs[1], "{format} {w}x{h}: not the job of a clear");
+            println!("KIND landing format {format} {w}x{h}, undefined contents: the job of a clear");
+        }
+    }
+
+    /// A source that iDroid copies ahead in the turn itself (iOS's 68x72, `SMELT_SHARED_FRESH=1`) is there only once the turn has come: until then it is recorded and not ready. The job names the
+    /// page of just this copy, also where an older one lies in the same memory; what cannot be mapped is read. A copy that failed, or never came, refuses the landing, and nothing is sent.
+    #[test]
+    fn a_landing_takes_a_source_that_is_copied_in_its_turn() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::tests::a_landing_takes_a_source_that_is_copied_in_its_turn") { return }
+        use reims_vgpu_vulkan::offload::{Late, LateBytes, LateDmaBuf};
+        /// What becomes of the copy as the turn comes: it ran, it failed, or nothing.
+        struct Comes { fake: Fake, late: Late, ran: Option<bool> }
+        impl Turn for Comes {
+            fn vulkan_drew(&self) -> bool { false }
+            fn wait(&self, most: Duration) -> Result<(), String> {
+                match self.ran { Some(true) => self.late.ready(), Some(false) => self.late.fail("the source changed"), None => {} }
+                self.fake.wait(most)
+            }
+            fn done(&self, end: TurnEnd) { self.fake.done(end) }
+        }
+        const COPY_FD: i32 = 50;
+        const COPIES_LEN: u64 = 0x40_0000;
+        let Some(mut c) = case(100, 36, 128) else { return };
+        c.rec.textures.get_mut(&1).unwrap().shared = None;
+        c.rec.textures.get_mut(&3).unwrap().shared = None;
+        let (w, h) = { let t = &c.rec.textures[&3]; (t.width as usize, t.height as usize) };
+        let row = w * uipass::texel_bytes(c.rec.textures[&3].pixel_format as u32).unwrap() as usize;
+        let size = 0x53_0000;
+        let mut drawn = 0;
+        for (offset, ran) in [(Some(0x3000), Some(true)), (Some(0x9000), Some(true)), (None, Some(true)), (Some(0x3000), Some(false)), (Some(0x3000), None), (None, Some(false))] {
+            let bytes: Arc<Vec<u8>> = Arc::new((0..row * h).map(|i| (i * 7 + 3) as u8).collect());
+            let late = Late::default();
+            let copy = LateBytes::new(bytes.as_ptr() as usize, bytes.len(), row, bytes.clone());
+            late.recorded(copy.with_dmabuf(offset.map(|offset| LateDmaBuf { id: 101, fd: COPY_FD, offset, size: COPIES_LEN })));
+            let (rec, plan, ui) = c.made();
+            let mut rec = (*rec).clone();
+            rec.textures.get_mut(&3).unwrap().late = Some(late.clone());
+            let rec = Arc::new(rec);
+            let (k, seen) = kicker(&c.dir, &c.base, &[(COPY_FD, COPIES_LEN), (70, size)], false);
+            let mut buffer = crate::uisession::LandingBuffer::made(70, Arc::new(()));
+            let landing = buffer.next().unwrap();
+            let at = Buffer { fd: 70, offset: 0, size, bytes_per_row: 3120, rows: 1740, loaded: false };
+            let t = Comes { fake: Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() }, late, ran };
+            let mut make = || Ok(Ui { textures: crate::turn::textures(&rec, &plan)?, ..ui.clone() });
+            let mut taken = None;
+            let end = land(&c.maker(&k), &rec, &plan, &mut make, &at, &landing, &t, &Hands { looks: vec![1].into(), ..Hands::default() }, &mut |p| { taken = Some(p.snap.bufs.clone()); Ok(()) });
+            assert_eq!(t.fake.ends.take(), [TurnEnd::Untouched]);
+            let order = seen.lock().unwrap().order.join(" ");
+            if ran != Some(true) {
+                let Landed::NotDrawn(why) = end else { panic!("{offset:x?} {ran:?}: {end:?}") };
+                assert!(why.0 == "ui-copy" && taken.is_none() && !order.contains("kick"), "{offset:x?} {ran:?}: {why:?}, {order}");
+                continue;
+            }
+            assert!(matches!(end, Landed::Drawn { .. }), "{offset:x?}: {end:?}");
+            assert_eq!(order.contains(&format!("import {COPY_FD}")), offset.is_some(), "{order}");
+            let bufs = taken.unwrap();
+            let holds = |want: &[u32]| bufs.iter().any(|b| b.words.windows(want.len()).any(|w| w == want));
+            match offset {
+                // The entry of the page `at` bytes into the mapped memory: of this copy's, and not of the one an earlier turn brought.
+                Some(offset) => {
+                    let va = seen.lock().unwrap().imported.iter().find(|i| i.0 == COPY_FD).unwrap().1;
+                    let entry = |at: u64| uipass::image(&crate::turn::textures(&rec, &plan).unwrap()[0], va + at, Some(&Span { va: va + at, size: ((row * h) as u64).next_multiple_of(0x1000), row: w as u32, placed: false })).unwrap();
+                    assert_eq!([0x3000, 0x9000].map(|at| holds(&entry(at))), [offset == 0x3000, offset == 0x9000], "{offset:#x}");
+                }
+                None => assert!(holds(&bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect::<Vec<_>>()), "the job has not the copy's bytes"),
+            }
+            println!("KIND landing with a source copied in its turn, at {offset:x?}: {order}");
+            drawn += 1;
+        }
+        assert_eq!(drawn, 3);
+    }
+
+    /// Into a landing buffer in rows of the pass's own width the job is, word for word, the one into an image of iOS's of that size and those rows, for every size that was captured. Other
+    /// sizes go through the same check, and the picture is read by the buffer's rows. Any other length of a row is refused by name.
+    #[test]
+    fn a_landing_in_rows_of_its_own_is_the_job_into_an_image_of_that_size() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::tests::a_landing_in_rows_of_its_own_is_the_job_into_an_image_of_that_size") { return }
+        /// Every byte says which row of the buffer it lies in.
+        struct Rows(u64);
+        impl Cpu for Rows {
+            fn look(&self, _: i32, size: u64) -> Option<Vec<u8>> { Some((0..size).map(|i| (i / self.0 % 251) as u8).collect()) }
+            fn mark(&self, _: i32, _: u64, _: &[u64]) -> bool { panic!() }
+            fn fill(&self, _: i32, _: u64, _: u8) -> bool { true }
+            fn words(&self, _: i32, _: u64, _: &[u64]) -> Option<Vec<[u8; 4]>> { panic!() }
+        }
+        let own = |w: u32, bpp: u64| (w as u64 * bpp).next_multiple_of(128);
+        // 780 pixels rounded up are longer than the full rows, and those are taken for them.
+        let sizes = TARGET_SIZES.iter().filter(|s| s.0 != 32 && s.0 < 769).map(|&(w, h)| (BGRA8, 4u64, w, h));
+        let full = Desc::new(Target { width: 780, height: 1740, tiling: Tiling::Linear, format: Format::Bgra8 });
+        let wide = |bytes_per_row| Buffer { fd: 70, offset: 0, size: 0x530000, bytes_per_row, rows: 1740, loaded: false }.target(&full, (780, 1740)).map(|d| d.row_pixels()).map_err(|n| n.0);
+        assert_eq!((wide(3200), wide(3120)), (Err("landing-row".into()), Ok(780)));
+        for (format, bpp, w, h) in sizes.chain([(BGRA8, 4, 126, 126), (BGRA8, 4, 512, 224), (BGRA8, 4, 178, 208), (BGRA8, 4, 104, 32), (uipass::RGBA16F, 8, 98, 98), (uipass::RGBA16F, 8, 300, 300)]) {
+            let Some(mut c) = case(w, h, (own(w, bpp) / bpp) as u32) else { return };
+            c.rec.textures.get_mut(&1).unwrap().shared = None;
+            c.rec.textures.get_mut(&1).unwrap().pixel_format = format;
+            c.rec.pipelines.values_mut().for_each(|p| Arc::make_mut(p).colors[0].1 = format);
+            let source = c.rec.textures[&3].shared.unwrap();
+            let (rec, plan, mut ui) = c.made();
+            ui.format = format;
+            let size = (own(w, bpp) * h as u64).next_multiple_of(0x10000);
+            let (k, seen) = kicker(&c.dir, &c.base, &[(source.fd, source.size), (70, size)], false);
+            let k = k.on(uipass::target_for(w, h), uipass::target_format(format).unwrap());
+            let good = Buffer { fd: 70, offset: 0, size, bytes_per_row: own(w, bpp), rows: h, loaded: false };
+            let mut laid = None;
+            let mut go = |at: Buffer| {
+                let mut buffer = crate::uisession::LandingBuffer::made(70, Arc::new(()));
+                let landing = buffer.next().unwrap();
+                let t = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+                land(&c.maker(&k), &rec, &plan, &mut || Ok(ui.clone()), &at, &landing, &t, &Rows(at.bytes_per_row), &mut |p| { laid = Some((p.snap.bufs.clone(), p.snap.parts.clone(), p.ta.clone(), format!("{:?}", p.desc))); Ok(()) })
+            };
+            let Landed::Drawn { ours, before: None } = go(good) else { panic!("{format} {w}x{h}: {:?}", go(good)) };
+            let row = (w as u64 * bpp) as usize;
+            assert!(ours.len() == row * h as usize && ours.chunks(row).enumerate().all(|(y, r)| r.iter().all(|&b| b == (y % 251) as u8)), "{format} {w}x{h}: not read by its rows");
+            let class = |e: Landed| match e { Landed::NotDrawn(n) => n.0, e => format!("{e:?}") };
+            for bytes_per_row in [good.bytes_per_row + 128, good.bytes_per_row - 32] { assert_eq!(class(go(Buffer { bytes_per_row, ..good })), "landing-row", "{format} {w}x{h}") }
+            assert_eq!([class(go(Buffer { rows: h - 1, ..good })), class(go(Buffer { size: (own(w, bpp) * h as u64 - 1) / 0x1000 * 0x1000, ..good }))], ["landing-length"; 2], "{format} {w}x{h}");
+            let same = if format == BGRA8 && TARGET_SIZES.contains(&(w, h)) {
+                let Landed::Drawn { .. } = go(good) else { panic!() };
+                let mut pics = pictures(&rec, &plan).unwrap();
+                pics.target = Ok(Picture { id: 100, fd: 70, size, row: (own(w, bpp) / bpp) as u32, width: w, height: h, format: BGRA8, offset: 0 });
+                let p = prepare(&c.maker(&k), &ui, &pics, &rec).unwrap();
+                let (bufs, parts, ta, desc) = laid.take().unwrap();
+                assert!(bufs == p.snap.bufs && parts == p.snap.parts && ta == p.ta, "{w}x{h}: not the job into an image");
+                // `force` alone is another: the image's size was captured, a landing's need not be.
+                assert_eq!(desc.replace("force: true", "force: false"), format!("{:?}", p.desc).replace("force: true", "force: false"), "{w}x{h}");
+                "the job into an image"
+            } else { "checked" };
+            println!("KIND landing format {format} {w}x{h} in rows of {} bytes, {size:#x} in all: {same}", good.bytes_per_row);
+        }
     }
 
     /// Into iOS's image: Vulkan done, then the imports and the submit, then Vulkan again; and it goes on however ours ends.
@@ -1517,8 +1965,8 @@ pub(crate) mod tests {
         let textures: BTreeMap<_, _> = ui.textures.iter().enumerate().filter(|(_, t)| [70, 80, 115].contains(&t.format))
             .map(|(i, t)| (i, of(i as u64 + 1, t.format as u64, t.width, t.height))).collect();
         let t = of(0, BGRA8, ui.width, ui.height);
-        let pics = Pictures { target: t.target().map(|_| t), textures, placed: BTreeMap::new() };
-        let m = Maker { kicker, base, pipes, reload: None };
+        let pics = Pictures { target: t.target().map(|_| t), textures, placed: BTreeMap::new(), rings: BTreeMap::new() };
+        let m = Maker { kicker, base, pipes, reload: None, rings: false };
         let p = prepare(&m, ui, &pics, &Arc::new(PassRecord::default())).unwrap_or_else(|e| panic!("{e:?}"));
         (p.snap, p.textures.len(), pics.target.is_ok())
     }

@@ -205,6 +205,8 @@ pub(crate) mod draw {
             let pm = BufferSet::new();
             let pm_global = pm.add(mem.alloc(Place::At(0xfa_4000_0000), 0x41000, PM_FLAGS, PM)?);
             let change = crate::kickopts::get().map_err(|e| JobError::Kmd(input(e)))?;
+            #[cfg(feature = "hybrid")]
+            if let Some(why) = crate::kickopts::homeless(snap) { return Err(JobError::Kmd(input(why))) }
             let fl_global = FreeList::new(&mem, pm_global, None, 0x100, 0xd, change.global, 0x10000)?;
             let mut sync: Option<SyncBlock> = None;
             let mut sets: Vec<HwrtSet> = Vec::new();
@@ -456,7 +458,7 @@ pub(crate) mod draw {
             /// Gives the job in this memory to the kernel. Nothing of the job before it may still run. `ta`: its TA command, if not
             /// `build::ta(d)`. `after`: jobs of other connections of ours that must be done first; the GPU waits for them.
             /// `file`: another driver's sync file instead (`uisession::Session::kick_behind_another_driver`).
-            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], ta: &[u32], job: u32, after: &[&smelt_kmd::Fence], file: Option<std::os::fd::BorrowedFd>) -> Result<Flight> {
+            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], ta: &[u32], job: u32, after: &[&smelt_kmd::Fence], file: Option<std::os::fd::BorrowedFd>, spill: Option<&smelt_kmd::SpillBuffer>, pixels: bool) -> Result<Flight> {
                 let (_, rctx, sets, sync) = self.lists.as_ref().ok_or(Error::NoHandle("contexts"))?;
                 for k in 0..2 {
                     sync.set(4 + k, 0)?;
@@ -473,10 +475,14 @@ pub(crate) mod draw {
                 };
                 crate::uisession::lap("before-kick");
                 let (began, began_ns) = (Instant::now(), smelt_kmd::transport::monotonic_ns());
-                let (fta, f3d) = rctx.kick_after(&RenderKick { spill: None,
+                let kick = RenderKick { spill,
                     hwrt: &sets[2], sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
                     update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: tla, timeline_3d: tl3, job_ref: job,
-                }, after.as_ref())?;
+                };
+                let (fta, f3d) = match &after {
+                    Some(a) if pixels => rctx.kick_pixels_after(&kick, a)?,
+                    a => rctx.kick_after(&kick, a.as_ref())?,
+                };
                 Ok(Flight { ta: fta, d3: f3d, _timelines: own, began, began_ns, kick_us: began.elapsed().as_micros() as u64, waits: after.map_or(0, |a| a.count) })
             }
 
@@ -499,6 +505,15 @@ pub(crate) mod draw {
             pub(crate) unsafe fn wrap(&self, va: u64, ptr: *mut u8, len: u64) -> Result<Buffer<'static>> {
                 // SAFETY: the caller's contract.
                 unsafe { self.mem.wrap_host(Place::At(va), ptr, len, WRAP_FLAGS) }
+            }
+
+            /// [`Ground::wrap`] of memory that is iOS's: mapped so that the GPU cannot write there, whatever a job says.
+            ///
+            /// # Safety
+            /// As [`Ground::wrap`].
+            pub(crate) unsafe fn wrap_to_read(&self, va: u64, ptr: *mut u8, len: u64) -> Result<Buffer<'static>> {
+                // SAFETY: the caller's contract.
+                unsafe { self.mem.wrap_host_to_read(Place::At(va), ptr, len, WRAP_FLAGS) }
             }
 
             /// Nothing is freed any more: a fence came too late.
@@ -1108,6 +1123,8 @@ pub struct HostRegion {
     late: Option<LateFill>,
     /// The memory is this one instead, not mapped here (`guest_tex::late_dmabufs`).
     dmabuf: Option<reims_vgpu_vulkan::offload::LateDmaBuf>,
+    /// It is a block of memory that iOS's buffers lie in, by this number (`uirings`).
+    block: Option<u64>,
 }
 
 /// A frame's pixels to come, `rows` rows of `row` bytes without gaps.
@@ -1131,11 +1148,21 @@ impl HostRegion {
     /// `release` runs (at the drop; never after a hang), and is not read or written by anyone else while the
     /// executor that holds it lives.
     pub unsafe fn new(ptr: *mut u8, len: usize, release: Option<Box<dyn FnOnce() + Send + Sync>>) -> HostRegion {
-        HostRegion { ptr, len, release, late: None, dmabuf: None }
+        HostRegion { ptr, len, release, late: None, dmabuf: None, block: None }
     }
     /// `len` bytes of `dmabuf`, kept as long as `keep`: for a session's textures alone.
     pub fn of_dmabuf(dmabuf: reims_vgpu_vulkan::offload::LateDmaBuf, len: usize, keep: impl Send + Sync + 'static) -> HostRegion {
-        HostRegion { ptr: std::ptr::null_mut(), len, release: Some(Box::new(move || drop(keep))), late: None, dmabuf: Some(dmabuf) }
+        HostRegion { ptr: std::ptr::null_mut(), len, release: Some(Box::new(move || drop(keep))), late: None, dmabuf: Some(dmabuf), block: None }
+    }
+    /// Memory that iOS's buffers lie in, of this number and no other's as long as `keep` lives: the GPU reads it, iOS writes it (`uirings`).
+    ///
+    /// # Safety
+    /// `ptr..ptr + len` is a page-aligned mapping of this process that stays as long as `keep`.
+    pub unsafe fn of_block(ptr: *mut u8, len: usize, number: u64, keep: impl Send + Sync + 'static) -> HostRegion {
+        HostRegion { ptr, len, release: Some(Box::new(move || drop(keep))), late: None, dmabuf: None, block: Some(number) }
+    }
+    pub fn block(&self) -> Option<u64> {
+        self.block
     }
     fn tex(&self, va: u64) -> draw::job::Tex {
         draw::job::Tex { va, ptr: self.ptr, len: self.len as u64, dmabuf: self.dmabuf.map(|d| (d.id, d.fd)) }
@@ -1391,14 +1418,16 @@ impl PvrExecutor {
     /// `transport` opens a connection per submit (the render node on the phone, a recorder in tests). `data_dir`
     /// holds tri.cmd and tri_va.bin. `region` is the render target memory.
     pub fn new(transport: TransportFactory, data_dir: PathBuf, shaders: KnownShaders, region: HostRegion) -> PvrExecutor {
+        // The user's limits stand once, in `sync`; every session of this executor takes them from here.
+        let limits = crate::sync::Limits::default();
         PvrExecutor {
             transport,
             data_dir,
             shaders,
             region: std::sync::Arc::new(region),
             wait_ms: 1000,
-            hang_us: 5000,
-            total_us: 20000,
+            hang_us: limits.after_kick.as_micros() as u64,
+            total_us: limits.total.as_micros() as u64,
             max_sessions: 1,
             state: Mutex::new(State { hung: false, runs: Vec::new(), kept: Vec::new(), session: None, sessions: 0, ui: None, shown: None, late: false }),
         }
@@ -1766,6 +1795,11 @@ impl PvrExecutor {
         r
     }
 
+    #[cfg(test)]
+    pub(crate) fn ui_trusted(&self) -> (bool, u32) {
+        self.state.lock().ui.as_ref().map_or((true, 0), |ui| ui.trusted())
+    }
+
     /// For a tool, before its first job ([`Session::let_kicks_wait_for_others`](crate::uisession::Session::let_kicks_wait_for_others)); after [`ui_with`](Self::ui_with).
     pub fn ui_let_kicks_wait_for_others(&self) -> Result<(), ExecError> {
         self.state.lock().ui.as_mut().ok_or(ExecError::Hung)?.let_kicks_wait_for_others()
@@ -1804,6 +1838,11 @@ impl PvrExecutor {
         r
     }
 
+    /// [`crate::uisession::Session::idle`].
+    pub fn ui_idle(&self) {
+        if let Some(ui) = &mut self.state.lock().ui { ui.idle() }
+    }
+
     /// Looks for what the GPU wrote into the memory of the UI jobs that somebody waited for (`uisession::Beside::ask`): the slot's next job waits for
     /// it otherwise.
     pub fn ui_look_due(&self) {
@@ -1822,6 +1861,11 @@ impl PvrExecutor {
     pub fn ui_with(&self, settings: crate::uisession::Settings) {
         let limits = crate::uisession::Limits { wait_ms: self.wait_ms, hang_us: self.hang_us, total_us: self.total_us };
         self.state.lock().ui.get_or_insert_with(|| crate::uisession::Session::with(limits, settings));
+    }
+
+    /// See [`Session::let_pixels_wait`](crate::uisession::Session::let_pixels_wait).
+    pub fn ui_let_pixels_wait(&self) -> Result<(), ExecError> {
+        self.state.lock().ui.as_mut().ok_or(ExecError::Hung)?.let_pixels_wait()
     }
 
     /// See [`Session::fence`](crate::uisession::Session::fence).
@@ -1939,6 +1983,10 @@ impl PvrExecutor {
             return Err(ExecError::Overlap(why));
         }
         if let Some(why) = snap.parts.get("3D").and_then(|w| crate::kickopts::crowded(d, w, &|a, n| snap.find(a, n).map(|(i, k)| snap.bufs[i].words[k..k + n].to_vec()))) {
+            return Err(ExecError::Overlap(why));
+        }
+        #[cfg(feature = "hybrid")]
+        if let Some(why) = crate::kickopts::homeless(snap) {
             return Err(ExecError::Overlap(why));
         }
         if !st.session.as_ref().is_some_and(|s| s.fits(d, snap)) {
@@ -2164,6 +2212,55 @@ pub fn band_corners(pos: &[[f32; 2]]) -> Result<[[f32; 2]; 3], ExecError> {
         }
     }
     Ok(corners)
+}
+
+#[cfg(test)]
+mod time_limit_tests {
+    use super::*;
+
+    fn new() -> PvrExecutor {
+        let make = || Ok(Box::new(smelt_kmd::Recorder::new(false)) as Box<dyn Transport>);
+        // SAFETY: nothing of the region is ever touched: no job is made.
+        PvrExecutor::new(Box::new(make), PathBuf::new(), Default::default(), unsafe { HostRegion::new(std::ptr::null_mut(), 0, None) })
+    }
+
+    /// The user's safety limits, in what really runs our jobs: 5 ms from the kick's return and 20 ms with the kick, in a new executor and in a session of the UI's made from it.
+    #[test]
+    fn a_new_executor_has_the_agreed_limits() {
+        let exec = new();
+        assert_eq!((exec.hang_us, exec.total_us), (5_000, 20_000));
+        #[cfg(feature = "hybrid")]
+        {
+            exec.ui_with(crate::uisession::Settings { slots: 1, tails: true, look: false, append: false, timelines: false, fences: false });
+            assert_eq!(exec.state.lock().ui.as_ref().unwrap().limits(), (5_000, 20_000));
+        }
+    }
+
+    /// The limits beside Vulkan (50 ms, or no fence for 300; over 5 only said in the log) are an executor's that was told so, and of its sessions; a new one has the others. And only the shadow mode tells
+    /// one: no tool for iOS off does, nor anything else of the library.
+    #[test]
+    #[cfg(feature = "hybrid")]
+    fn the_limits_beside_vulkan_are_the_shadow_modes_alone() {
+        let mut exec = new();
+        exec.beside_vulkan();
+        assert_eq!((exec.wait_ms, exec.hang_us, exec.total_us), (300, 50_000, u64::MAX));
+        assert_eq!(PvrExecutor::SCREEN_LATE_US, 5_000);
+        exec.ui_with(crate::uisession::Settings { slots: 1, tails: true, look: false, append: false, timelines: false, fences: false });
+        assert_eq!(exec.state.lock().ui.as_ref().unwrap().limits(), (50_000, u64::MAX));
+        let other = new();
+        assert_eq!((other.hang_us, other.total_us), (5_000, 20_000));
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let call = concat!(".beside_", "vulkan()");
+        let who = |dir: &str| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(here.join(dir)).unwrap().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "rs"))
+                .filter(|p| std::fs::read_to_string(p).unwrap().contains(call)).map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        assert!(who("examples").is_empty(), "a tool for iOS off has the limits beside Vulkan: {:?}", who("examples"));
+        // This file: the test above.
+        assert_eq!(who("src"), ["pvrexec.rs", "uilive.rs"]);
+    }
 }
 
 #[cfg(test)]

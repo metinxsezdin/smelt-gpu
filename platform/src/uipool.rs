@@ -32,8 +32,7 @@ thread_local!(static POOL: RefCell<Pool> = RefCell::default());
 /// `SMELT_UI_FAST=1`: the same jobs and the same checks, with fewer copies on the way (`uipass`): what is compared is compared where it lies, and what is written is not gathered first.
 #[cfg(not(test))]
 pub fn fast() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SMELT_UI_FAST").is_ok_and(|v| v == "1"))
+    crate::ways::FAST.on()
 }
 #[cfg(test)]
 thread_local!(pub(crate) static FAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
@@ -69,7 +68,9 @@ pub fn copy(s: &Snapshot) -> Snapshot {
         words.extend_from_slice(&b.words);
         Buf { va: b.va, flags: b.flags, words }
     }).collect();
-    Snapshot { parts: s.parts.clone(), bufs }
+    let s = Snapshot { parts: s.parts.clone(), bufs };
+    fresh(&s);
+    s
 }
 
 /// Where the pass's own data lies (`uipass::DATA_VA`): new in every job.
@@ -98,6 +99,28 @@ struct Work {
 }
 
 thread_local!(static WORK: RefCell<Work> = RefCell::default());
+// Jobs that are not made here but kept (`uikeep`), while their memory is on its way: where its words lie, and what [`changes`] is to say of them.
+thread_local!(static LENT: RefCell<Vec<(Vec<usize>, Changes)>> = RefCell::default());
+
+fn lies(s: &Snapshot) -> Vec<usize> {
+    s.bufs.iter().map(|b| b.words.as_ptr() as usize).collect()
+}
+
+/// `s` is a kept job on its way to a slot: it differs from its base where `c` says.
+pub fn lent(s: &Snapshot, c: Changes) {
+    LENT.with_borrow_mut(|l| l.push((lies(s), c)));
+}
+
+/// It is back.
+pub fn returned(s: &Snapshot) {
+    let at = lies(s);
+    LENT.with_borrow_mut(|l| l.retain(|(x, _)| *x != at));
+}
+
+/// New memory at these places: what was said of a job that never came back is not true of the one that lies there now.
+fn fresh(s: &Snapshot) {
+    LENT.with_borrow_mut(|l| l.retain(|(x, _)| !x.iter().any(|a| s.bufs.iter().any(|b| b.words.as_ptr() as usize == *a))));
+}
 
 fn first(s: &Snapshot) -> usize {
     s.bufs.first().map_or(0, |b| b.words.as_ptr() as usize)
@@ -133,6 +156,7 @@ pub fn start(base: &Snapshot, stamp: u64) -> Snapshot {
         WORK.with_borrow_mut(|w| w.kept.clear());
         copy(base)
     });
+    fresh(&s);
     WORK.with_borrow_mut(|w| {
         (w.job, w.stamp) = (first(&s), stamp);
         w.base.clear();
@@ -204,8 +228,9 @@ pub struct Changes {
     pub base: Vec<u64>,
 }
 
-/// Those of `s`. None: it is not the job made last by [`start`] on this thread.
+/// Those of `s`. None: it is not the job made last by [`start`] on this thread, nor a kept one ([`lent`]).
 pub fn changes(s: &Snapshot) -> Option<Changes> {
+    if let Some(c) = LENT.with_borrow(|l| if l.is_empty() { None } else { let at = lies(s); l.iter().find(|(x, _)| *x == at).map(|(_, c)| c.clone()) }) { return Some(c) }
     WORK.with_borrow(|w| (w.job == first(s) && w.job != 0 && !w.off).then(|| Changes { wrote: w.log.clone(), stamp: w.stamp, base: w.base.clone() }))
 }
 
