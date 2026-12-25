@@ -774,6 +774,51 @@ first and after the last of the row, so a drop in the middle is seen only by its
 **land5: right by its frozen bar.** 40 of 40 dry landings of 126x126 are EQUAL to Vulkan's picture; Vulkan was held 3.3 ms (median). land2 to land4 landed nothing: the job's length was not the buffer's (cured, diff b3), then a size whose passes neither load nor clear (they are drawn as clears now).
 **land68 says nothing:** each of its 560 passes had its source copied ahead (a 42x46 picture, 16 KiB), and none was drawn. Our landing looked for the copies before it waited for its turn, when they had not run; behind the wait they were there, and were taken for mapped. The way into shared images waits first. Found by reading; the cure is a846dece5ad5ac379's.
 
+### 16. A row with a pass of undefined contents (2026-12-25; off, not on the phone)
+`SMELT_UI_ROW_DONTCARE=1` beside `SMELT_UI_ROW=1`. A pass that neither loads nor clears was refused (`row-undefined`), and its whole row with it. With the switch it goes by the rule of a single landing (land5): drawn as a clear to zero, and only once an equal copy of just these
+draws had every pixel written. Without that copy the row is Vulkan's, and the next such pass is copied, three times at most; if its draws leave pixels out, the refusal has its name again. The proof is asked for once more when the row is drawn.
+
+**What it admits today: nothing.** iDroid's rows are passes into the levels of one texture, and no such pass has undefined contents (`$PVRSP/landing/dontcare/count.py`, `phone.py`):
+| | counted | rows | with undefined contents |
+|---|---|---|---|
+| Today's row [rec, run1, all 21,569 passes] | next to each other, each another level of one texture, not loaded | 1,792 (7,217 passes) | **0** |
+| the same [phone, the compared passes of all logs] | passes into a further level: 731 | all clear | **0** |
+| Any landings next to each other, one format [rec] | not built | 2,217 (8,400 passes) | 1 (2 passes) |
+| The row from event to event, screen and loads too (section 10) [rec] | not built | 1,598 of 1,730 that the planner takes whole | **298** (4,054 passes, 326 of them undefined) |
+| the same [phone, 8 runs with the line `turn: rows:`] | the line names 8 or 16 of 512 orders, 48 to 65 % of the rows | 41,000 to 58,400 a run | 5,300 to 12,400 at least |
+
+- iOS's 331 such passes in run1 have one level each; 283 stand right behind a pass of the screen and 317 right before one. So the rule is worth something only when a row holds the screen as well: then for about one row in five.
+- Of 856 compared passes with undefined contents on the phone 814 had every pixel written (126x126: 513 of 523; 164x164: 143 of 164; 174x174: 85 of 96; 212x212, 208x208, 294x294: all 73). The others stay refused.
+
+### 17. RGBA16F landings: what is decoded and what is not (2026-12-25, on paper; from the notes and tests, the captures were not read anew)
+**Which passes** [rec, run1]: 3,563 into RGBA16F, 2,204 load and 1,359 clear, none is undefined. Every clear is zero (17 of 17 kinds). The planner takes 1,955 and 1,318 of them that fit into 780x1740; 240 more load 832x1792.
+**On the phone:** 341 compared by copies, all EQUAL bit for bit (114 cleared in 41 sizes, 227 loaded in 7), in our full target. A landing: none yet; what came on the phone loaded, and iDroid offers no landing that loads.
+
+**One that clears, full rows: nothing is missing.** The job is the one that was EQUAL by copies, word for word; the target's address and its memory's length (0xa60000) are all that differs, and both follow the rule BGRA8's landings showed. Tested on the Mac. *It needs a run:* `SMELT_UI_LANDING_SIZE` unset or set to a size that clears.
+
+| Field | Seen with | Decoded? |
+|---|---|---|
+| Image state, width and height ((W-1) & 31, (W-1) >> 5, H-1) | 8 widths and more, 32 to 832 [cap] | yes |
+| Image state +0xc and 3D +0x10c, pixels from row to row | 112, 304, 784 for widths 100, 300, 780, RGBA16F alone, cleared (capshare2, capshare1); rows as long as the width at 8 sizes | yes |
+| Clear values as halves at tile words 0 and 1 | exact halves; how others are rounded was not measured | for exact ones; others `ui-clear-colour`. iOS asks for zero only |
+| End-of-tile words 0400019c / 0000019c, 3D +0xf8 001a2100, state +0 000e029c | the same in every capture of the format in rows | constants of the format: they say nothing of other formats |
+| Colour 0 at tile word 0 | word 0 only, in all captures and grabs | not a field for us: any other word is `ui-tile` |
+| Background for a load: descriptor's mask 000f0002, 3 clear words, 04001100 | 4 sizes, constant (capui1 `h_*_ld`) | taken as they are, for RGBA16F + RGBA16F alone |
+| The loading program, 15 words | the same in capui1, cap21 and iOS's grabs | **no.** Used whole; its first bits are not understood |
+| Partial render of these formats: 3D +0x1f0, +0x220 bit 19, the common reload program | one form, never seen at work | **no.** Such a pass must fit without one (`Load::fits`); `SMELT_UI_SPILL` does not cover it |
+
+**One that clears, own rows:** each field above is decoded, but no capture has them together: rows longer than the width were captured for RGBA16F alone, and RGBA16F with the second RGBA16F behind it only in rows as long as the width (5 sizes). The code makes that job already (test 98x98). So the first such landing shows something new and goes by itself, after own rows in BGRA8.
+436 passes (293 clear, 143 load) have a side under 20, where `passes::rgba16f_target` refuses a target of that size; a landing in own rows goes past that rule (`force`), as in section 13, 2. With full rows the question does not arise.
+
+**One that loads (62 % of them): the words are there, the contents are not.**
+1. *iDroid:* `lands` refuses a pass that loads. Needed: what the level holds copied into the landing buffer ahead of the turn, in the buffer's rows, and `RecLanding::loaded` set. Our half takes that already (`land`, `Buffer::loaded`; tests with a load, both formats).
+2. *Full rows:* no word is missing; the same job loaded right by copies 227 times.
+3. *Own rows and a load:* **not captured in any format pair of RGBA16F.** SHARED-TARGETS had it as an open cell (two attachments, RGBA16F, LOAD, longer rows). By the rule: three row lengths with a load, for the pair RGBA16F + RGBA16F, before the code may make it. `target` does not tell a load from a clear today, so this refusal has to be written (`landing-row-load`) when loads come.
+4. *In a row* (section 14) a pass that loads what an earlier one drew needs that picture in its own buffer: a copy between two jobs, or both in one buffer. Neither is written.
+
+**832x1792** (240 passes, all load): 0xb60000 bytes in rows of 832, just what our map has room for; iDroid's landings end at 780x1740. A target of that size was captured with this very pair, loaded.
+**In this order:** a size that clears, full rows; loads with full rows, once iDroid copies ahead; own rows with a clear; the capture with three row lengths; own rows with a load.
+
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).
