@@ -2693,6 +2693,10 @@ pub(crate) mod tests {
     #[cfg(feature = "turn")]
     static LANDED: Mutex<Vec<(usize, u8)>> = Mutex::new(Vec::new());
 
+    /// What "the GPU" filled whole buffers with, by descriptor.
+    #[cfg(feature = "turn")]
+    static SHADES: Mutex<BTreeMap<i32, u8>> = Mutex::new(BTreeMap::new());
+
     #[cfg(feature = "turn")]
     struct Sees;
     #[cfg(feature = "turn")]
@@ -2701,6 +2705,7 @@ pub(crate) mod tests {
         fn look(&self, fd: i32, n: u64) -> Option<Vec<u8>> {
             let mut all = vec![crate::iosgpu::UNWRITTEN; n as usize];
             if (LANDING_FD..LANDING_FD + 3).contains(&fd) { LANDED.lock().unwrap().iter().for_each(|&(at, v)| all[at] = v) }
+            if let Some(shade) = SHADES.lock().unwrap().get(&fd) { all.fill(*shade) }
             Some(all)
         }
         fn mark(&self, _: i32, _: u64, _: &[u64]) -> bool { true }
@@ -3642,6 +3647,115 @@ pub(crate) mod tests {
         }
     }
 
+    /// A recorded pass as a blur's step into level `n` of a texture of `(w, h, levels)`: the first reads a texture of its own, each other one the level before, which its data name as `asked`.
+    /// `all`: what every level holds afterwards.
+    #[cfg(feature = "rows")]
+    fn level_pass(blur: &Arc<RecPipeline>, (w, h, levels): (u64, u64, u32), n: u32, asked: f32, all: Vec<u8>) -> PassRecord {
+        let mut r = record(blur, w >> n, h >> n, vec![]);
+        let t = r.textures.get_mut(&1).unwrap();
+        (*t, t.mipmap_level_count) = (texture(80, w, h), levels as u64);
+        t.late = Some(late(all, 4 * w as usize));
+        (r.after, r.level) = (t.late.clone(), n);
+        let mut outside = texture(80, 16, 16);
+        outside.late = Some(late((0..16 * 16 * 4).map(|i| i as u8).collect(), 64));
+        r.textures.insert(4, outside);
+        let mut data = vec![1u8; 0x3000];
+        data[0x800..0x804].copy_from_slice(&asked.to_le_bytes());
+        r.buffers.insert(20, RecBuffer::new(0x3000, move || Some(data.clone())));
+        for c in &mut r.cmds {
+            match c {
+                RecCmd::FragmentTexture { texture, .. } => *texture = Some(if n > 0 { 1 } else { 4 }),
+                RecCmd::FragmentSampler { filters, .. } => *filters = Some([1, 1, 2]),
+                RecCmd::Scissor(s) => *s = [0, 0, w >> n, h >> n],
+                _ => {}
+            }
+        }
+        r
+    }
+
+    /// Both real halves of a row: iDroid's hook over real command buffers on this Mac's GPU, which draws the levels, and our session with its jobs, which goes to a kernel that is fake and a GPU that
+    /// draws nothing. Made up is only what the passes draw (iDroid's kit has none, so a recorded pass's draws are put into its records) and what the CPU finds in our buffers.
+    #[cfg(feature = "rows")]
+    #[test]
+    fn both_halves_of_a_row() {
+        use crate::uishared::tests::kicker;
+        use reims_vgpu_vulkan::rt_platform::rowkit;
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let vulkan = format!("{}/Android/sdk/emulator/lib64/vulkan", std::env::var("HOME").unwrap_or_default());
+        let icd = format!("{vulkan}/MoltenVK_icd.json");
+        if !Path::new(&icd).exists() { return println!("SKIP: no MoltenVK") }
+        if !uisession::tests::as_on_the_phone_with("uilive::tests::both_halves_of_a_row", &[("SMELT_UI_SLOTS", "6"), ("SMELT_HYBRID", "shadow"), ("VK_DRIVER_FILES", &icd), ("DYLD_LIBRARY_PATH", &vulkan)]) { return }
+        let (Some((dir, base)), Some((p, found))) = (base(), fixed_which(true, |p| p.fields.iter().any(|f| f.stage == Stage::Fragment && matches!(f.kind, Kind::Buffer { slot: 1, .. })))) else { return println!("SKIP: no pm4 or grabs") };
+        let blur = Arc::new(RecPipeline { fragment: Some(Arc::new(RecFn { name: "variable_blur_downsample_frag_lph".into(), ..Default::default() })), ..(*p).clone() });
+        let ([w, h], levels) = (rowkit::SIZE.map(u64::from), rowkit::LEVELS as u32);
+        let size = (780 * 4 * 1740u64).next_multiple_of(0x10000);
+        let (k, seen) = kicker(&dir, &base, &[0, 1, 2, 3, 4, 5, 6, 7].map(|i| (LANDING_FD + i, size)), false);
+        seen.lock().unwrap().open = Some(Default::default());
+        uichain::ON.set(true);
+        let settings = Settings { most: 60, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false };
+        let (mut exec, ui) = start(k, base, found, settings);
+        // The first asks for no level of its own; the others for the one before.
+        let asked = |n: u32| if n == 0 { 9.0 } else { (n - 1) as f32 };
+        let whole = vec![crate::iosgpu::UNWRITTEN; (0..levels).map(|n| ((w >> n) * (h >> n) * 4) as usize).sum()];
+        let mut seq = 0;
+        for n in 0..levels {
+            let r = level_pass(&blur, (w, h, levels), n, asked(n), whole.clone());
+            let p = plan(&r, sampled).unwrap();
+            if ui.state().proved_by_copies(&p) { continue }
+            assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
+            ui.state().equal(&p.shape, &[0], &[SHOWN]);
+        }
+        // The hook's row with the draws of a recorded pass: its pictures, buffers, levels, numbers and what it says of who drew what stay.
+        let graft = { let blur = blur.clone(); move |row: &offload::RowRecord| offload::RowRecord { passes: row.passes.iter().enumerate().map(|(k, p)| {
+            let mut r = level_pass(&blur, (w, h, levels), k as u32, asked(k as u32), vec![]);
+            let target = p.record.colors.iter().find(|c| c.index == 0).expect("colour 0").texture;
+            r.textures.insert(1, p.record.textures[&target].clone());
+            let reads = p.record.cmds.iter().find_map(|c| if let RecCmd::FragmentTexture { texture, .. } = c { *texture } else { None }).expect("it samples something");
+            if reads != target { r.textures.insert(4, p.record.textures[&reads].clone()); }
+            (r.after, r.landing, r.level, r.before) = (p.record.after.clone(), p.record.landing.clone(), p.record.level, None);
+            assert!(p.drawn.iter().all(|d| d.texture == target), "pass {k}: {:?}", p.drawn);
+            offload::RowPass { seq: p.seq, record: Arc::new(r), drawn: p.drawn.iter().map(|d| offload::RowSource { texture: 1, levels: d.levels.clone() }).collect() }
+        }).collect() } };
+        // `wrong`: the level our GPU draws in another shade than Vulkan's.
+        static SHADE: AtomicU8 = AtomicU8::new(0);
+        static WRONG: AtomicU8 = AtomicU8::new(9);
+        let ask = { let (ui, graft) = (ui.clone(), graft.clone()); move |row: &offload::RowRecord| ui.row_asked(&graft(row)) };
+        let give = { let ui = ui.clone(); move |row: offload::RowRecord, turn: Arc<offload::SharedTurn>| {
+            // The hook's own thread.
+            uichain::ON.set(true);
+            for (k, p) in row.passes.iter().enumerate() {
+                let fd = p.record.landing.as_ref().expect("a landing for each").memory.fd;
+                SHADES.lock().unwrap().insert(fd, SHADE.load(Ordering::SeqCst) + 1 + k as u8 + (WRONG.load(Ordering::SeqCst) == k as u8) as u8);
+            }
+            ui.row_given(graft(&row), turn)
+        } };
+        let Some(kit) = rowkit::Kit::new(true, Box::new(exec), Box::new(ask), Arc::new(give), Some(LANDING_FD)) else { return println!("SKIP: no device") };
+        for (n, shade, wrong, want) in [(1u32, 0x20u8, 9u8, [0u32, 1, 0]), (2, 0x40, 9, [0, 2, 0]), (3, 0x60, 2, [0, 2, 1])] {
+            std::thread::sleep(Duration::from_millis(260));
+            { let mut l = seen.lock().unwrap(); l.order.clear(); l.behind.clear(); }
+            SHADE.store(shade, Ordering::SeqCst);
+            WRONG.store(wrong, Ordering::SeqCst);
+            let made = kit.draw(shade);
+            made.finish();
+            let until = Instant::now() + Duration::from_secs(60);
+            loop {
+                let (idle, sum, said) = { let s = ui.state(); (s.turn == Turn::Idle, s.rows.good + s.rows.nothing + s.rows.different, format!("{:?} {:?}", s.rows, s.counts.refused)) };
+                if idle && sum == n { break }
+                assert!(Instant::now() < until, "{n}: {said}; the hook: {:?}", kit.said());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let l = seen.lock().unwrap();
+            let did = l.order.join(" ");
+            assert!(did.matches("kick").count() == 4 && l.behind == [false, true, true, true], "{n}: {did}; {:?}", l.behind);
+            let s = ui.state();
+            assert_eq!(([s.rows.good, s.rows.nothing, s.rows.different], s.over.is_none()), (want, true), "{n}: {:?}", s.counts.refused);
+            println!("KIND both halves, row {n}: {did}; the hook: {:?}", kit.said());
+        }
+        assert_eq!(kit.said().get("row: given"), Some(&3), "{:?}", kit.said());
+        kit.over();
+        uichain::ON.set(false);
+    }
+
     /// Three levels of a texture as one row, as iDroid gives it: not before each pass was proved by copies, not two so close together. One wait for Vulkan, three jobs, Vulkan goes on once, and
     /// every level is compared with its own part of the one copy. Buffers left as they were prove nothing, a pixel off ends the rows. A row that cannot be ours is refused before it has a turn,
     /// and one whose data name another level sends nothing.
@@ -3667,29 +3781,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed_which(true, |p| p.fields.iter().any(|f| f.stage == Stage::Fragment && matches!(f.kind, Kind::Buffer { slot: 1, .. })))) else { return println!("SKIP: no pm4 or grabs") };
         let (w, h, levels) = (40u64, 120u64, 3u32);
         let blur = Arc::new(RecPipeline { fragment: Some(Arc::new(RecFn { name: "variable_blur_downsample_frag_lph".into(), ..Default::default() })), ..(*p).clone() });
-        // Into level `n`: the first reads a texture of its own, each other one the level before, which its data name.
-        let pass = |n: u32, asked: f32, all: Vec<u8>| {
-            let mut r = record(&blur, w >> n, h >> n, vec![]);
-            let t = r.textures.get_mut(&1).unwrap();
-            (*t, t.mipmap_level_count) = (texture(80, w, h), levels as u64);
-            t.late = Some(late(all, 4 * w as usize));
-            (r.after, r.level) = (t.late.clone(), n);
-            let mut outside = texture(80, 16, 16);
-            outside.late = Some(late((0..16 * 16 * 4).map(|i| i as u8).collect(), 64));
-            r.textures.insert(4, outside);
-            let mut data = vec![1u8; 0x3000];
-            data[0x800..0x804].copy_from_slice(&asked.to_le_bytes());
-            r.buffers.insert(20, RecBuffer::new(0x3000, move || Some(data.clone())));
-            for c in &mut r.cmds {
-                match c {
-                    RecCmd::FragmentTexture { texture, .. } => *texture = Some(if n > 0 { 1 } else { 4 }),
-                    RecCmd::FragmentSampler { filters, .. } => *filters = Some([1, 1, 2]),
-                    RecCmd::Scissor(s) => *s = [0, 0, w >> n, h >> n],
-                    _ => {}
-                }
-            }
-            r
-        };
+        let pass = |n: u32, asked: f32, all: Vec<u8>| level_pass(&blur, (w, h, levels), n, asked, all);
         // All levels, untouched by "the GPU" but for one pixel in the second row of each.
         let theirs = |v: u8| -> Vec<u8> { (0..levels).flat_map(|n| { let (w, h) = ((w >> n) as usize, (h >> n) as usize); let mut b = vec![crate::iosgpu::UNWRITTEN; w * h * 4]; b[4 * w + 9] = v; b }).collect() };
         let size = (780 * 4 * 1740u64).next_multiple_of(0x10000);

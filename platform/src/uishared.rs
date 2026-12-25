@@ -1079,6 +1079,8 @@ pub(crate) mod tests {
                     };
                     log.kicks.push((cmd(offset_of!(InRender, cmd_ta), offset_of!(InRender, size_ta)), cmd(offset_of!(InRender, cmd_3d), offset_of!(InRender, size_3d))));
                     log.order.push("kick".into());
+                    // Its fence has the number of every other here, and is open until somebody waits.
+                    if let Some(open) = &mut log.open { open.clear() }
                     log.behind.push(i32_at(offset_of!(InRender, check_ta)) != -1);
                     assert_eq!(i32_at(offset_of!(InRender, check_3d)), -1, "a 3D alone waits for nobody");
                 }

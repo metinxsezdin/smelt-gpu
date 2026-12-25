@@ -1820,10 +1820,15 @@ pub(crate) mod tests {
     /// Whether this process has the switches of a run on the phone: a session, slim jobs, three slots. They are read once from the environment, so if it has not, the test `name` is run
     /// alone in a process that has, its lines KIND and SKIP are printed here, its failure fails this one, and the caller has nothing more to do.
     #[cfg(feature = "ui")]
-    pub(crate) fn as_on_the_phone(name: &str) -> bool {
+    pub(crate) fn as_on_the_phone(name: &str) -> bool { as_on_the_phone_with(name, &[]) }
+
+    /// The same with `more` switches, which go before the usual ones.
+    pub(crate) fn as_on_the_phone_with(name: &str, more: &[(&str, &str)]) -> bool {
         const PHONE: [(&str, &str); 5] = [("SMELT_UI_SESSION", "1"), ("SMELT_UI_SLIM", "1"), ("SMELT_UI_SLOTS", "3"), ("SMELT_UI_TAILS", "1"), ("SMELT_UI_LOAD", "1")];
-        if PHONE.iter().all(|(k, v)| std::env::var(k).is_ok_and(|x| x == *v)) { return true }
-        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).envs(PHONE).output().unwrap();
+        let all: BTreeMap<&str, &str> = PHONE.iter().chain(more).copied().collect();
+        // What the loader of the libraries takes for itself (`DYLD_`) may be gone from the environment.
+        if all.iter().filter(|x| !x.0.starts_with("DYLD_")).all(|(k, v)| std::env::var(k).is_ok_and(|x| x == *v)) { return true }
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).envs(&all).output().unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
         said.lines().filter(|l| l.starts_with("KIND") || l.starts_with("SKIP")).for_each(|l| println!("{l}"));
         let loud = |l: &&str| !l.starts_with("smelt-hybrid: replay-kick") && !l.starts_with("smelt-hybrid: kick-");
