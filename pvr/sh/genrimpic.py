@@ -142,7 +142,7 @@ THE STATE: iOS's two pipelines have 042e0f00 in item 1 of the state and the grou
 FOUR SUBMITS OF OURS, in this order, each once, each in a process of its own (ui_replay --draws, which loads the noise of before.bgra):
   1-live-recorded   a pass that iOS had (step4c, submit 569; it came out EQUAL on 2026-12-24 or before), its job AS IT WAS RECORDED, but only its last two draws, the rims.   REFERENCE if the fence came in time, it changed pixels and none
                     outside of the two draws' own. How near the model is, is reported and decides nothing: the job is iOS's own, so there is no layout to doubt. If it changes NOTHING, the run ends, and the fault is not in the table.
-  2-ours-recorded   the same two draws with our two programs, a job of these two alone.   GOES ON if the fence came in time, it changed something, and no pixel is more than 1 step from 1-live-recorded's.
+  2-ours-recorded   the same pass and draws with our two programs.   GOES ON if the fence came in time, it changed something, and no pixel is more than 1 step from 1-live-recorded's.
   3-live            iOS's programs, the 16 draws of the table.       REFERENCE under the conditions of the first, and each of the 16 changes pixels; and, as a guard against another wrong layout, of the pixels
                     the model changes at least 80 %% are within 2 steps of it, and no more than 1 %% of the others are more than 1 step from what they were.
   4-ours            our programs, the same 16 draws.                 PASSED: every one of the 1,357,200 pixels is 3-live's, bit for bit, and every one of 2-ours-recorded is 1-live-recorded's.
@@ -181,7 +181,7 @@ THE BAR, any time after:  python3 $PVRSP/rimpic3/genrimpic.py read $PVRSP/rimpic
 def bar(o):
     if os.path.exists(o + '/out'): raise SystemExit(o + '/out exists: already run')
     D = load(o); r = open(P + '/blurpic/run.sh').read(); x = 'one 2-live-noise && one 1-ours-recorded && one 3-ours-noise && echo "ALL THREE"'
-    for a, c in ((x, 'one 1-live-recorded 5..7 && one 2-ours-recorded 0..2 && one 3-live 0..16 && one 4-ours 0..16 && echo "ALL FOUR"'), ('$D/genblurpic.py read', '$D/genrimpic.py read'), ('D=$PVRSP/blurpic;', 'D=$PVRSP/rimpic3;'), ('(PASSED|REFERENCE)', '(PASSED|REFERENCE|GOES ON)'), ('# run.sh: blurpic once', '# run.sh: rimpic3 once'), ('one() { # JOB', 'one() { # JOB DRAWS'), ('$O/$1 $D/jobs/$1 >', '$O/$1 $D/jobs/$1 --draws $2 >')):
+    for a, c in ((x, 'one 1-live-recorded 5..7 && one 2-ours-recorded 5..7 && one 3-live 0..16 && one 4-ours 0..16 && echo "ALL FOUR"'), ('$D/genblurpic.py read', '$D/genrimpic.py read'), ('D=$PVRSP/blurpic;', 'D=$PVRSP/rimpic3;'), ('(PASSED|REFERENCE)', '(PASSED|REFERENCE|GOES ON)'), ('# run.sh: blurpic once', '# run.sh: rimpic3 once'), ('one() { # JOB', 'one() { # JOB DRAWS'), ('$O/$1 $D/jobs/$1 >', '$O/$1 $D/jobs/$1 --draws $2 >')):
         if r.count(a) != 1: raise SystemExit('run.sh: ' + a)
         r = r.replace(a, c)
     open(o + '/run.sh', 'w').write(r); r = r.replace('three submits of ours', 'four submits of ours'); open(o + '/run.sh', 'w').write(r); shutil.copy2(os.path.abspath(__file__), o); commit = open(o + '/COMMIT').read().strip(); st = open(o + '/STATE.txt').read().strip()
