@@ -2153,6 +2153,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             s.save_tri(&dir).unwrap();
             std::fs::write(dir.join("before.bgra"), file("before.bgra")).unwrap();
+            assert_eq!(crate::uireplay::only(&s, 0..many).unwrap().1, many, "{name}: what ui_replay asks of a job");
             println!("RIMPIC {name}: {} draws, {} buffers", back.draws.len(), s.bufs.len());
         }
         // And the pass that iOS had itself, step4c's last (submit 569, EQUAL): 7 draws, the last two its rims. The recorded job as it is, and the same pass with our two programs.
@@ -2164,10 +2165,17 @@ pub(crate) mod tests {
         assert_eq!((u.draws.len(), &rims[..], u.width, u.height, u.format), (7, &[5, 6][..], 780, 1740, crate::uipass::BGRA8));
         let back = settle(&mut u);
         assert!(rims.iter().all(|&i| !back.contains(&u.draws[i].pipe) && u.pipes[u.draws[i].pipe].own.is_some()), "both keep the conditions");
+        // The whole pass, for what the replayer says of it; then the two draws alone, which is what is sent.
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+        let whole = build(&p.base, &pipes, &u, Some(&reload)).unwrap();
+        let (_, w) = kicker.finish(&whole.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+        println!("RIMPIC recorded, ours, all seven draws: {:?}", crate::uireplay::only(&w, 5..7).map(|x| x.1));
+        u.draws = rims.iter().map(|&i| u.draws[i].clone()).collect();
         let job = build(&p.base, &pipes, &u, Some(&reload)).unwrap();
         let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
         let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
         pass_check(&p.base, &s, &job, &u, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+        assert_eq!((crate::uireplay::only(&p.s, 5..7).unwrap().1, crate::uireplay::only(&s, 0..2).unwrap().1), (7, 2), "what ui_replay asks of a job");
         let from = d.join("hybrid/shadow1/out/step4c/smelt-ui/last");
         for name in ["1-live-recorded", "2-ours-recorded"] {
             let dir = to.join("jobs").join(name);
@@ -2178,12 +2186,13 @@ pub(crate) mod tests {
         // Whose programs the two draws start, in either.
         for (s, ours) in [(&p.s, false), (&s, true)] {
             let q = multi::read(&|a, n| rd(s, a, n), STREAM).unwrap().pass;
-            for &i in &rims {
+            for (n, &pipe) in [5, 6].iter().map(|&i| p.draws[i]).collect::<Vec<_>>().iter().enumerate() {
+                let i = if ours { n } else { 5 + n };
                 let t = q.pipes[q.draws[i].pipe].state;
                 let e = rd(s, IND + 16 * (t.ed & 0xfff) as u64, 1).unwrap()[0];
                 let at = USC + ((rd(s, PDS + (((e & !(1 << 31)) as u64) << 4), 1).unwrap()[0] as u64) << 2);
                 let w: Vec<u32> = (0..0x1000).map_while(|k| rd(s, at + 4 * k, 1)).map(|w| w[0]).scan(false, |done, w| { let go = !*done; *done = w == END; go.then_some(w) }).collect();
-                let x = RIMS.iter().find(|x| side(&p.recs[u.draws[i].pipe]).starts_with(x.0)).unwrap();
+                let x = RIMS.iter().find(|x| side(&p.recs[pipe]).starts_with(x.0)).unwrap();
                 assert_eq!((sha(&w), t.ispa), if ours { (x.2.to_string(), PLAIN) } else { (x.1.to_string(), HELD) }, "draw {i}");
                 println!("RIMPIC recorded, {}: draw {i} starts {}, item 1 {:08x}", if ours { "ours" } else { "iOS's" }, &sha(&w)[..ID], t.ispa);
             }
@@ -2380,6 +2389,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             s.save_tri(&dir).unwrap();
             std::fs::write(dir.join("before.bgra"), file("before.bgra")).unwrap();
+            assert_eq!(crate::uireplay::only(&s, 0..many).unwrap().1, many, "{name}: what ui_replay asks of a job");
             println!("LUMAPIC {name}: {} draws, {} buffers", back.draws.len(), s.bufs.len());
         }
     }
@@ -2465,6 +2475,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             s.save_tri(&dir).unwrap();
             std::fs::write(dir.join("before.bgra"), file("before.bgra")).unwrap();
+            assert_eq!(crate::uireplay::only(&s, 0..many).unwrap().1, many, "{name}: what ui_replay asks of a job");
             println!("EDRPIC {name}: {} draws, {} buffers", back.draws.len(), s.bufs.len());
         }
     }

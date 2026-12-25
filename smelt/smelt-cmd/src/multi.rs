@@ -873,7 +873,7 @@ pub fn read_any(r: Rd, stream: u64) -> Result<Recorded, String> {
         } else if ends != 0 && own.first().is_some_and(|x| x.0 >= ends && x.0 < ends + 0x100) {
             // A draw's constants follow the last draw's.
             push_at = ends;
-            push = Some(r(ends, 64).ok_or("memory: push block")?);
+            push = Some(r(ends, 64).ok_or_else(|| mem(format!("draw {k}: the push block at {ends:#x}, behind the last draw's constants")))?);
             own.into_iter().filter(|x| x.0 >= ends + 0x100).collect()
         } else {
             // Rule C1 finds the push block's start: 0x100 before the first literal (or the state), with every literal block and the state
@@ -902,7 +902,7 @@ pub fn read_any(r: Rd, stream: u64) -> Result<Recorded, String> {
             match split {
                 Some((i, base)) => {
                     push_at = base;
-                    push = Some(r(base, 64).ok_or("memory: push block")?);
+                    push = Some(r(base, 64).ok_or_else(|| mem(format!("draw {k}: the push block at {base:#x}, before the state {st:#x}, for sources {sd:x?} {fd:x?}")))?);
                     own.split_off(i)
                 }
                 // Nobody reads a push block.
