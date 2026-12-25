@@ -231,7 +231,10 @@ fn ring(b: &reims_vgpu_vulkan::offload::RecBuffer) -> Option<crate::uirings::Rin
     let p = b.pages()?;
     // SAFETY: iDroid's word (`offload::RecPages`): the block's mapping stays as long as `keep`.
     let block = unsafe { crate::pvrexec::HostRegion::of_block(p.address as *mut u8, usize::try_from(p.length).ok()?, p.block, p.keep.clone()) };
-    crate::uirings::Ring::new(Arc::new(block), p.offset, b.len)
+    let ring = crate::uirings::Ring::new(Arc::new(block), p.offset, b.len);
+    // Copied as before, and said: most often there is no page behind it in its block ([`crate::uirings::Ring::new`]).
+    if ring.is_none() { crate::uisession::say("buffer-no-room-behind", 1) }
+    ring
 }
 #[cfg(not(feature = "rings"))]
 fn ring(_: &reims_vgpu_vulkan::offload::RecBuffer) -> Option<crate::uirings::Ring> { None }

@@ -3691,6 +3691,8 @@ pub(crate) mod tests {
         let theirs = |v: u8| -> Vec<u8> { (0..levels).flat_map(|n| { let (w, h) = ((w >> n) as usize, (h >> n) as usize); let mut b = vec![crate::iosgpu::UNWRITTEN; w * h * 4]; b[4 * w + 9] = v; b }).collect() };
         let size = (780 * 4 * 1740u64).next_multiple_of(0x10000);
         let (k, seen) = kicker(&dir, &base, &[0, 1, 2].map(|i| (LANDING_FD + i, size)), false);
+        // The jobs of a row wait for each other's fences, so the fake kernel has to know them.
+        seen.lock().unwrap().open = Some(Default::default());
         uichain::ON.set(true);
         let settings = Settings { most: 30, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false };
         let (mut exec, ui) = start(k, base, found, settings);
