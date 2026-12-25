@@ -2636,7 +2636,7 @@ pub(crate) mod tests {
         l
     }
 
-    fn texture(format: u64, width: u64, height: u64) -> RecTexture {
+    pub(crate) fn texture(format: u64, width: u64, height: u64) -> RecTexture {
         let mut t = RecTexture::default();
         (t.texture_type, t.pixel_format, t.width, t.height) = (2, format, width, height);
         (t.depth, t.mipmap_level_count, t.sample_count, t.array_length) = (1, 1, 1, 1);
