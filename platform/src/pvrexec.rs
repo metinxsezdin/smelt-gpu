@@ -507,6 +507,15 @@ pub(crate) mod draw {
                 unsafe { self.mem.wrap_host(Place::At(va), ptr, len, WRAP_FLAGS) }
             }
 
+            /// [`Ground::wrap`] of memory that is iOS's: mapped so that the GPU cannot write there, whatever a job says.
+            ///
+            /// # Safety
+            /// As [`Ground::wrap`].
+            pub(crate) unsafe fn wrap_to_read(&self, va: u64, ptr: *mut u8, len: u64) -> Result<Buffer<'static>> {
+                // SAFETY: the caller's contract.
+                unsafe { self.mem.wrap_host_to_read(Place::At(va), ptr, len, WRAP_FLAGS) }
+            }
+
             /// Nothing is freed any more: a fence came too late.
             pub(crate) fn poison(&self) {
                 self.dev.poison(Error::FenceTimeout("render signalled after the hang limit"));

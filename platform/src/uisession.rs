@@ -752,7 +752,7 @@ impl Session {
             let len = h.memory.len() as u64;
             self.slots[i].brought.retain(|b| b.va + b.len <= h.va || h.va + len <= b.va);
             // SAFETY: the region is kept beside the buffer, which goes first (`Slot::close`); after an error both stay for good.
-            match unsafe { self.slots[i].ground.wrap(h.va, h.memory.ptr(), len) } {
+            match unsafe { self.slots[i].ground.wrap_to_read(h.va, h.memory.ptr(), len) } {
                 Ok(b) => self.slots[i].host = Some((b, h.memory.clone())),
                 Err(e) => return self.end(kmd(e)),
             }
@@ -1216,7 +1216,7 @@ impl Slot {
                 }
                 // SAFETY: the region is kept beside the buffer, which goes first; after an error both stay for good, as all of the slot does.
                 (None, None) => match block {
-                    Some((r, _)) => vec![unsafe { self.ground.wrap(t.va, r.ptr(), t.len) }.map_err(kmd)?],
+                    Some((r, _)) => vec![unsafe { self.ground.wrap_to_read(t.va, r.ptr(), t.len) }.map_err(kmd)?],
                     None => continue,
                 },
             };
@@ -2020,6 +2020,9 @@ pub(crate) mod tests {
         freed_early: usize,
         /// Every range of CPU memory a connection had, by connection.
         ranges: BTreeSet<(usize, usize, usize)>,
+        /// Wrapped memory (22.0), by connection and handle; and how the GPU sees such: its CPU address, and the flags of every map of it (6.16).
+        wrapped: BTreeSet<(usize, u64)>,
+        pub(crate) seen: Vec<(usize, u64)>,
         /// Pages the GPU writes at the end of a job.
         writes: Vec<u64>,
         /// Other drivers' memory by its descriptor: address, bytes. An import without one here is refused.
@@ -2029,6 +2032,8 @@ pub(crate) mod tests {
     }
     impl World {
         /// How many slots' address spaces have the memory at `p` now.
+        /// The flags of every map of the wrapped memory at `p`.
+        pub(crate) fn mapped_with(&self, p: usize) -> Vec<u64> { self.seen.iter().filter(|s| s.0 == p).map(|s| s.1).collect() }
         pub(crate) fn wraps(&self, p: usize) -> usize { self.ranges.iter().filter(|r| r.0 == p).count() }
         /// How often the kernel was asked for this.
         pub(crate) fn made(&self, group: u32, func: u32) -> usize { self.kinds.iter().filter(|k| **k == (group, func)).count() }
@@ -2113,11 +2118,17 @@ pub(crate) mod tests {
                 (22, 0) => {
                     let (p, n) = (i(offset_of!(abi::InWrapExtMem, cpu_va)) as usize, i(offset_of!(abi::InWrapExtMem, size)) as usize);
                     self.cpu.borrow_mut().insert(o(offset_of!(abi::OutHandle, h)), (p, n));
-                    self.world.lock().unwrap().ranges.insert((p, p + n, self.me));
+                    let mut w = self.world.lock().unwrap();
+                    w.ranges.insert((p, p + n, self.me));
+                    w.wrapped.insert((self.me, o(offset_of!(abi::OutHandle, h))));
                 }
                 (6, 16) => {
                     let va = i(offset_of!(abi::InMap, addr));
-                    self.at.borrow_mut().insert(va, i(offset_of!(abi::InMap, pmr)));
+                    let pmr = i(offset_of!(abi::InMap, pmr));
+                    self.at.borrow_mut().insert(va, pmr);
+                    let mut w = self.world.lock().unwrap();
+                    if w.wrapped.contains(&(self.me, pmr)) { w.seen.push((self.cpu.borrow()[&pmr].0, i(offset_of!(abi::InMap, flags)))) }
+                    drop(w);
                     self.reserved.borrow_mut().insert(o(offset_of!(abi::OutHandle, h)), va);
                 }
                 (6, 31) => { self.reserved.borrow_mut().insert(o(offset_of!(abi::OutHandle, h)), i(offset_of!(abi::InReserveRange, base))); }

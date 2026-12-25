@@ -5,6 +5,8 @@ use crate::{Device, Error, Result};
 use std::cell::RefCell;
 
 const PAGE: u64 = 0x1000;
+/// PVRSRV_MEMALLOCFLAG_GPU_WRITEABLE (`pvrsrv_memallocflags.h`).
+pub const GPU_WRITEABLE: u64 = 1 << 1;
 
 /// What the kernel reported for an opened heap.
 #[derive(Clone, Copy, Debug)]
@@ -401,8 +403,8 @@ impl<'d> MemContext<'d> {
 
     /// Maps an outside PMR made by `make` (which returns the PMR handle) at a GPU address. The buffer has no
     /// CPU map of its own: the pages stay where their owner mapped them.
-    /// `make` returns the PMR handle and the size the kernel reported for it.
-    fn map_outside(&self, place: Place, size: u64, flags: u64, make: impl FnOnce() -> Result<(u64, u64)>) -> Result<Buffer<'_>> {
+    /// `make` returns the PMR handle and the size the kernel reported for it. `flags`: what the memory was made with; `map`: how the GPU is to see it.
+    fn map_outside(&self, place: Place, size: u64, flags: u64, map: u64, make: impl FnOnce() -> Result<(u64, u64)>) -> Result<Buffer<'_>> {
         if size == 0 || !size.is_multiple_of(PAGE) {
             return Err(Error::Input(format!("outside memory size {size:#x} is not a whole number of pages")));
         }
@@ -413,7 +415,7 @@ impl<'d> MemContext<'d> {
             return Err(Error::NoHandle("outside PMR"));
         }
         let heap = self.heaps.borrow()[hi].handle;
-        let im = abi::InMap { addr: va, flags: flags & 0x7fff_bfff, len: size, heap, pmr: b.pmr };
+        let im = abi::InMap { addr: va, flags: map & 0x7fff_bfff, len: size, heap, pmr: b.pmr };
         let mut oh = abi::OutHandle::default();
         self.dev.call(&abi::MAP_PMR, &im, &mut oh)?;
         b.res = oh.h;
@@ -439,7 +441,25 @@ impl<'d> MemContext<'d> {
         if addr == 0 || !addr.is_multiple_of(PAGE) {
             return Err(Error::Input(format!("host address {addr:#x} is not page aligned")));
         }
-        self.map_outside(place, size, flags, || {
+        self.map_outside(place, size, flags, flags, || {
+            let mut o = abi::OutHandle::default();
+            self.dev.call(&abi::WRAP_EXT_MEM, &abi::InWrapExtMem { cpu_va: addr, flags, size }, &mut o)?;
+            Ok((o.h, size))
+        })
+    }
+
+    /// [`MemContext::wrap_host`] for memory the GPU only reads: the memory is made as there, and mapped (6.16) without [`GPU_WRITEABLE`]. A job that writes there does not reach the pages: by TI's
+    /// header "omitting this flag causes a read-only mapping". The vendor does it with this call (0x331, 1,388 times in 384 captures), and with 6.33 on memory that was itself made with 0x1833 (0x301, 778 times), as
+    /// [`crate::TextureStateHeap`] does. That a write faults is not shown.
+    ///
+    /// # Safety
+    /// As [`MemContext::wrap_host`]; the CPU may write meanwhile, through raw pointers.
+    pub unsafe fn wrap_host_to_read(&self, place: Place, ptr: *mut u8, size: u64, flags: u64) -> Result<Buffer<'_>> {
+        let addr = ptr as u64;
+        if addr == 0 || !addr.is_multiple_of(PAGE) {
+            return Err(Error::Input(format!("host address {addr:#x} is not page aligned")));
+        }
+        self.map_outside(place, size, flags, flags & !GPU_WRITEABLE, || {
             let mut o = abi::OutHandle::default();
             self.dev.call(&abi::WRAP_EXT_MEM, &abi::InWrapExtMem { cpu_va: addr, flags, size }, &mut o)?;
             Ok((o.h, size))
@@ -455,7 +475,7 @@ impl<'d> MemContext<'d> {
         }
         let mut annot = name.as_bytes().to_vec();
         annot.push(0);
-        self.map_outside(place, size, flags, || {
+        self.map_outside(place, size, flags, flags, || {
             let ii = abi::InImportDmaBuf { flags, name: annot.as_ptr() as u64, fd, name_size: annot.len() as u32 };
             let mut o = abi::OutImportDmaBuf::default();
             self.dev.call(&abi::IMPORT_DMABUF, &ii, &mut o)?;

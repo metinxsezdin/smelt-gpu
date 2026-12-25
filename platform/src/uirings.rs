@@ -218,6 +218,12 @@ mod tests {
         assert_eq!(w.lock().unwrap().made(22, 0), 4 + 2, "besides each slot's own target");
         let wraps: usize = blocks.iter().map(|b| w.lock().unwrap().wraps(b.ptr() as usize)).sum();
         assert_eq!(wraps, 4);
+        // iOS's blocks are mapped for the GPU to read alone, by the mapping itself; what is ours it may write.
+        let w0 = w.lock().unwrap();
+        for b in &blocks { assert_eq!(w0.mapped_with(b.ptr() as usize), [0x1831; 2], "the GPU may write iOS's buffers") }
+        let ours: Vec<_> = w0.seen.iter().copied().filter(|s| blocks.iter().all(|b| b.ptr() as usize != s.0)).collect();
+        assert!(!ours.is_empty() && ours.iter().all(|s| s.1 == 0x1833), "{ours:x?}");
+        drop(w0);
         drop((blocks, few));
         k.exec.ui_idle();
         assert!(held.iter().all(|h| h.strong_count() == 1), "let go while a job had just named it");
