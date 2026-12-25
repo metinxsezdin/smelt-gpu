@@ -1134,3 +1134,12 @@ With all of ours that are built, and shown: blur, luma_boost, rims, edr_scale 78
   and the same half times 1.0. **Not added:** that list also says what may be drawn in a turn, into iOS's own image. e711c31e itself was not drawn by us in own9, own10, joint1 or joint3c.
 - *eb24da needs* a reading of its function first, and what the group 800041dc and bit 26 of the state's item 1 do, or another way to do without the discard, as the rims have. The bit is not decoded. What would show it: compile-only captures of one shader with a discard
   in the eight forms of three things: OpKill or a demotion, depth state set per draw or not, a render pass with ordered reads or dynamic rendering.
+
+## 2026-12-25: the rims, edr_scale and luma_boost are iOS's (rimpic3, edrpic, ownluma1), each read by its frozen bar
+- *rimpic3:* the two rims of a pass that iOS had (step4c, the job as recorded): 12,398 pixels changed, ours the same in every bit; then 16 draws of the table: 81,535 changed, 0 of 1,357,200 pixels differ. So leaving the discard out is right for these draws, in the
+  state 022e0f00, with reciprocals made by the CPU. The model, for the first time against a picture, was at most 1 step off.
+- *edrpic:* 16 draws with iOS's tables, random ones and tables of the halves themselves: 0 of 1,357,200 pixels differ. The first program of ours that loads from memory by itself.
+- *ownluma1* (beside iOS, home and Settings): 56 passes with luma_boost, all by our program, 55 EQUAL with changed pixels in 11 kinds, 1 EQUAL that says nothing, none different: PASSED. The bar also asks for the kept dumps with a boost of 0; none of the run's dumps
+  has a pass with luma_boost, so that could not be looked at.
+- *Share of run1's fragment binds shown by EQUAL passes in iOS:* 92,315 + 1,876 (luma_boost) = 94,191 = 69.5 %. The rims (2.93 %) and edr_scale (1.38 %) have their pictures and no run beside iOS yet; for the rims that run needs the reader's fix (a push block
+  lies in memory), which library run-1f4871b does not have: a pass that begins with a corner would be refused there.

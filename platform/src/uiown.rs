@@ -105,13 +105,13 @@ const INPLACE: [(&str, &str, &str); 2] = [
 /// an XR texel, which iOS's program does by a word of each draw: [`FORMATS`] has no such format, and that is asked of every draw ([`Data::misfit`]).
 const BLUR: (&str, &str, &str) = ("66842937", "3541f89d2cfeac554530efc26bab191d2454f302e669b8837fc5eb1f4325c234", "6327bb34b7c6f7fd0aa67e2eaa2e3ee295aa8651f54ed60dae7e258e58d91b56");
 /// iOS's four rims of light, along a box and along its rounded corner (`rimfrag`, 1.46 and 1.47 % of the fragment binds): by a switch of their own, `SMELT_UI_OWN_RIMS=1`. Right only under conditions of each draw, which
-/// come with them ([`Placed::conditions`]). **They leave out the discard that iOS's have**, and no picture has shown them yet (rimpic and rimpic2, 2026-12-25, had their quads wrong and say nothing).
+/// come with them ([`Placed::conditions`]). **They leave out the discard that iOS's have**, and still drew iOS's picture bit for bit: a recorded pass of iOS's and 16 draws over noise (rimpic3, 2026-12-25), in the state [`PLAIN`].
 const RIMS: [(&str, &str, &str); 2] = [
     ("a36a4177", "953003421f184d4a4dfdce7bd5995be64aa9af136374d57b62079f1026a90c42", "806e7426a8e26f564d2a58421550761ba09097d737870d781d58ff29ca080c96"),
     ("7ce1a09a", "d7ebecb31becf8f2fde5dd275fd1f29534fb6992720e17b8421309ec68beeb28", "d5ce73e65ea60cafb6b7ebb14a1c31f147d5a7a81857cd47af3d082451b90174"),
 ];
 /// The group by which a program says which of its pixels stay, and the bit of the state's item 1 that goes with it: of the 822 pipelines in the phone's cache 115 have the bit, and just those programs the group, once each.
-/// (Two captures of ours with a discard have the group and not the bit, so what the bit alone does is **not decoded**, and no picture has shown it.) So a program of ours without the group gets
+/// (Two captures of ours with a discard have the group and not the bit, so what the bit alone does is **not decoded**; our rims without group and bit draw as iOS's do.) So a program of ours without the group gets
 /// the state the vendor gives programs without it: [`PLAIN`].
 const FEEDBACK: (u32, u32) = (0x8000_41dc, 1 << 26);
 /// Item 1 of the state of every such program that works in place: 693 pipelines of the cache, and the captures of our two rims themselves (caprims3 `b_s`, `c_s`). Item 1 of iOS's rims is [`HELD`], the rest of the state is the same.
@@ -136,7 +136,7 @@ const LUMA: (&str, &str, &str) = ("ee0ec3ac", "5e9727b03e68a4e8ec1b03bfe5004a491
 const CURVE_FORMAT: u32 = 10;
 
 /// iOS's edr_scale (`edrfrag`, 1.38 % of the fragment binds), which looks every colour up in two tables in memory and writes every pixel again: by a switch of its own, `SMELT_UI_OWN_EDR=1`. Our compiler does not lower
-/// the function, so it is known by its pipeline, as the rims are. **No picture has shown it yet.**
+/// the function, so it is known by its pipeline, as the rims are. It drew iOS's picture bit for bit in 16 draws with three pairs of tables (edrpic, 2026-12-25).
 const EDR: (&str, &str, &str) = ("e24709f7", "8e048bce1cb95508115a2739f6fb7cd1ca321f498ead5eda44cced1c238d234e", "7f3e23b2c2f3bfc6f97b2137db0803682f93fe6eaa3174229d69b2607d347ea1");
 
 /// A texel at a coordinate that is kept inside of a rectangle, handed on as it is, in a pass of two colours (`fixed_frag` 571d28, 1.02 % of the fragment binds): by a switch of its own, `SMELT_UI_OWN_CLAMP=1`. The words are the
