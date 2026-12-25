@@ -41,13 +41,13 @@ const Y: u8 = 1;
 const SIZES: [u8; 2] = [10, 11];
 
 /// The bits of the number of a shared register: an operand A and B of a calculation; an image and a sampler of a texel group (`matrixfrag`).
-const A: [u32; 7] = [6, 12, 20, 19, 29, 28, 46];
-const B: [u32; 7] = [22, 32, 38, 40, 50, 58, 71];
-const IMAGE_BITS: [u32; 4] = [20, 11, 7, 9];
-const SAMPLER_BITS: [u32; 4] = [19, 14, 8, 10];
+pub(crate) const A: [u32; 7] = [6, 12, 20, 19, 29, 28, 46];
+pub(crate) const B: [u32; 7] = [22, 32, 38, 40, 50, 58, 71];
+pub(crate) const IMAGE_BITS: [u32; 4] = [20, 11, 7, 9];
+pub(crate) const SAMPLER_BITS: [u32; 4] = [19, 14, 8, 10];
 
 /// `group` with the number in `bits` changed from `was` to `to`; an error if it is another one, or if the group is too short for a bit that must be set.
-fn renumber(group: &mut [u32], bits: &[u32], was: u8, to: u8) -> Result<(), Error> {
+pub(crate) fn renumber(group: &mut [u32], bits: &[u32], was: u8, to: u8) -> Result<(), Error> {
     let mut have = 0;
     for (i, b) in bits.iter().enumerate() {
         let (word, bit) = ((b / 32) as usize, b % 32);

@@ -894,15 +894,34 @@ fn clamped(f: &Func, coord: [V; 2]) -> Option<[BlockWord; 4]> {
     Some(r)
 }
 
+/// Calculations with constants of a draw, by the bytes of their operands in one buffer. The steps and roundings are `smelt_cmd::draws::Made`'s, which has the same names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Made {
+    /// The product of two halves, rounded to a half.
+    Product([u32; 2]),
+    /// 1 / a, 1 / max(1 - a, .0001) and 1 + a of a half.
+    Over(u32),
+    OverRest(u32),
+    OneMore(u32),
+    /// iOS's rounded corner, of three floats there (its kind where x and where y is the larger, its radius): how far it reaches, 1 over that, and how far its box is drawn in.
+    CornerReach(u32),
+    OverCornerReach(u32),
+    CornerInset(u32),
+}
+
 /// One word of the per-draw constant block the command side builds at commit (smelt-cmd draws::ConstSrc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockWord {
     F32 { binding: u32, byte: u32 },
     HalfToF32 { binding: u32, byte: u32 },
+    /// What a program works out of the draw's constants alone, once a draw and not once a pixel, as f32.
+    Made { binding: u32, made: Made },
     /// A constant of the shader (f32 bits).
     Bits(u32),
     /// One of two constants, by a flag of the draw: the first if any bit of `mask` is set in the `bits`-bit integer there.
     Flag { binding: u32, byte: u32, bits: u8, mask: u32, set: [u32; 2] },
+    /// The GPU's address of byte `byte` of a buffer, its low or its high word: for a program that loads from memory by itself, up to `len` bytes from there on. Known to whoever builds the job alone.
+    Address { binding: u32, byte: u32, len: u32, high: bool },
 }
 
 /// Per-pixel program of `s.rgb * (s.a * x + y) * z, s.a` without perspective, x y z and the bias in registers 12 to 15 [learn4 pm_mad, pm_mad_bl;
