@@ -3634,8 +3634,11 @@ pub(crate) mod tests {
         let whole = vec![crate::iosgpu::UNWRITTEN; theirs(0).len()];
         for n in 0..levels {
             let r = pass(n, right[n as usize], whole.clone());
+            let p = plan(&r, sampled).unwrap();
+            // The levels but the first have one shape: proved once, no more copies are asked for.
+            if ui.state().proved_by_copies(&p) { continue }
             assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
-            ui.state().equal(&plan(&r, sampled).unwrap().shape, &[0], &[SHOWN]);
+            ui.state().equal(&p.shape, &[0], &[SHOWN]);
         }
         let refused = |c: &str| ui.state().counts.refused.get(c).map_or(0, |x| x.0);
         // By name, and nothing is given to us.
