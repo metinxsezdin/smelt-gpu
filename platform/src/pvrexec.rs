@@ -1888,6 +1888,12 @@ impl PvrExecutor {
         self.state.lock().ui.as_ref().map_or(1, |u| u.settings.slots)
     }
 
+    /// From now on the session makes up to `n` slots, whatever `SMELT_UI_SLOTS` says: for `uilive::picture`, once all its jobs are known.
+    #[cfg(feature = "timing")]
+    pub fn ui_room(&self, n: usize) {
+        if let Some(ui) = self.state.lock().ui.as_mut() { ui.settings.slots = ui.settings.slots.max(n) }
+    }
+
     /// Waits for a job of [`ui_submit`](Self::ui_submit) and those before it. Its picture stays until [`ui_release`](Self::ui_release).
     pub fn ui_wait(&self, t: u64) -> Result<Timing, ExecError> {
         let mut st = self.state.lock();

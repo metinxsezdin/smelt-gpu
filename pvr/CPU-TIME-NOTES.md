@@ -7,7 +7,7 @@ Scripts and the expectation (`CPU-EXPECT.txt`): `$PVRSP/hybrid/sources/gputime/`
 
 ## 0. In short
 1. **The largest user of the CPU is not our thread but gpu-host without it: 19 to 23 ms a picture** over all its threads [P, an upper value]. Our own thread took at most 1.9 to 3.8, in runs with one to three turns a second. I had expected half or more to be ours: wrong. What the 19 to 23 consist of is measured for 3 to 5 of them. In steady scrolling it is 16.0 (land5, one pair of readings).
-2. **Since land5 the threads are measured (end of section 4): none of iOS's or iDroid's is over 3.8 ms a picture.** That rests on **one valid pair of readings.** Before it there was only a bound: 109 to 116 pictures in the best seconds, so no thread that works once a picture needed more than 8.6 to 9.2 ms there.
+2. **Since land5 the threads are measured (end of section 4): none of iOS's or iDroid's was over 3.8 ms a picture there.** landrows has two more pairs, and there the app's thread is at 5.1. Before them there was only a bound: 109 to 116 pictures in the best seconds, so no thread that works once a picture needed more than 8.6 to 9.2 ms there.
 3. **If every pass were ours, as built today: some 60 ms a picture of our thread** (47 if the GPU stays awake) [R]. No single change brings it under 8.3. One turn a row takes most away; kept jobs and buffers in place are worth much only together.
 4. **A picture has 3.2 rows, not 1.9** [P]. iOS sends one command buffer a picture and iDroid makes several of it. For our thread that is 1.2 to 2.4 ms a picture, for the GPU some 0.6.
 5. **Does a picture fit into 8.3 ms? On paper, narrowly, with all five changes: two threads of ours beside iOS's and iDroid's. The longest we know is ours with the kept passes, the asking and the kicks: 6.3 ms with one row a picture, 7.5 to 8.7 with today's 3.2.** The second has 2.2 to 3.7. On one thread 8.6 to 11: no, unless the thread stays warm (6.7 to 7.6) [S].
@@ -45,8 +45,8 @@ TIME+ of `top` at two moments 78 to 82 s apart, over the pictures shown between 
 | **rows, the present alone taken off** | **3.10** | **3.31** | **3.35** |
 | ended by an event | 1.0 | 1.0 | 1.0 |
 
-land5 has 3.09 rows and 24.2 passes. The recording had one row a command buffer, and section 10 reckoned with 1.9 a picture. *Inferred, not seen:* the rest are iDroid's own cuts, always at an encoder's end. It has two rules (`decode/split.rs`, `cmdbuf.rs`): a buffer of 16 KiB and 8 encoders or more is dealt to two threads in parts (Settings' has 35 KiB and 25 encoders), and one that is walked for 250 us is committed so far. Which of them cut, the logs do not say.
-**So iDroid should not cut where the passes are to be one row of ours.** What Vulkan loses by that (the GPU starts later) is to be looked at. If the deal is what cuts, a row's passes are also recorded by two threads at once.
+land5 has 3.09 rows and 24.2 passes. The recording had one row a command buffer, and section 10 reckoned with 1.9 a picture. *Inferred, not seen:* the rest are iDroid's own cuts, always at an encoder's end. It has two rules (`decode/split.rs`, `cmdbuf.rs`): a buffer of 16 KiB and 8 encoders or more is dealt to two threads in parts (Settings' has 35 KiB and 25 encoders), and one that is walked for 250 us is committed so far. **landrows names it (2026-12-25): by time 2.12 a picture, by the deal 0.00;** 1.00 ended by an event, 1.00 by the command buffer's end, which is the present. So without the cut by time a picture would be one row. I had taken the deal for the likelier: wrong.
+**So iDroid should not cut where the passes are to be one row of ours.** What Vulkan loses by that (the GPU starts later) is to be looked at. 0.44 of the cuts a picture lie inside a chain; the others fall between passes that no rule for chains keeps together (`cutslive.py`).
 
 ## 3. Our thread if every pass were ours [R]
 Prices: section 10 (medians of the phone by draws, mostly on a cold thread), for 24.4 passes, 1.3 of them large. Kept: the Mac's shares. In brackets: the thread with the kept passes, the asking and the kicks + what is made anew.
@@ -87,7 +87,7 @@ Without buffers in place the end is 21 ms, not 8.6 [R].
 
 ## 4. What follows
 **The order for the CPU:**
-1. Measure the threads (below): done in land5 with one valid pair; `landrows` carries the second look.
+1. Measure the threads (below): done, land5 and landrows: ours first or the app's beside it.
 2. One turn a row, and iDroid not cutting inside one. The largest step, on the CPU and on the GPU.
 3. Kept jobs (`cpu1`), then buffers in place and the making at the commit with them (`hostbuf2`, `cpu2`; bars frozen, `$PVRSP/hybrid/sources/cpu12/BAR.txt`).
 4. FAST, turned about within a run (`SMELT_UI_FAST=2`): it is there; no planned run has it.
@@ -118,6 +118,8 @@ Settings scrolling, 20.5 s, 1,933 pictures, 94 a second: **one pair of readings.
 | gpu-host as a whole; everything of the app's user | 16.0; 30.1 | |
 
 **By the frozen bar (under 5.0): ours first.** No thread of iOS's or iDroid's stands in the way of 120 at this price; our own, reckoned at 6.3 and more, does. gpu-host's 16 ms are spread over many threads, which is why the large sum was no obstacle.
+**The second opinion, landrows** (the same bar, two valid pairs, 87 and 85 pictures a second): the app's thread 5.11 and 5.16, `rvg-lane` 2.93 and 3.74 (8.1 and 8.0 the three together), backboardd 3.47 and 3.55, `m2v-submit` 3.35 and 3.23, `m2v-complete` 2.33 and 2.09, gpu-host 19.5 and 18.9, ours 0.8.
+**By the bar that is "beside ours", where land5 said "ours first".** Within landrows the two pairs differ by a hundredth, between the runs the app's thread differs by a third, at like clocks of the cores (2.2 GHz on the middle ones in both). Why is not known. The higher one is to be reckoned with.
 *Expected:* backboardd as the longest, 4 to 6: **wrong**, it is the app, and lower. The window's thread 1 to 2: wrong, 0.47. Right: the lane, `m2v-submit`, `m2v-complete`, gpu-host as a whole (13 to 18), SpringBoard under 1, the waits, ours.
 
 ## 5. Expected and come out
@@ -132,4 +134,4 @@ Settings scrolling, 20.5 s, 1,933 pictures, 94 a second: **one pair of readings.
 | the longest thread ours, 6.7 | 6.3 to 8.7, among those known |
 
 Seen before the expectation was written: the raw TIME+ values and section 10's table. `levers.py` adds up known prices, no expectation was written for it.
-**Not checked:** the threads a second time; what a thread does inside its time; whether the mix of passes by draws is the recording's (74 % have one draw), though draws and passes a picture agree with it; what a home picture costs.
+**Not checked:** why the app's thread was a third dearer in landrows; what a thread does inside its time; whether the mix of passes by draws is the recording's (74 % have one draw), though draws and passes a picture agree with it; what a home picture costs.

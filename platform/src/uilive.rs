@@ -936,6 +936,8 @@ macro_rules! say { ($($t:tt)*) => { eprintln!("smelt-hybrid: ui: {}", format_arg
 
 #[cfg(feature = "rows")]
 mod row;
+#[cfg(feature = "timing")]
+mod picture;
 
 impl Ui {
     fn new(settings: Settings, sampled: Sampled, worker: Sender<Message>) -> Ui {
@@ -983,6 +985,8 @@ impl Ui {
         let look = s.look.take() == Some(seq);
         #[cfg(not(feature = "landing"))]
         let look = false;
+        #[cfg(feature = "timing")]
+        if let Some(copies) = picture::offered(self, &mut s, seq, rec, &plan) { return copies }
         let ours = match plan {
             Err(why) => {
                 s.refuse(why);
@@ -2127,6 +2131,8 @@ impl Worker {
             self.bad_dumps += 1;
             self.dump(&format!("bad-{}", self.bad_dumps), t, Some(&finished), &pictures);
         }
+        #[cfg(feature = "timing")]
+        if d.pixels == 0 && cut.is_none() && gave_way.is_empty() { picture::equal(self, t, &pass, before.as_deref(), &ours, n) }
         if large {
             ui.state().end(format!("submit {n} (pass {}) is DIFFERENT, and larger than any pass drawn before this run", t.seq), true);
             return Ok(());
@@ -2731,7 +2737,7 @@ pub(crate) mod tests {
     /// What a picture says of a pipeline whose own pixels changed.
     const SHOWN: (bool, bool) = (true, true);
 
-    fn start_with(kicker: ReplayKicker, base: IosBase, found: VendorFound, settings: Settings, pipes: Pipes, reload: Option<Reload>) -> (UiExec, Arc<Ui>) {
+    pub(super) fn start_with(kicker: ReplayKicker, base: IosBase, found: VendorFound, settings: Settings, pipes: Pipes, reload: Option<Reload>) -> (UiExec, Arc<Ui>) {
         start_grabbing(kicker, base, settings, pipes, reload, Box::new(move |_| Ok(found.clone())))
     }
 

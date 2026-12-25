@@ -2015,7 +2015,7 @@ pub(crate) mod tests {
         source: u64,
         /// Every job adds one to its target's first byte, as a pass that loads would draw over what is there.
         adds: bool,
-        log: Vec<(&'static str, usize)>,
+        pub(crate) log: Vec<(&'static str, usize)>,
         /// CPU memory given back while a job of its connection was running.
         freed_early: usize,
         /// Every range of CPU memory a connection had, by connection.
@@ -2058,7 +2058,7 @@ pub(crate) mod tests {
         /// The memory behind a partial render: its object, 0 for none.
         pub(crate) spill: u64,
         /// The kicks the kernel was told to wait for.
-        after: Vec<usize>,
+        pub(crate) after: Vec<usize>,
         /// By its 3D alone.
         pixels: bool,
         done: bool,

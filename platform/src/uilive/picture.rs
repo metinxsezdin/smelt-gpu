@@ -1,0 +1,706 @@
+//! What all passes of one picture of Settings cost our thread and the GPU, beside iOS (`SMELT_UI_PICTURE=1`, off by default, cargo feature `timing`; `$PVRSP/hybrid/picture/BAR.txt`). A tool, no way of drawing.
+//!
+//! Each pass is first drawn once or twice by copies, as ever, until the passes of one real picture are there, each equal to Vulkan's. Then all of them go behind each other, each waiting on the GPU for those
+//! that iOS's order makes it wait for, **into memory of our own alone, and nobody waits for them: no turn is taken, Vulkan is never held.** What the GPU needs is timed while iOS shows a still picture and
+//! gives Vulkan nothing to do; what our thread needs, then and while the screen moves. A job reads its own recorded source, not what the job before drew: the waiting is iOS's, the reading is not (as in `row`).
+
+use super::*;
+use crate::pvrexec::ExecError;
+use crate::uipass::{Outside, Span, Ui as Pass};
+use crate::uisession::{Beside, Job, Texels};
+use smelt_cmd::desc::{Desc, Target};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// A picture has at least so many passes and at most so many, and came so often in the same order before it is taken.
+const LEAST: usize = 18;
+const MOST: usize = 32;
+const OFTEN: u32 = 3;
+/// So long two of each pass are looked for, and one of each.
+const TWO: Duration = Duration::from_secs(45);
+const ONE: Duration = Duration::from_secs(120);
+/// How many of the passes, and of their draws, have to be the picture's own and no stand-ins, in hundredths.
+const OWN: usize = 90;
+/// Rounds with the GPU to ourselves that are wanted, how many follow each other without a pause, and how long no pass of iOS's has to have come before them: Vulkan is done with the last one by then.
+const STILL: usize = 48;
+const BURST: usize = 12;
+const QUIET: Duration = Duration::from_millis(80);
+/// Rounds while the screen moves, for our thread's time alone, and the time between two: iOS shares the GPU with each.
+const MOVING: usize = 12;
+const APART: Duration = Duration::from_millis(500);
+/// So long the rounds may take.
+const LONG: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 150 });
+/// How often a pass is made before anything is timed: past the proofs of a kept job, those at 32 and 64 too; the one at 128 is not reached by 66 + 2 + 48 + 1.
+const WARM: usize = 66;
+/// The memory that has to be free, besides the pictures, before the slots are made, and before the first round (MB).
+const FREE: (u64, u64) = (1200, 700);
+
+/// What a pass is, but for its size and its number of draws.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Kind { shape: String, format: u64 }
+
+#[derive(Clone, Debug, PartialEq)]
+struct Step {
+    kind: Kind,
+    size: (u32, u32),
+    draws: usize,
+    /// Those before it whose end it waits for, by their places: they drew what it reads, or where it draws, or read where it draws.
+    after: Vec<usize>,
+}
+
+impl Step {
+    fn of(p: &Plan) -> Step { Step { kind: Kind { shape: p.shape.clone(), format: p.format }, size: (p.width, p.height), draws: p.draws.len(), after: vec![] } }
+    fn area(&self) -> u64 { self.size.0 as u64 * self.size.1 as u64 }
+    /// Whether a pass of this kind is that one again: iOS's blurred bars have another height in nearly every frame, and a list some draws more.
+    fn fits(&self, o: &Step) -> bool {
+        let near = |a: u64, b: u64, of: u64| a.abs_diff(b) * of <= b;
+        self.kind == o.kind && near(self.area(), o.area(), 8) && (self.draws.abs_diff(o.draws) <= 2 || near(self.draws as u64, o.draws as u64, 5))
+    }
+}
+
+/// A pass as it went by: what it reads, and the texture and level it draws.
+struct Seen { step: Step, reads: Vec<u64>, target: (u64, u32) }
+
+/// Whom each pass of a picture waits for.
+fn order(seen: &[Seen]) -> Vec<Step> {
+    seen.iter().enumerate().map(|(k, p)| {
+        let after = (0..k).filter(|&j| { let q = &seen[j]; p.reads.contains(&q.target.0) || q.target == p.target || q.reads.contains(&p.target.0) }).collect();
+        Step { after, ..p.step.clone() }
+    }).collect()
+}
+
+#[derive(Debug, PartialEq)]
+enum Phase {
+    /// Until the same order of passes came [`OFTEN`] times.
+    Look,
+    /// Its passes are drawn by copies and kept.
+    Gather(Instant),
+    /// They are timed, or it is over: nothing of iOS's is drawn any more.
+    Done,
+}
+
+/// What iOS's threads and ours both know of it.
+struct Run {
+    phase: Phase,
+    going: Vec<Seen>,
+    /// A pass of the picture that goes by is not ours.
+    foreign: Option<String>,
+    tally: HashMap<Vec<Kind>, u32>,
+    steps: Vec<Step>,
+    /// How many of each are kept.
+    have: Vec<usize>,
+    /// Pictures that went by, and those with a pass that is not ours.
+    pictures: (u32, u32),
+}
+
+impl Default for Run {
+    fn default() -> Run { Run { phase: Phase::Look, going: vec![], foreign: None, tally: HashMap::new(), steps: vec![], have: vec![], pictures: (0, 0) } }
+}
+
+fn run() -> MutexGuard<'static, Run> {
+    static RUN: OnceLock<Mutex<Run>> = OnceLock::new();
+    RUN.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// How many passes of iOS's went by, and when the last did.
+static PASSES: AtomicU64 = AtomicU64::new(0);
+static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+fn quiet() -> Duration { LAST.lock().unwrap_or_else(|p| p.into_inner()).map_or(Duration::MAX, |at| at.elapsed()) }
+
+fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !std::env::var("SMELT_UI_PICTURE").is_ok_and(|v| v == "1") { return false }
+        let good = uisession::slim() && uisession::on() && std::env::var("SMELT_UI_KEEP").is_ok_and(|v| v == "1") && std::env::var("SMELT_UI_TURN").is_err();
+        say!("picture: {}", if good { "on: no turn is taken, Vulkan is never held" } else { "off: SMELT_UI_PICTURE needs SMELT_UI_SESSION=1, SMELT_UI_SLIM=1 and SMELT_UI_KEEP=1, and no SMELT_UI_TURN" });
+        good
+    })
+}
+
+fn seen(rec: &PassRecord, p: &Plan) -> Option<Seen> {
+    let target = rec.colors.iter().find(|c| c.index == 0)?.texture;
+    Some(Seen { step: Step::of(p), reads: p.textures.iter().map(|t| t.0).collect(), target: (target, rec.level) })
+}
+
+/// The format of the display's image: of the passes of that size once in every picture, and the last (landrows: 1.00 a picture). The tests have no compile for one, and end a picture with a pass of the usual format.
+const SHOWN: u64 = if cfg!(test) { BGRA8 } else { RGBA8 };
+/// Whether the pass draws the display's image, the last of a picture.
+fn shows(rec: &PassRecord) -> bool {
+    rec.colors.iter().find(|c| c.index == 0).and_then(|c| rec.textures.get(&c.texture)).is_some_and(|t| (t.pixel_format, t.width, t.height) == (SHOWN, TARGET.0 as u64, TARGET.1 as u64))
+}
+
+impl Run {
+    /// A pass went by. Whether it is wanted.
+    fn pass(&mut self, one: Result<Seen, String>, last: bool, now: Instant) -> bool {
+        match &self.phase {
+            Phase::Look => {
+                match one { Ok(s) => self.going.push(s), Err(why) => { self.foreign.get_or_insert(why); } }
+                if !last { return false }
+                let (going, foreign) = (std::mem::take(&mut self.going), self.foreign.take());
+                self.pictures.0 += 1;
+                if !(LEAST..=MOST).contains(&going.len()) { return false }
+                if let Some(why) = foreign {
+                    self.pictures.1 += 1;
+                    if self.pictures.1.is_power_of_two() { say!("picture: {} passes of ours and one that is not: {why} ({} such of {})", going.len(), self.pictures.1, self.pictures.0) }
+                    return false;
+                }
+                let n = self.tally.entry(going.iter().map(|s| s.step.kind.clone()).collect()).or_default();
+                *n += 1;
+                if *n >= OFTEN {
+                    (self.steps, self.have, self.phase) = (order(&going), vec![0; going.len()], Phase::Gather(now));
+                    say!("picture: taken: {} passes, {} draws, seen {OFTEN} times among {} pictures", self.steps.len(), self.steps.iter().map(|s| s.draws).sum::<usize>(), self.pictures.0);
+                    for (k, s) in self.steps.iter().enumerate() { say!("picture: pass {k}: {}x{} format {} {} draws, after {:?}: {}", s.size.0, s.size.1, s.kind.format, s.draws, s.after, s.kind.shape) }
+                }
+                false
+            }
+            Phase::Gather(since) => {
+                let late = now.duration_since(*since) > ONE;
+                one.is_ok_and(|s| (0..self.steps.len()).any(|k| (late || self.have[k] < 2) && s.step.fits(&self.steps[k])))
+            }
+            Phase::Done => false,
+        }
+    }
+
+    /// Whether what is kept will do.
+    fn complete(&self, now: Instant) -> bool {
+        let Phase::Gather(since) = self.phase else { return false };
+        let (least, age) = (self.have.iter().copied().min().unwrap_or(0), now.duration_since(since));
+        least >= 2 || least == 1 && age > TWO || age > ONE
+    }
+
+    /// Which step a pass that was drawn is kept for: the one that has the fewest.
+    fn place(&mut self, s: &Step) -> Option<usize> {
+        let k = (0..self.steps.len()).filter(|&k| self.have[k] < 2 && s.fits(&self.steps[k])).min_by_key(|&k| self.have[k])?;
+        self.have[k] += 1;
+        Some(k)
+    }
+}
+
+/// [`super::Ui::after`]: None: the pass goes its usual way. Else whether its copies are wanted.
+pub(super) fn offered(ui: &super::Ui, s: &mut State, seq: u64, rec: &PassRecord, plan: &Result<Plan, No>) -> Option<bool> {
+    if !on() { return None }
+    PASSES.fetch_add(1, Relaxed);
+    *LAST.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    let one = plan.as_ref().map_err(|e| format!("{}: {}", e.0, e.1)).and_then(|p| seen(rec, p).ok_or_else(|| "colour 0 is not recorded".into()));
+    let (look, ours) = { let mut r = run(); (r.phase == Phase::Look, r.pass(one, shows(rec), Instant::now())) };
+    // Until the picture is found, and until a clearing pass came out equal, without which none that loads is drawn, all goes on as in any run.
+    if look || s.equal_clears == [0; 2] { return None }
+    Some(match plan { Ok(p) if ours => ui.turn(s, seq, p, rec.before.is_some()), _ => false })
+}
+
+/// A pass of iOS's that came out equal.
+#[derive(Clone)]
+struct Shot { ui: Pass, before: Option<Vec<u8>>, picture: Vec<u8> }
+
+/// A job of the picture.
+struct Laid {
+    step: Step,
+    /// No pass of its own was found: the nearest of the others stands for it.
+    stands: bool,
+    kicker: ReplayKicker,
+    /// One or two passes of it, of different frames, so that a kept job has something to patch, each with where its textures lie.
+    shots: Vec<(Shot, Outside, Vec<Texels>)>,
+}
+
+/// What the jobs are made with.
+struct Bench<'a> { base: &'a IosBase, pipes: &'a Pipes, reload: Option<&'a Reload> }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    /// As a turn for a whole row would go: each job is made, laid and kicked before the next is made.
+    Row,
+    /// All are made and laid, then kicked together: the GPU's time alone.
+    Laid,
+    /// The same in three groups, the CPU waiting for each: what iDroid's cuts cost the GPU.
+    Three,
+}
+
+/// The order of the ways: each as often early in a burst as late, for the clock rises within one.
+fn way(round: usize) -> Way {
+    use Way::*;
+    [Row, Laid, Three, Three, Laid, Row][round % 6]
+}
+
+/// This thread's time on a core, us.
+fn cpu_us() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        unsafe extern "C" { fn clock_gettime(clock: i32, t: *mut i64) -> i32; }
+        let mut t = [0i64; 2];
+        // SAFETY: room for a whole timespec. CLOCK_THREAD_CPUTIME_ID.
+        unsafe { clock_gettime(if cfg!(target_os = "macos") { 16 } else { 3 }, t.as_mut_ptr()) };
+        t[0] as u64 * 1_000_000 + t[1] as u64 / 1000
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    0
+}
+
+/// MB that Android says are to be had. None: it does not say.
+fn free_mb() -> Option<u64> { free_of(&std::fs::read_to_string("/proc/meminfo").ok()?) }
+fn free_of(t: &str) -> Option<u64> { Some(t.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse::<u64>().ok()? / 1024) }
+
+/// The target of a pass at its own size, as a landing buffer with rows of its own has it (`uishared::Buffer::target`), and whether that is another than the usual one.
+fn own_target(d: &Desc, (w, h): (u32, u32)) -> (Desc, bool) {
+    let (bpp, full) = (d.target.bytes_per_pixel(), d.target.bytes_per_pixel() * d.row_pixels() as u64);
+    let own = (w as u64 * bpp).next_multiple_of(128);
+    if own >= full { return (d.clone(), false) }
+    let mut n = Desc::with_rows(Target { width: w, height: h, ..d.target }, (own / bpp) as u32);
+    (n.layout.image, n.force) = (d.layout.image, true);
+    n.layout.image_size = (own * h.next_multiple_of(32) as u64).next_multiple_of(0x1_0000);
+    (n, true)
+}
+
+/// Where the textures of a pass lie: each at an address of its own for as long as the slot lives, as iOS's in shared memory do. ASTC and two planes stay in the job.
+fn outside(p: &Pass, own_size: bool, at: &mut u64) -> Result<(Outside, Vec<Texels>), String> {
+    static NUMBER: AtomicU64 = AtomicU64::new(1 << 60);
+    let (mut out, mut texels) = (Outside { own_size, ..Outside::default() }, vec![]);
+    for (i, t) in p.textures.iter().enumerate() {
+        let Some(bpp) = uipass::texel_bytes(t.format).filter(|_| t.format != uipass::ASTC && t.format != uipass::TWO_PLANES) else { continue };
+        let bytes = if t.levels > 1 { Arc::new(uimips::place(&t.bytes, t.width, t.height, t.levels, bpp)?) } else { Arc::clone(&t.bytes) };
+        if bytes.is_empty() || bytes.len() % 4 != 0 { continue }
+        let size = (bytes.len() as u64).next_multiple_of(0x1000);
+        out.textures.insert(i, Span { va: *at, size, row: if t.levels > 1 { 0 } else { t.width }, placed: t.levels > 1 });
+        texels.push(Texels { va: *at, id: NUMBER.fetch_add(1, Relaxed), bytes });
+        *at += size.next_multiple_of(0x1_0000);
+    }
+    Ok((out, texels))
+}
+
+/// A round's times, us; of our thread its own time on a core.
+#[derive(Debug, Default)]
+struct Times {
+    kept: usize,
+    /// Kept jobs that were made anew beside, for a proof: the round does not count.
+    proofs: usize,
+    /// From the first pass's making (`Row`) or the first call to the end of the last 3D as our thread saw it: how long a turn for all of them would hold Vulkan.
+    all: u64,
+    /// The bytes of the buffers read as a turn reads them today, and the making: of the passes that were kept, and of the others.
+    read: [u64; 2],
+    made: [u64; 2],
+    lay: u64,
+    kick: u64,
+    /// From the return of the first call to the end of the first TA, and to the last end of a 3D.
+    front: u64,
+    gpu: u64,
+    clock: [Option<u32>; 2],
+    line: String,
+}
+
+/// Why a round ended, and whether nothing more may be submitted.
+type Ended = (String, bool);
+
+/// Makes the jobs, lays them, kicks them behind each other and waits. `look`: every target is filled first, and every picture has to be what the pass had when it was equal to Vulkan's; else it is timed.
+fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Times, Ended> {
+    let (exec, mut t, mut tickets) = (Arc::clone(&jobs[0].kicker.exec), Times::default(), Vec::<u64>::new());
+    let was = exec.ui_fences(true);
+    let r = (|| -> Result<(), Ended> {
+        let unsent = |x: ExecError| { let fault = !x.unsent(); (format!("{x:?}"), fault) };
+        // Makes and lays job k; what it took goes to `t`.
+        let lay = |k: usize, tickets: &[u64], t: &mut Times| -> Result<u64, Ended> {
+            let j = &jobs[k];
+            let (s, out, texels) = &j.shots[n % j.shots.len()];
+            let c = cpu_us();
+            // As `turn::buffers` does out of iDroid's copy, every time: whole, into memory of its own.
+            let ui = Pass { buffers: s.ui.buffers.iter().map(|b| Arc::new(b.to_vec())).collect(), ..s.ui.clone() };
+            let c1 = cpu_us();
+            uisession::begin();
+            let m = uisession::make_beside(b.base, &j.kicker, b.pipes, &ui, b.reload, out).map_err(|e| (format!("job {k}: {e}"), false))?;
+            let laps = uisession::steps().map(|s| s.0).unwrap_or_default();
+            let c2 = cpu_us();
+            let has = |n: &str| laps.iter().any(|l| l.0 == n);
+            let new = !has("kept") as usize;
+            t.kept += 1 - new;
+            t.proofs += (has("kept") && has("build")) as usize;
+            t.read[new] += c1 - c;
+            t.made[new] += c2 - c1;
+            let (bpp, stride) = (j.kicker.desc.target.bytes_per_pixel() as usize, j.kicker.desc.target.row_pitch() as usize);
+            let after: Vec<u64> = j.step.after.iter().map(|&a| tickets[a]).collect();
+            let l = exec.ui_lay(&Job { desc: &m.desc, snap: &m.job.snap, fill: look.then_some(crate::iosgpu::UNWRITTEN), before: s.before.as_deref().filter(|_| look).map(|x| (x, bpp * s.ui.width as usize, stride)),
+                after: &after, anew: false, changes: crate::uipool::changes(&m.job.snap), source: None, onto: None, unordered: false, beside: Beside { ta: &m.ta, texels, ..Beside::default() } }).map_err(unsent)?;
+            uisession::done(m.job.snap);
+            t.lay += cpu_us() - c2;
+            Ok(l)
+        };
+        if way != Way::Row { for k in 0..jobs.len() { let x = lay(k, &tickets, &mut t)?; tickets.push(x) } }
+        let from = Instant::now();
+        t.clock[0] = crate::uiclock::now();
+        let parts = if way == Way::Three { 3 } else { 1 };
+        for k in 0..jobs.len() {
+            if way == Way::Row { let x = lay(k, &tickets, &mut t)?; tickets.push(x) }
+            // iDroid's cut: the next row begins when the jobs of this one are over.
+            if k > 0 && k * parts / jobs.len() != (k - 1) * parts / jobs.len() { exec.ui_wait(tickets[k - 1]).map_err(unsent)?; }
+            let c = cpu_us();
+            exec.ui_kick(tickets[k], None).map_err(unsent)?;
+            t.kick += cpu_us() - c;
+        }
+        let ends = tickets.iter().map(|&x| { exec.ui_wait(x).map_err(unsent)?; Ok(exec.ui_ends(x).unwrap_or_default()) }).collect::<Result<Vec<_>, Ended>>()?;
+        t.all = from.elapsed().as_micros() as u64;
+        t.clock[1] = crate::uiclock::now();
+        let us = |f: fn(&uisession::Ends) -> u64| ends.iter().map(|x| f(x).saturating_sub(ends[0].returned) / 1000).collect::<Vec<_>>();
+        (t.front, t.gpu) = (us(|x| x.ta)[0], us(|x| x.d3).into_iter().max().unwrap_or(0));
+        t.line = format!("called {:?} TA {:?} 3D {:?} waits {:?}", us(|x| x.kicked), us(|x| x.ta), us(|x| x.d3), ends.iter().map(|x| x.waits).collect::<Vec<_>>());
+        if !look { return Ok(()) }
+        for (k, (&x, j)) in tickets.iter().zip(jobs).enumerate() {
+            let s = &j.shots[n % j.shots.len()].0;
+            let (stride, row) = (j.kicker.desc.target.row_pitch() as usize, j.kicker.desc.target.bytes_per_pixel() as usize * s.ui.width as usize);
+            let ours = exec.ui_picture(x, stride * s.ui.height as usize).map_err(unsent)?;
+            let bad = ours.chunks(stride).zip(s.picture.chunks_exact(row)).filter(|(o, v)| o[..row] != **v).count();
+            if bad > 0 { return Err((format!("DIFFERENT: job {k} ({}x{} {}): {bad} of {} rows are not the picture that was equal to Vulkan's", s.ui.width, s.ui.height, j.step.kind.shape, s.ui.height), true)) }
+        }
+        Ok(())
+    })();
+    if !matches!(&r, Err((_, true))) {
+        // What was laid and did not go gives its slot back; what went is waited for.
+        if r.is_err() { for &x in &tickets { let _ = exec.ui_kick(x, Some(&|| Err("the round is over".into()))); let _ = exec.ui_wait(x); } }
+        tickets.iter().for_each(|&x| exec.ui_release(x));
+        exec.ui_look_due();
+    }
+    exec.ui_fences(was);
+    r.map(|()| t)
+}
+
+/// How much of the picture is its own: passes and draws, in hundredths.
+fn own(jobs: &[Laid]) -> (usize, usize) {
+    let of = |f: fn(&Laid) -> usize| 100 * jobs.iter().filter(|j| !j.stands).map(f).sum::<usize>() / jobs.iter().map(f).sum::<usize>().max(1);
+    (of(|_| 1), of(|j| j.step.draws))
+}
+
+/// The jobs of a picture out of what was kept for each step: a step without any gets the nearest of the others.
+fn jobs(kicker: &ReplayKicker, steps: &[Step], kept: Vec<Vec<Shot>>) -> Result<Vec<Laid>, String> {
+    let near = |k: usize| (0..steps.len()).filter(|&j| !kept[j].is_empty() && steps[j].kind.format == steps[k].kind.format)
+        .min_by_key(|&j| (steps[j].area().abs_diff(steps[k].area()), steps[j].draws.abs_diff(steps[k].draws)));
+    steps.iter().enumerate().map(|(k, step)| {
+        let stands = kept[k].is_empty();
+        let from = if stands { near(k).ok_or_else(|| format!("pass {k}: nothing of its format was drawn"))? } else { k };
+        let size = (kept[from][0].ui.width, kept[from][0].ui.height);
+        let format = uipass::target_format(kept[from][0].ui.format).ok_or("no such target")?;
+        let usual = kicker.on(uipass::target_for(size.0, size.1), format);
+        let (desc, own) = own_target(&usual.desc, size);
+        let mut at = smelt_kmd::import::GUEST_WINDOW.0;
+        // A second one of another size would want another target.
+        let shots = kept[from].iter().filter(|s| (s.ui.width, s.ui.height) == size).map(|s| { let (o, t) = outside(&s.ui, own, &mut at)?; Ok((s.clone(), o, t)) }).collect::<Result<Vec<_>, String>>()?;
+        Ok(Laid { step: step.clone(), stands, kicker: usual.beside(desc), shots })
+    }).collect()
+}
+
+/// Each job made so often that its proofs are behind it. One that is never kept is made a few times and left.
+fn warm(b: &Bench, jobs: &[Laid]) -> Result<(), String> {
+    for j in jobs {
+        let mut kept = 0;
+        for n in 0..WARM {
+            let (s, out, _) = &j.shots[n % j.shots.len()];
+            uisession::begin();
+            let m = uisession::make_beside(b.base, &j.kicker, b.pipes, &s.ui, b.reload, out)?;
+            kept += uisession::steps().is_some_and(|s| s.0.iter().any(|l| l.0 == "kept")) as usize;
+            uisession::done(m.job.snap);
+            if n >= 8 && kept == 0 { break }
+        }
+    }
+    Ok(())
+}
+
+// What our thread keeps: the passes of each step, and the pipelines they need.
+thread_local!(static MINE: std::cell::RefCell<(Vec<Vec<Shot>>, std::collections::BTreeSet<usize>)> = std::cell::RefCell::default());
+
+/// [`Worker::pass`] had an equal picture, whole and with every pipeline as it was asked for. `submit`: of the log. With the last one that was wanted the rounds follow, right here.
+pub(super) fn equal(w: &mut Worker, t: &super::Taken, ui: &Pass, before: Option<&[u8]>, picture: &[u8], submit: u32) {
+    if !on() { return }
+    let (place, steps, have, complete) = {
+        let mut r = run();
+        if !matches!(r.phase, Phase::Gather(_)) { return }
+        let place = r.place(&Step::of(&t.plan));
+        let complete = r.complete(Instant::now());
+        if complete { r.phase = Phase::Done }
+        (place, r.steps.clone(), r.have.clone(), complete)
+    };
+    let (kept, pipes) = MINE.with_borrow_mut(|(kept, pipes)| {
+        kept.resize_with(steps.len(), Vec::new);
+        if let Some(k) = place {
+            kept[k].push(Shot { ui: ui.clone(), before: before.map(<[u8]>::to_vec), picture: picture.to_vec() });
+            pipes.extend(&t.pipes);
+            let with = |least: usize| have.iter().filter(|&&n| n >= least).count();
+            say!("picture: submit {submit} is kept for pass {k}; {} of {} passes have one, {} have two", with(1), steps.len(), with(2));
+        }
+        if complete { (std::mem::take(kept), std::mem::take(pipes)) } else { Default::default() }
+    });
+    if !complete { return }
+    let (why, fault) = match timed(w, &steps, kept, &pipes) { Ok(why) => (why, false), Err(e) => e };
+    say!("picture: over: {why}");
+    w.ui.state().end(format!("the picture: {why}"), fault);
+}
+
+/// Lays everything out, looks at the pictures, and times the rounds as the screen stands still and moves.
+fn timed(w: &mut Worker, steps: &[Step], kept: Vec<Vec<Shot>>, pipes: &std::collections::BTreeSet<usize>) -> Result<String, Ended> {
+    let nothing = |e: String| (format!("SAYS NOTHING: {e}"), false);
+    // A program that moved since would draw something else.
+    for &i in pipes {
+        let placed = w.ui.state().prints.get(i).copied().flatten();
+        if w.used[i].is_none() || !placed.is_some_and(|p| w.pipes.print(&w.made[i]) == Some(p)) { return Err(nothing(format!("pipeline {i} is not where it was placed"))) }
+    }
+    let jobs = jobs(&w.kicker, steps, kept).map_err(nothing)?;
+    let (own, bytes) = (own(&jobs), jobs.iter().flat_map(|j| &j.shots).map(|(s, _, t)| s.picture.len() + t.iter().map(|t| t.bytes.len()).sum::<usize>()).sum::<usize>());
+    say!("picture: {} jobs, their own passes {} % and draws {} %, {} with two frames, {} MB of pictures; free {:?} MB", jobs.len(), own.0, own.1, jobs.iter().filter(|j| j.shots.len() > 1).count(), bytes >> 20, free_mb());
+    if own.0 < OWN || own.1 < OWN { return Err(nothing(format!("only {} % of the passes and {} % of the draws are the picture's own (at least {OWN})", own.0, own.1))) }
+    if free_mb().is_some_and(|f| f < FREE.0 + (bytes >> 20) as u64) { return Err(nothing(format!("{:?} MB free, and {} are wanted besides the pictures", free_mb(), FREE.0))) }
+    let b = Bench { base: &w.base, pipes: &w.pipes, reload: w.reload.as_ref() };
+    warm(&b, &jobs).map_err(nothing)?;
+    w.kicker.exec.ui_room(jobs.len());
+    for n in 0..2 { round(&b, &jobs, n, Way::Laid, true)?; }
+    say!("picture: laid out: {} slots, all pictures of two rounds EQUAL to the ones that were Vulkan's; free {:?} MB", jobs.len(), free_mb());
+    if free_mb().is_some_and(|f| f < FREE.1) { return Err(nothing("too little memory is left".into())) }
+    let (still, moving) = rounds(&b, &jobs, Instant::now() + LONG, &quiet, &|| PASSES.load(Relaxed))?;
+    // They still draw what they drew.
+    round(&b, &jobs, 0, Way::Laid, true)?;
+    Ok(format!("DONE: {still} rounds with a still screen, {moving} with a moving one, and all pictures of a last one EQUAL; {} submits of the picture's", jobs.len() * (still + moving + 3)))
+}
+
+/// The rounds that are timed: bursts while no pass of iOS's goes by, for the GPU's time, and single ones while they do, for our thread's. How many of each counted.
+fn rounds(b: &Bench, jobs: &[Laid], until: Instant, quiet: &dyn Fn() -> Duration, passes: &dyn Fn() -> u64) -> Result<(usize, usize), Ended> {
+    let (mut n, mut still, mut moving, mut last) = (0, 0, 0, None::<Instant>);
+    while Instant::now() < until && (still < STILL || moving < MOVING) {
+        if still < STILL && quiet() >= QUIET {
+            let before = passes();
+            for k in 0..BURST {
+                // The ways come evenly although some rounds are lost: the next is of the way that is due.
+                let way = way(still);
+                let t = round(b, jobs, n, way, false)?;
+                let alone = passes() == before;
+                say!("{}", said(n, way, if alone { "still" } else { "disturbed" }, k, jobs.len(), &t));
+                n += 1;
+                if !alone { break }
+                still += 1;
+                if still >= STILL { break }
+            }
+        } else if moving < MOVING && quiet() < QUIET / 4 && last.is_none_or(|at| at.elapsed() > APART) {
+            let t = round(b, jobs, n, Way::Row, false)?;
+            say!("{}", said(n, Way::Row, "moving", 0, jobs.len(), &t));
+            (n, moving, last) = (n + 1, moving + 1, Some(Instant::now()));
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    Ok((still, moving))
+}
+
+/// A round's line, for `picture.py`.
+fn said(n: usize, way: Way, screen: &str, place: usize, jobs: usize, t: &Times) -> String {
+    let c = |x: Option<u32>| x.map_or("?".into(), |x| x.to_string());
+    format!("picture: round {n} way={way:?} screen={screen} place={place} jobs={jobs} kept={} proofs={} clock={}/{} all={} read-kept={} read-new={} made-kept={} made-new={} lay={} kick={} front={} gpu={}; {}", t.kept, t.proofs, c(t.clock[0]), c(t.clock[1]), t.all,
+        t.read[0], t.read[1], t.made[0], t.made[1], t.lay, t.kick, t.front, t.gpu, t.line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{fixed, record, start_with};
+    use super::*;
+    use crate::uipass::tests::recorded;
+    use crate::uisession::tests::kicker;
+    use crate::uisession::Settings as Slots;
+
+    fn step(shape: &str, size: (u32, u32), draws: usize) -> Step { Step { kind: Kind { shape: shape.into(), format: 80 }, size, draws, after: vec![] } }
+    fn went(shape: &str, size: (u32, u32), draws: usize, target: (u64, u32), reads: &[u64]) -> Result<Seen, String> { Ok(Seen { step: step(shape, size, draws), reads: reads.to_vec(), target }) }
+
+    /// A picture is taken when the same order of kinds came three times, whatever its sizes and lists do meanwhile; one with a pass that is not ours, a short one and one in another order are not it.
+    #[test]
+    fn a_picture_is_taken_when_it_came_again() {
+        let (mut r, now) = (Run::default(), Instant::now());
+        let mut show = |r: &mut Run, n: u32, first: &str, foreign: bool| {
+            for k in 0..n {
+                let one = if foreign && k == 3 { Err("ui-depth: no".into()) } else { went(if k == 0 { first } else { "b" }, (780, 100 + k), k as usize, (k as u64, 0), &[]) };
+                assert!(!r.pass(one, k + 1 == n, now));
+            }
+            r.phase == Phase::Look
+        };
+        assert!(show(&mut r, 20, "a", false) && show(&mut r, 20, "x", false) && show(&mut r, 20, "a", true) && show(&mut r, 5, "a", false) && show(&mut r, 20, "a", false));
+        assert_eq!((r.pictures, r.steps.len()), ((5, 1), 0));
+        assert!(!show(&mut r, 20, "a", false));
+        assert_eq!((r.steps.len(), &r.have, r.steps[0].kind.shape.as_str()), (20, &vec![0; 20], "a"));
+    }
+
+    /// Whom a pass waits for: who drew what it reads, or where it draws, or read what it draws over. Another level of the same texture is another target, and a reader of the texture may read any level.
+    #[test]
+    fn iosses_order_says_who_waits() {
+        let p = [went("screen", (780, 1740), 80, (1, 0), &[9]), went("blur", (512, 224), 1, (2, 0), &[1]), went("blur", (256, 112), 1, (2, 1), &[2]), went("alone", (64, 64), 1, (3, 0), &[9]),
+            went("screen", (780, 1740), 2, (1, 0), &[2]), went("over", (64, 64), 1, (9, 0), &[])].map(|x| x.unwrap());
+        assert_eq!(order(&p).into_iter().map(|s| s.after).collect::<Vec<_>>(), [vec![], vec![0], vec![1], vec![], vec![0, 1, 2], vec![0, 3]]);
+    }
+
+    /// Two of each are wanted, then one is enough, then whatever there is; a bar of a little other height or a list a little longer is the same pass, another function or half the size is not.
+    #[test]
+    fn what_is_wanted_and_for_how_long() {
+        let now = Instant::now();
+        let s = |sec: u64| now + Duration::from_secs(sec);
+        let mut r = Run { phase: Phase::Gather(now), steps: vec![step("a", (390, 102), 135), step("b", (68, 72), 1)], have: vec![0, 0], ..Run::default() };
+        let mut near = |r: &mut Run, shape: &str, size, draws, at| r.pass(went(shape, size, draws, (1, 0), &[]), false, at);
+        assert!(near(&mut r, "a", (390, 98), 150, s(1)) && near(&mut r, "b", (68, 72), 3, s(1)));
+        assert!(!near(&mut r, "a", (390, 50), 135, s(1)) && !near(&mut r, "a", (390, 102), 200, s(1)) && !near(&mut r, "c", (390, 102), 135, s(1)) && !near(&mut r, "b", (68, 72), 4, s(1)));
+        for k in [0, 0] { assert_eq!(r.place(&step("a", (390, 102), 135)), Some(k)) }
+        assert_eq!((r.place(&step("a", (390, 102), 135)), r.place(&step("x", (390, 102), 135))), (None, None));
+        assert!(!near(&mut r, "a", (390, 102), 135, s(1)), "there are two");
+        assert!(near(&mut r, "a", (390, 102), 135, s(121)), "late: anyone may set it off");
+        assert!(!r.complete(s(50)) && r.complete(s(121)));
+        assert_eq!(r.place(&step("b", (68, 72), 1)), Some(1));
+        assert!(!r.complete(s(44)) && r.complete(s(46)));
+        r.place(&step("b", (68, 72), 1));
+        assert!(r.complete(s(1)));
+        r.phase = Phase::Done;
+        assert!(!near(&mut r, "a", (390, 102), 135, s(200)) && !r.complete(s(200)));
+    }
+
+    #[test]
+    fn small_things() {
+        assert_eq!(free_of("MemTotal: 1 kB\nMemAvailable:    2097152 kB\n"), Some(2048));
+        assert_eq!(free_of("nothing"), None);
+        // Each way twice in six, once in each half.
+        let six: Vec<_> = (0..6).map(way).collect();
+        for w in [Way::Row, Way::Laid, Way::Three] { assert!(six[..3].contains(&w) && six[3..].contains(&w)) }
+        let t = Times { kept: 3, clock: [Some(396), None], gpu: 7, made: [1, 2], ..Times::default() };
+        assert!(said(4, Way::Laid, "still", 1, 5, &t).starts_with("picture: round 4 way=Laid screen=still place=1 jobs=5 kept=3 proofs=0 clock=396/? all=0 read-kept=0 read-new=0 made-kept=1 made-new=2 lay=0 kick=0 front=0 gpu=7; "));
+    }
+
+    /// Recorded passes as the picture of a run, on a GPU that draws nothing, so that each target holds what it was filled with, or what the pass loads.
+    fn passes(most: usize) -> Option<(std::path::PathBuf, IosBase, Pipes, Vec<Step>, Vec<Vec<Shot>>)> {
+        let Some((dir, base, pipes, all)) = recorded() else { println!("SKIP: no pm4 or grabs"); return None };
+        let mut few: Vec<Pass> = Vec::new();
+        for (_, ui) in &all { if !ui.load && ui.format == BGRA8 && few.iter().all(|u| u.draws.len() != ui.draws.len()) { few.push(ui.clone()) } }
+        few.truncate(most);
+        assert!(few.len() == most, "{}", few.len());
+        // Two of another size than the screen's: they get targets of their own.
+        for (k, size) in [(1, (68, 72)), (2, (224, 112))] {
+            (few[k].width, few[k].height) = size;
+            few[k].draws.iter_mut().for_each(|d| d.scissor = Rect { x: 0, y: 0, w: 32, h: 32 });
+        }
+        let steps = few.iter().enumerate().map(|(k, u)| Step { after: if k == 0 { vec![] } else { vec![k - 1] }, ..step(&format!("p{k}"), (u.width, u.height), u.draws.len()) }).collect();
+        let kept = few.into_iter().map(|ui| { let picture = vec![crate::iosgpu::UNWRITTEN; (4 * ui.width * ui.height) as usize]; vec![Shot { ui, before: None, picture }] }).collect();
+        Some((dir, base, pipes, steps, kept))
+    }
+
+    /// All jobs of a picture go behind each other without the CPU waiting for any but the last, each told whom it comes after; in three groups the CPU waits twice; a job whose picture is another ends
+    /// everything. The jobs come out of kept ones once their proofs are over. Small passes have targets of their own size.
+    #[test]
+    fn a_picture_goes_in_one_row_or_three() {
+        const N: usize = 6;
+        if !crate::uisession::tests::as_on_the_phone_with("uilive::picture::tests::a_picture_goes_in_one_row_or_three", &[("SMELT_UI_LOOK", "0")]) { return }
+        let Some((dir, base, pipes, steps, kept)) = passes(N) else { return };
+        let wrong = kept.clone();
+        let (k, w) = kicker(&dir, &base);
+        k.exec.ui_with(Slots { slots: 2, tails: true, look: false, append: false, timelines: false, fences: false });
+        crate::uikeep::ON.set(true);
+        let b = Bench { base: &base, pipes: &pipes, reload: None };
+        let laid = jobs(&k, &steps, kept).unwrap();
+        assert_eq!(own(&laid), (100, 100));
+        assert_eq!(laid.iter().map(|j| (j.kicker.desc.target.width, j.kicker.desc.target.height)).filter(|s| *s != TARGET).collect::<Vec<_>>(), [(68, 72), (224, 112)]);
+        warm(&b, &laid).unwrap();
+        k.exec.ui_room(N);
+        round(&b, &laid, 0, Way::Laid, true).unwrap();
+        // The log of one round: which kicks and which ends, in their order, and whom each kick waits for.
+        let go = |way: Way| {
+            let from = { let mut w = w.lock().unwrap(); w.log.clear(); w.kicks.len() };
+            let t = round(&b, &laid, 0, way, false).unwrap();
+            let mut w = w.lock().unwrap();
+            let log: Vec<_> = w.log.iter().filter(|l| l.0 == "kick" || l.0 == "done").map(|l| (l.0, l.1 - from)).collect();
+            let after: Vec<Vec<usize>> = w.kicks[from..].iter().map(|k| k.after.iter().map(|a| a.wrapping_sub(from)).collect()).collect();
+            w.kicks.iter_mut().for_each(|k| k.memory.clear());
+            (t, log, after)
+        };
+        for way in [Way::Row, Way::Laid] {
+            let (t, log, after) = go(way);
+            assert_eq!(log, (0..N).map(|k| ("kick", k)).chain((0..N).map(|k| ("done", k))).collect::<Vec<_>>(), "{way:?}");
+            assert_eq!(after, (0..N).map(|k| k.checked_sub(1).into_iter().collect()).collect::<Vec<Vec<_>>>(), "{way:?}");
+            assert_eq!((t.kept, t.proofs), (N, 0), "{way:?}: {t:?}");
+            println!("KIND a picture, {way:?}: {}", said(0, way, "still", 0, N, &t));
+        }
+        let (_, log, after) = go(Way::Three);
+        assert_eq!(log, (0..3).flat_map(|g| [("kick", 2 * g), ("kick", 2 * g + 1), ("done", 2 * g), ("done", 2 * g + 1)]).collect::<Vec<_>>());
+        assert_eq!(after, [vec![], vec![0], vec![], vec![2], vec![], vec![4]], "what is over needs no waiting");
+        // One byte of one picture.
+        let mut wrong = wrong;
+        wrong[4][0].picture[7] ^= 1;
+        let (why, fault) = round(&b, &jobs(&k, &steps, wrong).unwrap(), 0, Way::Laid, true).unwrap_err();
+        assert!(fault && why.starts_with("DIFFERENT: job 4 ") && why.contains(": 1 of "), "{why}");
+    }
+
+    /// A step nobody drew gets the nearest of its format, and is not called the picture's own.
+    #[test]
+    fn a_pass_that_is_missing_is_stood_in_for() {
+        let Some((dir, base, _, steps, mut kept)) = passes(4) else { return };
+        let (k, _) = kicker(&dir, &base);
+        let draws: usize = steps.iter().map(|s| s.draws).sum();
+        kept[1].clear();
+        let laid = jobs(&k, &steps, kept).unwrap();
+        assert!(laid[1].stands && laid[1].shots[0].0.ui.width == 224 && laid.iter().filter(|j| j.stands).count() == 1);
+        assert_eq!(own(&laid), (75, 100 * (draws - steps[1].draws) / draws));
+        let mut other = steps.clone();
+        other[0].kind.format = RGBA16F;
+        assert!(jobs(&k, &other, vec![vec![]; 4]).err().unwrap().contains("nothing of its format"));
+    }
+
+    /// Bursts only while no pass goes by; a round into which one came does not count and ends its burst; while they do go by, single ones; and it ends when there are enough.
+    #[test]
+    fn rounds_are_told_apart_by_what_ios_does() {
+        if !crate::uisession::tests::as_on_the_phone_with("uilive::picture::tests::rounds_are_told_apart_by_what_ios_does", &[("SMELT_UI_LOOK", "0")]) { return }
+        let Some((dir, base, pipes, steps, kept)) = passes(3) else { return };
+        let (k, w) = kicker(&dir, &base);
+        crate::uikeep::ON.set(true);
+        let b = Bench { base: &base, pipes: &pipes, reload: None };
+        let laid = jobs(&k, &steps, kept).unwrap();
+        warm(&b, &laid).unwrap();
+        k.exec.ui_room(3);
+        let kicks = || w.lock().unwrap().kicks.len();
+        // Never still, never moving: nothing.
+        assert_eq!(rounds(&b, &laid, Instant::now() + Duration::from_millis(50), &|| QUIET / 2, &|| 0).unwrap(), (0, 0));
+        assert_eq!(kicks(), 0);
+        let (asked, from) = (std::cell::Cell::new(0u64), kicks());
+        // Every fifth round is disturbed.
+        let passes = || { asked.set(asked.get() + 1); asked.get() / 6 };
+        assert_eq!(rounds(&b, &laid, Instant::now() + Duration::from_secs(4), &|| QUIET, &passes).unwrap(), (STILL, 0));
+        assert!(kicks() - from > 3 * STILL, "the disturbed ones went, too");
+        let from = kicks();
+        let (still, moving) = rounds(&b, &laid, Instant::now() + Duration::from_millis(1300), &|| Duration::ZERO, &|| 0).unwrap();
+        assert!(still == 0 && (2..=3).contains(&moving) && kicks() - from == 3 * moving, "{still} {moving}");
+    }
+
+    /// The whole way of the library: a picture's passes go by, are drawn by copies, compared, kept, and timed; nothing of iOS's is asked for after that, and the run ends by itself. Without the switch
+    /// nothing of it happens.
+    #[test]
+    fn from_the_first_pass_to_the_last_round() {
+        let more = [("SMELT_UI_LOOK", "0"), ("SMELT_UI_KEEP", "1"), ("SMELT_UI_PICTURE", "1")];
+        if !crate::uisession::tests::as_on_the_phone_with("uilive::picture::tests::from_the_first_pass_to_the_last_round", &more) { return }
+        let (Some((dir, base, ..)), Some((p, found))) = (recorded(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        let (k, w) = kicker(&dir, &base);
+        crate::uikeep::ON.set(true);
+        let settings = Settings { most: 500, each: 200, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 0, half: false };
+        let (mut exec, ui) = start_with(k, base, found, settings, Pipes::default(), None);
+        ui.state().equal_clears = [1, 0];
+        // Eighteen passes: the last shows. Each draws a texture of its own.
+        let size = |n: u64| if n == 17 { (780, 1740) } else { (64 + 8 * n, 48) };
+        let recs: Vec<PassRecord> = (0..18).map(|n| {
+            let (w, h) = size(n);
+            let mut r = record(&p, w, h, vec![crate::iosgpu::UNWRITTEN; (4 * w * h) as usize]);
+            let t = r.textures.remove(&1).unwrap();
+            r.colors[0].texture = 100 + n;
+            r.textures.insert(100 + n, t);
+            r
+        }).collect();
+        let until = Instant::now() + Duration::from_secs(60);
+        let (mut seq, mut copied) = (0, 0);
+        while ui.state().over.is_none() {
+            assert!(Instant::now() < until, "{:?}", ui.state().counts);
+            for r in &recs {
+                seq += 1;
+                if !ui.after(seq, r) { continue }
+                copied += 1;
+                let t = r.textures.get(&r.colors[0].texture).unwrap();
+                exec.try_pass(&PassView { record: Some(Arc::new(r.clone())), seq, width: t.width as u32, height: t.height as u32, format: t.pixel_format, bytes_per_pixel: 4 }).unwrap();
+                while ui.state().turn != Turn::Idle && ui.state().over.is_none() { std::thread::sleep(Duration::from_millis(2)) }
+            }
+        }
+        let s = ui.state();
+        let why = s.over.clone().unwrap();
+        println!("KIND the whole way: {why}; {copied} passes copied, {} submits by copies, {} kicks", s.counts.submitted, w.lock().unwrap().kicks.len());
+        assert!(why.contains("the picture: DONE: 48 rounds with a still screen, 0 with a moving one") && !s.fault, "{why}");
+        // No turn was asked for in all that.
+        assert_eq!((s.counts.different, s.turns.waits.len()), (0, 0));
+        drop(s);
+        assert!(recs.iter().all(|r| !ui.after(seq + 1, r)));
+    }
+}
