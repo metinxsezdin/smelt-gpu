@@ -26,7 +26,7 @@ By reading logs and source alone: no phone, no build, no test run. Scripts: `$PV
 | a Settings frame of ours in a row, without the display's pass | 3 to 5 ms | 1.5 to 5.2 with small passes at 30 to 130, as `sizes` expected; 4.7 to 7.6 with what `sizes` then measured. For the 58 of `plug` I expected 2.5 to 5.4; it came to **2.2 to 5.5** |
 | small passes | under 5 % of the tiles, over half of his time | 4.9 %, 63 % |
 
-## 0a. The goal: 120 pictures a second (state 2026-12-25, through landrows)
+## 0a. The goal: 120 pictures a second (state 2026-12-25, through cpu1)
 
 120 pictures a second leave **8.3 ms** for each. The GPU has to get through a picture's work in that time, and so has each single thread; the CPU's threads run beside each other, so their sum need not fit. All of it is for Settings while it scrolls.
 "Measured" is on the phone unless it says Mac. "Estimated" is a sum or a share laid on measured prices. The runs named as settling a line are planned; none of them has run.
@@ -58,10 +58,10 @@ By reading logs and source alone: no phone, no build, no test run. Scripts: `$PV
 | C4 | gpu-host as a whole; all of the app's user | 16.0, 19.5, 18.9; 30.1, 34.9, 35.5 | measured: land5; landrows | as C1 |
 | C5 | Smelt's threads in shadow | 0.78, 0.81, 0.83 | measured: land5; landrows. It says nothing of C6 | - |
 | **C6** | **our thread if every pass were ours, as built** | **47 to 60** | **estimated: prices of joint1, joint3c, step3k and fresh1 (measured) times the passes of a picture** | none: no use in running it |
-| **C7** | **our longest thread with all five changes** | **6.3 with one row, 7.5 to 8.7 with 3.2; the second thread 2.2 to 3.7** | **estimated** | `picture1`, but for a turn's own price (some 0.55 a row, estimated). `cpu1` and `cpu2` settle C9 to C11, the parts of it |
-| C8 | on top of C7 while a kept job goes to any free slot | 2 to 9 | estimated: `write` 128 to 448 us, measured in land3, land4, fresh2, times 23 passes | the choice is in main since 77da70d, for kept jobs alone, and has not run on the phone: `cpu1`, `picture1` |
-| C9 | a kept job against one made anew | 0.21 to 0.24 of the time | measured **on the Mac**. **On the phone 0.25 (0.2 to 0.4) estimated** | `cpu1` |
-| C10 | buffers in place, saved for each job | 0.25 to 0.4 | estimated | `cpu2`, only after `hostbuf2` was right and `cpu1` not wrong |
+| **C7** | **our longest thread with all five changes** | **6.3 with one row, 7.5 to 8.7 with 3.2; the second thread 2.2 to 3.7** | **estimated** | `picture1`, but for a turn's own price (some 0.55 a row, estimated). `cpu1b` and `cpu2` settle C9 to C11, the parts of it. **It rests on kept jobs, which are not right on the phone yet** |
+| C8 | on top of C7 while a kept job goes to any free slot | 2 to 9 | estimated: `write` 128 to 448 us, measured in land3, land4, fresh2, times 23 passes | the choice is in main since 77da70d, for kept jobs alone: `cpu1b`, `picture1` |
+| C9 | a kept job against one made anew | 0.21 to 0.24 of the time | measured **on the Mac**. **On the phone 0.25 (0.2 to 0.4) estimated.** cpu1 ran and was WRONG: one word of a kept job was another than in the job made anew (caught before it was sent), so none of its times counts | its repeat, `cpu1b` |
+| C10 | buffers in place, saved for each job | 0.25 to 0.4 | estimated | `cpu2`, only after a run of kept jobs that is not wrong (`hostbuf2` was right) |
 | C11 | made at the commit: Vulkan's wait, 1.5 at the median, shorter by | 0.4 to 0.9 a turn | estimated, the 1.5 too (from fresh2's log). It saves waiting, no CPU time | `cpu2` |
 | C12 | FAST: making and checking shorter by | 40 % | measured **on the Mac**; on the phone joint4 said nothing | none planned: it is left out of `cpu1` and `cpu2` |
 | C13 | a thread that stays warm: making and checking | 0.47 of a cold one | measured: step3j against step4d, two runs. **That C7 falls to 5.6 to 6.5 with it: estimated** | none planned |
