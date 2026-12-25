@@ -680,7 +680,11 @@ impl Session {
             }));
             let free = |s: &Slot| matches!(s.state, State::Free) && !lent(s);
             let fit = (0..self.slots.len()).filter(|&i| free(&self.slots[i]) && fits(&self.slots[i]));
-            let i = if crate::uikeep::on() {
+            #[cfg(feature = "hybrid")]
+            let kept = crate::uikeep::on();
+            #[cfg(not(feature = "hybrid"))]
+            let kept = false;
+            let i = if kept {
                 // Where the same kept job was last, only its patches differ. Else where nothing was for longest: what the others hold may be asked for again.
                 let last = |s: &Slot| s.last.as_ref().zip(j.changes.as_ref()).is_some_and(|(a, b)| (a.stamp, &a.wrote) == (b.stamp, &b.wrote));
                 let fit: Vec<usize> = fit.collect();

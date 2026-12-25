@@ -679,9 +679,9 @@ mod idroid {
         offload::install(Box::new(Exec(to)));
     }
 }
-#[cfg(feature = "turn")]
 #[cfg(feature = "commit")]
 pub use idroid::commits;
+#[cfg(feature = "turn")]
 pub use idroid::{copies, install_probe, probe_wanted, Probe};
 
 #[cfg(test)]
