@@ -202,12 +202,18 @@ pub fn wanted_landing(rec: &PassRecord, plan: &Plan) -> Result<(), No> {
 /// The same of a pass in a row, some of whose textures the row draws itself ([`uishared::row`]).
 #[cfg(feature = "landing")]
 pub fn wanted_landing_but(rec: &PassRecord, plan: &Plan, drawn: &std::collections::BTreeMap<usize, usize>) -> Result<(), No> {
+    // Neither loaded nor cleared: `uishared::land` clears it.
+    if plan.part.is_none() && plan.load && !rec.landing.as_ref().is_some_and(|l| l.loaded) {
+        return no("landing-load", "the pass loads, and nothing of it is in the buffer");
+    }
+    wanted_sources_but(rec, plan, drawn)
+}
+
+/// The same but for what a pass loads: in a row the buffer has it by the time the pass is drawn.
+#[cfg(feature = "landing")]
+pub fn wanted_sources_but(rec: &PassRecord, plan: &Plan, drawn: &std::collections::BTreeMap<usize, usize>) -> Result<(), No> {
     if let Some((w, h)) = plan.part {
         return no("turn-part", format!("renders {w}x{h} of its target"));
-    }
-    // Neither loaded nor cleared: `uishared::land` clears it.
-    if plan.load && !rec.landing.as_ref().is_some_and(|l| l.loaded) {
-        return no("landing-load", "the pass loads, and nothing of it is in the buffer");
     }
     let pics = uishared::pictures_but(rec, plan, drawn)?;
     // In a turn before the pass a copy counts only if it was kept: iDroid gives the turn if it has every one.
@@ -454,11 +460,12 @@ pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
 }
 
 /// [`uishared::row::land`] in iDroid's one turn for the whole row.
-pub fn land_row(m: &Maker, passes: &[uishared::row::Pass], make: &mut dyn FnMut(usize) -> Result<Ui, No>, side: &dyn Side, cpu: &dyn Cpu,
+#[allow(clippy::too_many_arguments)]
+pub fn land_row(m: &Maker, row: &crate::uirow::Row, passes: &[uishared::row::Pass], places: &[uishared::row::Place], make: &mut dyn FnMut(usize) -> Result<Ui, No>, side: &dyn Side, cpu: &dyn Cpu,
     submit: &mut dyn FnMut(usize, &Prepared) -> Result<(), No>) -> uishared::row::Landed {
     begin();
     let t = Fresh { held: Held::new(side, true), came: AtomicBool::new(false) };
-    match uishared::row::land(m, passes, make, &t, cpu, submit) {
+    match uishared::row::land(m, row, passes, places, make, &t, cpu, submit) {
         uishared::row::Landed::Drawn(_) if t.held.late.load(Ordering::Relaxed) => uishared::row::Landed::NotDrawn(No("landing-late".into(), "our jobs ended after Vulkan had gone on".into())),
         end => end,
     }
