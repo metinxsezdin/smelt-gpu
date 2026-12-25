@@ -638,9 +638,9 @@ mod tests {
     /// Where a target of the pass's own size does not fit beside what every job has, it is the usual one; every size of Settings fits.
     #[test]
     fn no_target_lies_over_what_every_job_has() {
-        let Some((dir, base, ..)) = passes(1) else { return };
+        let Some((dir, base, ..)) = passes(3) else { return };
         let (k, _) = kicker(&dir, &base);
-        let own = |size, format| own_target(&k.on(uipass::target_for(size.0, size.1), format).desc, size);
+        let own = |size: (u32, u32), format| own_target(&k.on(uipass::target_for(size.0, size.1), format).desc, size);
         use smelt_cmd::desc::Format::{Bgra8, Rgba16f};
         let (d, small) = own((136, 48), Bgra8);
         assert!(small && clashes(&d, &base));
