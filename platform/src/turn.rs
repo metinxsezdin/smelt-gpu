@@ -65,11 +65,13 @@ struct Held<'a> {
     since: std::cell::Cell<std::time::Instant>,
     /// Vulkan has come to the turn, and the pictures are ours. Not so while a job is made at the commit ([`early`]).
     taken: std::cell::Cell<bool>,
+    /// When it was first asked, right before our first submit. What the hook says it held Vulkan, less the time from here to the end, is what Vulkan waited before we sent anything, whenever it came.
+    asked: std::cell::Cell<Option<std::time::Instant>>,
 }
 
 impl<'a> Held<'a> {
     fn new(side: &'a dyn Side, taken: bool) -> Held<'a> {
-        Held { side, late: AtomicBool::new(false), since: std::cell::Cell::new(std::time::Instant::now()), taken: std::cell::Cell::new(taken) }
+        Held { side, late: AtomicBool::new(false), since: std::cell::Cell::new(std::time::Instant::now()), taken: std::cell::Cell::new(taken), asked: std::cell::Cell::new(None) }
     }
 }
 
@@ -117,10 +119,12 @@ impl Turn for Held<'_> {
             self.since.set(std::time::Instant::now());
             lap("comes");
         }
+        if self.asked.get().is_none() { self.asked.set(Some(std::time::Instant::now())) }
         crate::uisession::say("asked-after-us", self.since.get().elapsed().as_micros() as u64);
         self.side.holds()
     }
     fn done(&self, end: TurnEnd) {
+        if let Some(at) = self.asked.get() { crate::uisession::say("asked-to-end-us", at.elapsed().as_micros() as u64) }
         if !self.side.end(end) {
             self.late.store(true, Ordering::Relaxed);
         }
@@ -362,9 +366,15 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
     let ahead = std::cell::Cell::new(false);
     let made = wanted(rec, plan, what, false).and_then(|()| {
         // Not beside a picture Vulkan drew: there is no commit to wait for any more.
-        if early() && what == Use::Instead && all_there(rec, plan) && apart(rec, plan) {
-            ahead.set(side.committed(COMES) == Some(true));
-            lap("committed");
+        if early() && what == Use::Instead {
+            // Why not, if not, by name.
+            let not = if !all_there(rec, plan) { Some("early-pictures") } else if !apart(rec, plan) { Some("early-maybe-picture") } else {
+                let word = side.committed(COMES);
+                lap("committed");
+                match word { Some(true) => None, Some(false) => Some("early-not-final"), None => Some("early-no-word") }
+            };
+            if let Some(why) = not { crate::uisession::say(why, 1) }
+            ahead.set(not.is_none());
         }
         if ahead.get() {
             crate::uisession::say("made-ahead", 1);

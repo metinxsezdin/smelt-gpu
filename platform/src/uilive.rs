@@ -2227,14 +2227,20 @@ impl Worker {
         let instead = !landing && ui.settings.turn == Some(true) && equal && !turn.vulkan_drew();
         // Of a job into iOS's own image alone, dry or not: what is held beside Vulkan's picture is the pass as it always was.
         // And only where iDroid said at the commit that nothing under way writes a buffer: what the GPU writes reaches iOS's own pages late, and `buffers` reads iDroid's copy.
+        // Why not, by name: said once the job's line has begun.
         #[cfg(feature = "rings")]
-        let last = instead && crate::uirings::on() && crate::turn::apart(&t.record, p) && crate::turn::commits::wait(turn.seq(), Duration::from_millis(100)) == Some(true);
+        let not = if !instead || !crate::uirings::on() { Some("") } else if !crate::turn::apart(&t.record, p) { Some("rings-maybe-picture") } else {
+            match crate::turn::commits::wait(turn.seq(), Duration::from_millis(100)) { Some(true) => None, Some(false) => Some("rings-not-final"), None => Some("rings-no-word") }
+        };
         #[cfg(not(feature = "rings"))]
-        let last = false;
-        let rings = instead && last && crate::uirings::on();
+        let not = Some("");
+        let rings = not.is_none();
         // Read as Vulkan waits: the commit has brought the buffers up to date.
         let read = std::cell::RefCell::new(None);
-        let bytes = || crate::turn::buffers(&t.record, p, rings).inspect(|b| { read.replace(Some(b.clone())); });
+        let bytes = || {
+            if let Some(why) = not.filter(|w| !w.is_empty()) { uisession::say(why, 1) }
+            crate::turn::buffers(&t.record, p, rings).inspect(|b| { read.replace(Some(b.clone())); })
+        };
         // `copies` of old, in three: the buffers' bytes, the textures, and what is left, the pipelines and draws.
         let describe = || {
             let buffers = bytes()?;
