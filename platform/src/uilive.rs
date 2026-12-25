@@ -527,7 +527,10 @@ fn plan_with(rec: &PassRecord, sampled: Sampled, chain: bool) -> Result<Plan, No
     let mut names: Vec<String> = out.pipelines.iter().map(|p| format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()))).collect();
     names.sort();
     names.dedup();
-    let levels = if out.levels.iter().any(|&l| l > 1) { " levels" } else if out.one.is_some() { " one level" } else { "" };
+    let levels = if out.levels.iter().any(|&l| l > 1) { " levels" } else {
+        // Level 0 of the chain is what any picture without levels is asked for. A further one is asked of a picture that has only one: that is proved by a pass of its own.
+        match out.one { None => "", Some(one) if one.level == 0 => " one level", Some(_) => " one level further on" }
+    };
     let drawn = if level > 0 { " into a level" } else { "" };
     let half = if t0.pixel_format == RGBA16F { " half" } else { "" };
     let wide = if target == WIDE { " wide" } else { "" };
