@@ -1,6 +1,7 @@
 //! Rows of passes in one turn (`SMELT_UI_ROW=1` with `SMELT_UI_CHAIN=1`, off by default; `uishared::row`, SHARED-TARGETS.md, "The whole row in one turn"). The first step, dry: passes that
 //! each clear and draw into another level of one texture. iDroid says which passes are a row and asks once ([`Ui::row_asked`]); then our thread has all of them and their one turn
 //! ([`Worker::row`]). Vulkan draws them whatever comes of it, and each picture of ours is compared with its level.
+//! With `SMELT_UI_ROW_DONTCARE=1` one of them may leave its target's old contents undefined: it is drawn as a clear to zero, once an equal copy of just these draws had every pixel written.
 
 use super::*;
 use crate::uishared::row::{Landed, Pass};
@@ -13,6 +14,10 @@ const ROWS: (u32, Duration) = (40, Duration::from_millis(250));
 /// The rows of this process.
 #[derive(Debug, Default)]
 pub(super) struct Rows {
+    /// `SMELT_UI_ROW_DONTCARE=1`: a pass that neither loads nor clears may be in a row, by the rule of a landing (`Ui::lands`): once an equal copy of just these draws had every pixel written.
+    pub dontcare: bool,
+    /// The [`outline`] of such a pass that kept a row back for want of that copy. Asked for the next time it comes: when a row is asked for, the ends of its passes are over.
+    pub look: Option<String>,
     /// Those whose jobs were all sent.
     pub sent: u32,
     last: Option<Instant>,
@@ -59,11 +64,23 @@ impl Ui {
             let thin = p.draws.iter().any(|d| matches!(d.topology, Topology::Lines | Topology::Points));
             if p.depth.is_some() || p.astc || p.ten || thin || p.draws.is_empty() { return no("row-pass", format!("pass {k} is of a kind that has no turn yet: {}", p.shape)) }
             if (p.format, uipass::target_for(p.width, p.height)) != (plans[0].format, uipass::target_for(plans[0].width, plans[0].height)) { return no("row-format", format!("pass {k} wants another target of ours than the first")) }
-            if p.load || p.undefined { return no(if p.load { "row-load" } else { "row-undefined" }, format!("pass {k} does not clear colour 0")) }
+            if p.load || p.undefined && !r.dontcare { return no(if p.load { "row-load" } else { "row-undefined" }, format!("pass {k} does not clear colour 0")) }
             crate::turn::wanted_landing_but(&pass.record, p, &drawn(k, p, &pass.drawn)?)?;
             if !s.proved_by_copies(p) {
                 s.unproved("by copies");
                 return Ok(false);
+            }
+            if p.undefined {
+                let o = outline(p);
+                match s.whole.get(&o).copied().unwrap_or_default() {
+                    (true, _) => {}
+                    (false, tries) if tries >= WHOLE_TRIES => return no("row-undefined", format!("pass {k} neither loads nor clears colour 0, and its draws leave pixels out")),
+                    _ => {
+                        s.rows.look = Some(o);
+                        s.unproved("every pixel written");
+                        return Ok(false);
+                    }
+                }
             }
         }
         Ok(n > 1 && s.turn == Turn::Idle && !s.compiles.iter().any(|(_, c)| matches!(c, Compile::Asked(_))))
@@ -146,14 +163,16 @@ impl Worker {
             let Some(landing) = uisession::LandingBuffer::made(at.fd, Arc::clone(&l.keep)).next() else { return no("landing-held", "a buffer is another job's") };
             Ok((at, l.memory.id, landing))
         }).collect::<Result<Vec<_>, No>>()?;
-        let passes: Vec<Pass> = t.passes.iter().zip(&landings).map(|((p, drawn), (at, id, landing))| Pass { rec: &p.record, plan: &p.plan, at: *at, id: *id, landing, drawn: drawn.clone() }).collect();
+        // Asked again: a copy since then may have shown a pixel left out.
+        let covered: Vec<bool> = { let s = ui.state(); t.passes.iter().map(|(p, _)| p.plan.undefined && s.whole.get(&outline(&p.plan)).is_some_and(|w| w.0)).collect() };
+        let passes: Vec<Pass> = t.passes.iter().zip(&landings).zip(&covered).map(|(((p, drawn), (at, id, landing)), &covered)| Pass { rec: &p.record, plan: &p.plan, at: *at, id: *id, landing, drawn: drawn.clone(), covered }).collect();
         // In the turn: the commit has brought the buffers up to date, and only now the level a draw names is what the GPU will read.
         let mut describe = |k: usize| {
             let (p, drawn) = &t.passes[k];
             let (rec, p) = (&p.record, &p.plan);
             let buffers = crate::turn::buffers(rec, p, false)?;
             if let Some(one) = p.one { uichain::check(one, &p.draws, |i| fragment(&p.pipelines[i]), &buffers)? }
-            Ok(uipass::Ui { depth: None, width: p.width, height: p.height, format: p.format, load: false, undefined: false, clear: p.clear, pipes: t.passes[k].0.pipes.iter().map(|&i| made[i].clone()).collect(),
+            Ok(uipass::Ui { depth: None, width: p.width, height: p.height, format: p.format, load: false, undefined: p.undefined, clear: p.clear, pipes: t.passes[k].0.pipes.iter().map(|&i| made[i].clone()).collect(),
                 draws: p.draws.clone(), buffers, textures: crate::turn::textures_but(rec, p, drawn)?, samplers: samplers[k].clone() })
         };
         // Counted here and said later: a line of the log takes 0.16 ms on the phone, and Vulkan waits.
@@ -196,7 +215,7 @@ impl Worker {
         let mut s = ui.state();
         for ((p, _), x) in t.passes.iter().zip(&said) {
             match x {
-                Said::Equal(colours) => { s.counts.equal += 1; say!("{what}: pass {} level {}: EQUAL, {colours} colours", p.seq, p.plan.level) }
+                Said::Equal(colours) => { s.counts.equal += 1; say!("{what}: pass {} level {}: EQUAL, {colours} colours{}", p.seq, p.plan.level, if p.plan.undefined { " (DontCare, drawn as a clear)" } else { "" }) }
                 Said::Nothing(why) => { s.counts.equal += 1; say!("{what}: pass {} level {}: EQUAL and says nothing: {why}", p.seq, p.plan.level) }
                 Said::Different(d) => {
                     s.counts.different += 1;

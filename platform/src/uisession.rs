@@ -497,6 +497,13 @@ fn kmd(e: smelt_kmd::Error) -> ExecError {
 
 type Open = dyn Fn() -> Result<Box<dyn Transport>, String> + Send + Sync;
 
+/// What a slot for `d` maps besides the job (what the GPU has to itself, the target, the memory behind a partial render) and lies over something that every job brings along (`rest`): that place, and where the
+/// other begins. The layout goes by the target's size: behind a small target of its own the buffer of the tail pointers can come to lie over pm4's. No slot can be made then, for the kernel gives no address
+/// twice, and to try it would end the session.
+fn over_rest(d: &Desc, snap: &Snapshot, rest: &[Buf]) -> Option<((u64, u64), u64)> {
+    job::places(d, snap).into_iter().find_map(|p| Some((p, rest.iter().find(|b| b.va < p.0 + p.1 && p.0 < b.va + 4 * b.words.len() as u64)?.va)))
+}
+
 impl Session {
     pub fn new(limits: Limits) -> Session {
         Session::with(limits, Settings::from_env())
@@ -641,6 +648,9 @@ impl Session {
             && a != b
         {
             return Err(ExecError::Overlap(format!("the job's buffer {:#x} lies over the base's {:#x}", a.va, b.va)));
+        }
+        if let Some(((va, n), at)) = over_rest(&d, j.snap, &self.rest) {
+            return Err(ExecError::Overlap(format!("own-size-over-base: for a target of {}x{} the GPU has {va:#x}+{n:#x} to itself, and every job has something at {at:#x}", d.target.width, d.target.height)));
         }
         // Whoever made the job: where the table of its scissors ends, which the GPU writes. With a short one the GPU drops the pass and says nothing.
         let [from, end] = crate::kickopts::ends(j.snap).map_err(ExecError::Region)?;
@@ -1409,7 +1419,7 @@ fn pages(len: usize) -> Result<HostRegion, ExecError> {
 // ---- Jobs without what never changes ----
 
 #[cfg(feature = "hybrid")]
-pub use maker::{burst, bursts, chain, done, fences, make, make_beside, whole, Drawn, Link, Made};
+pub use maker::{burst, bursts, chain, done, fences, make, make_anew, make_beside, whole, Drawn, Link, Made};
 
 /// `uipass::build`, `ReplayKicker::finish` and `uipass::check` for the session. The first two copy 3.4 MB for each job that are the same in all of them: pm4's own
 /// memory, and the program areas, mostly empty. Here a job is built on the part of pm4 that a job's words lie in; the rest goes into a slot when that is
@@ -1550,8 +1560,10 @@ mod maker {
                 Ok(job)
             };
             self.stamp = pipes.programs.stamp;
+            crate::uipool::data_us();
             let mut job = build()?;
             lap("build");
+            say("build-data-us", crate::uipool::data_us());
             if crate::uipool::due() {
                 let other = crate::uipool::copied(build)?;
                 if !crate::uipool::holds(&job.snap, &other.snap) {
@@ -1587,6 +1599,15 @@ mod maker {
             // Every executor, not the first alone: a job without the rest has memory missing.
             kicker.exec.ui_rest(m.rest.clone());
             m.make(base, kicker, pipes, ui, reload, outside)
+        })
+    }
+
+    /// [`make_beside`] past the kept jobs: made anew, and none is kept of it. For what a job is held against, which may itself be a kept one on its way.
+    pub fn make_anew(base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, outside: &Outside) -> Result<Made, String> {
+        MAKER.with_borrow_mut(|m| {
+            let m = m.get_or_insert_with(|| Maker::new(base));
+            kicker.exec.ui_rest(m.rest.clone());
+            m.anew(base, kicker, pipes, ui, reload, outside)
         })
     }
 
@@ -2016,6 +2037,8 @@ pub(crate) mod tests {
         /// Every job adds one to its target's first byte, as a pass that loads would draw over what is there.
         adds: bool,
         pub(crate) log: Vec<(&'static str, usize)>,
+        /// The byte a job fills its target with, out of what it found in its memory; the first pixel gets another, so that the picture has two colours.
+        pub(crate) draws: Option<Box<dyn Fn(&BTreeMap<u64, Vec<u8>>) -> u8 + Send>>,
         /// CPU memory given back while a job of its connection was running.
         freed_early: usize,
         /// Every range of CPU memory a connection had, by connection.
@@ -2026,7 +2049,7 @@ pub(crate) mod tests {
         /// Pages the GPU writes at the end of a job.
         writes: Vec<u64>,
         /// Other drivers' memory by its descriptor: address, bytes. An import without one here is refused.
-        dmabufs: BTreeMap<i32, (usize, usize)>,
+        pub(crate) dmabufs: BTreeMap<i32, (usize, usize)>,
         /// CPU memory of the kernel's: address, bytes. What a session leaves for good, a test gives back ([`World::clear`]).
         memory: BTreeMap<usize, usize>,
     }
@@ -2249,6 +2272,14 @@ pub(crate) mod tests {
                 if let (true, Some(t)) = (w.adds, w.kicks[n].maps.get(&crate::iosgpu::RELOCATED_TARGET_VA)) {
                     // SAFETY: as above.
                     unsafe { (t.0 as *mut u8).write((t.0 as *const u8).read().wrapping_add(1)) };
+                }
+                if let (Some(f), Some(t)) = (&w.draws, w.kicks[n].maps.get(&crate::iosgpu::RELOCATED_TARGET_VA)) {
+                    let v = f(&w.kicks[n].memory);
+                    // SAFETY: as above, of its whole length.
+                    unsafe {
+                        std::ptr::write_bytes(t.0 as *mut u8, v, t.1);
+                        std::ptr::write_bytes(t.0 as *mut u8, !v, 4);
+                    }
                 }
                 let own = w.writes.clone();
                 for va in own {
@@ -3379,6 +3410,40 @@ pub(crate) mod tests {
         }
         assert!(matches!(run(None, Some(2)), (Some(ExecError::Hang { timed_out: true, .. }), _, 2, _)));
         println!("SESSION a failure at each of {} of {calls} calls ended it", some.len());
+    }
+
+    /// Which targets of a pass's own size have no place beside what every job brings along: all sizes up to the screen's in steps of 4 pixels, in both formats. None that iOS's shared images or landings
+    /// had in any run so far, and not the full target.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn which_sizes_lie_over_the_base() {
+        use smelt_cmd::desc::{Format, Target, Tiling};
+        let Some((_, base, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        let rest = maker::TestMaker::new(&base).rest.clone();
+        let over = |w: u32, h: u32, format: Format| {
+            let bpp = if format == Format::Rgba16f { 8 } else { 4u64 };
+            let row = (w as u64 * bpp).next_multiple_of(128);
+            let mut d = if (w, h) == (780, 1740) { Desc::new(Target { width: w, height: h, tiling: Tiling::Linear, format }) } else { Desc::with_rows(Target { width: w, height: h, tiling: Tiling::Linear, format }, (row / bpp) as u32) };
+            (d.layout.image, d.layout.image_size) = (ReplayKicker::target_va_for(&base), (row * h as u64).next_multiple_of(0x10000).max(d.layout.image_size));
+            (d.layout.vertex, d.layout.readback) = (UNUSED_VA, UNUSED_VA + PAGE);
+            over_rest(&d, &jobs[0].1, &rest)
+        };
+        for format in [Format::Bgra8, Format::Rgba16f] {
+            let mut hit = BTreeMap::<(u64, u64), Vec<(u32, u32)>>::new();
+            let mut n = 0;
+            for w in (4..=780).step_by(4) { for h in (4..=1740).step_by(4) {
+                n += 1;
+                if let Some(((va, _), at)) = over(w, h, format) { hit.entry((va, at)).or_default().push((w, h)) }
+            } }
+            let all: Vec<_> = hit.values().flatten().copied().collect();
+            let range = |f: fn(&(u32, u32)) -> u32| all.iter().map(f).min().zip(all.iter().map(f).max());
+            println!("SIZES {format:?}: {} of {n} lie over the base, widths {:?}, heights {:?}, at {} places; the first {:?}", all.len(), range(|s| s.0), range(|s| s.1), hit.len(), &all[..all.len().min(6)]);
+            // Landings and iOS's images so far (3,012 of them 780x1740), and what Settings and home would land.
+            for (w, h) in [(780, 1740), (126, 126), (68, 72), (34, 36), (17, 18), (8, 9), (512, 224), (256, 112), (128, 56), (64, 28), (32, 14), (16, 7), (178, 208), (164, 164), (104, 32), (52, 16), (26, 8), (390, 102), (92, 20)] {
+                assert_eq!(over(w, h, format), None, "{format:?} {w}x{h}");
+            }
+        }
+        assert!(over(136, 48, Format::Bgra8).is_some());
     }
 
     /// `SMELT_UI_TAILS=1` moves the tail pointer array of the set that is kicked, and nothing else: to the buffer the vendor gives it at this size (capsz

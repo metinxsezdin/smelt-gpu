@@ -228,6 +228,13 @@ pub struct Changes {
     pub base: Vec<u64>,
 }
 
+// Nanoseconds that this thread spent on laying buffers and texels into jobs since it was asked last.
+thread_local!(static LAID_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+/// What a pass reads was laid into a job from `began` until now: that takes its time whether the job is made anew or patched.
+pub fn data(began: std::time::Instant) { LAID_NS.set(LAID_NS.get() + began.elapsed().as_nanos() as u64) }
+/// That time in microseconds, once.
+pub fn data_us() -> u64 { LAID_NS.take() / 1000 }
+
 /// Those of `s`. None: it is not the job made last by [`start`] on this thread, nor a kept one ([`lent`]).
 pub fn changes(s: &Snapshot) -> Option<Changes> {
     if let Some(c) = LENT.with_borrow(|l| if l.is_empty() { None } else { let at = lies(s); l.iter().find(|(x, _)| *x == at).map(|(_, c)| c.clone()) }) { return Some(c) }

@@ -282,7 +282,16 @@ pub struct Prepared {
     /// What it reads where iOS wrote it: cleaned before it goes.
     pub rings: Vec<(u64, crate::uirings::Ring)>,
     pub checked: Checked,
+    /// What its draws read as vertices: for a test's GPU, which draws what it finds there.
+    #[cfg(test)]
+    pub(crate) reads: Vec<(u64, u64)>,
 }
+
+/// Of the job that is being sent.
+#[cfg(test)]
+thread_local!(pub(crate) static READS: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) });
+#[cfg(test)]
+fn reads(p: &smelt_cmd::multi::Pass) -> Vec<(u64, u64)> { p.draws.iter().flat_map(|d| d.buffers.iter().map(|b| (b.va, b.size as u64))).collect() }
 
 /// The vendor's render size with several attachments: rounded up to 8, in the TA command and in the 3D command's size words (all linear
 /// captures with 2 and 3 attachments). The target's own size stays exact.
@@ -428,6 +437,11 @@ pub(crate) fn lay(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -
 
 /// The job of `ui` with `pics` in place, checked. `keep` is held as long as the kernel may use the pictures.
 pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> Result<Prepared, No> {
+    prepare_as(m, ui, pics, keep, false)
+}
+
+/// `anew`: past the kept jobs ([`crate::uisession::make_anew`]).
+fn prepare_as(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>, anew: bool) -> Result<Prepared, No> {
     let refused = |e: &str| crate::uilive::no_of(e);
     let Laid { kicker, outside, textures, texels } = lay(m, ui, pics, keep)?;
     // What still goes through the job: the texels of what is not mapped.
@@ -437,9 +451,10 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
     crate::uisession::say("ring-bytes", rings.iter().map(|r| r.1.len).sum());
     lap("prepare");
     if crate::uisession::slim() {
-        let m = crate::uisession::make_beside(m.base, &kicker, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
+        let make = if anew { crate::uisession::make_anew } else { crate::uisession::make_beside };
+        let m = make(m.base, &kicker, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
         lap("build");
-        return Ok(Prepared { kicker, desc: m.desc, snap: m.job.snap, ta: m.ta, textures, texels, rings, checked: m.checked });
+        return Ok(Prepared { kicker, desc: m.desc, #[cfg(test)] reads: reads(&m.job.pass), snap: m.job.snap, ta: m.ta, textures, texels, rings, checked: m.checked });
     }
     let job = uipass::build_beside(m.base, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
     lap("build");
@@ -449,13 +464,15 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
     let ta = if outside.own_size { round_to_8(&desc, &mut snap)? } else { vec![] };
     let checked = uipass::check_beside(m.base, &snap, &job, ui, m.pipes, &desc, &crate::pvrexec::reserved(&desc), &outside).map_err(|e| refused(&e))?;
     lap("check");
-    Ok(Prepared { kicker, desc, snap, ta, textures, texels, rings, checked })
+    Ok(Prepared { kicker, desc, #[cfg(test)] reads: reads(&job.pass), snap, ta, textures, texels, rings, checked })
 }
 
 impl Prepared {
     /// Submits it and waits for its fence; `ask` is asked right before the kick. [`Step::Refuse`]: nothing was sent. [`Step::Fault`] is the end of
     /// Smelt in this process, and `keep` then stays for good: the kernel or the GPU may still have the pictures.
     fn submit(&mut self, into: Option<i32>, landing: Option<&Landing>, before: Option<(&[u8], usize)>, ask: Option<&Ask>, keep: &Arc<PassRecord>) -> Result<(), Step> {
+        #[cfg(test)]
+        READS.set(self.reads.clone());
         // The commit is behind us, so they are what they will be.
         self.rings.iter().for_each(|r| r.1.clean());
         if !self.rings.is_empty() { crate::uisession::lap("rings-clean") }
@@ -509,6 +526,8 @@ pub enum End {
     /// [`into`], dry: iOS's image held our picture, compared with the one the same job drew into memory of ours. Vulkan draws the pass again.
     /// For a pass that loads, what became of what it loaded.
     Dry(Difference, Option<Loaded>),
+    /// [`into_against`], dry: as [`End::Dry`], but the job in memory of ours read copies of iOS's buffers, and the one in iOS's image read them where iOS wrote them.
+    Against(Difference, Option<Loaded>, Bytes),
     /// Submitted, or its import refused: nothing more is submitted in this process.
     Over(String),
 }
@@ -532,6 +551,42 @@ impl Loaded {
         let changed = before.chunks_exact(bpp).zip(theirs.chunks_exact(bpp)).filter(|(a, b)| a != b).count() as u64;
         Loaded { changed, dropped: changed > 0 && before == ours }
     }
+}
+
+/// What the CPU found in the buffers that a job read where iOS wrote them, beside the copies that the other job was made of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bytes {
+    /// Right before the job in iOS's image was sent, and right after it had ended.
+    pub before: Apart,
+    pub after: Apart,
+    /// iDroid's copy once more, then. If it is another one now, iOS wrote and another commit brought it.
+    pub copy: Apart,
+    /// The copies were read at the commit, not when Vulkan had come (`turn::early`; set there): then an equal picture speaks for that, too, and a difference may be its fault.
+    pub ahead: bool,
+    /// Every pixel of our own picture has one colour: an equal one says nothing of what a pass that clears drew.
+    pub flat: bool,
+}
+
+/// How many bytes are not those of the copy, and the first of them: the buffer's place in the plan, and the byte in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Apart {
+    pub bytes: u64,
+    pub first: Option<(usize, usize)>,
+}
+
+impl Apart {
+    fn add(&mut self, i: usize, there: &[u8], copy: &[u8]) {
+        let mut apart = (0..there.len().max(copy.len())).filter(|&k| there.get(k) != copy.get(k));
+        let Some(first) = apart.next() else { return };
+        self.bytes += 1 + apart.count() as u64;
+        self.first = self.first.or(Some((i, first)));
+    }
+}
+
+impl Bytes {
+    /// The bytes in place were the copy's before and after the job. (What changed and came back in between is not seen.) Only then is a picture that differs surely ours: the GPU read something else than
+    /// the CPU finds there. If not, iOS wrote meanwhile, or iDroid's copy is not what lies there; which bytes a draw reads is not known, so neither is taken for the reason, nor for harmless.
+    pub fn held(&self) -> bool { self.before.bytes == 0 && self.after.bytes == 0 }
 }
 
 /// Whether iOS's textures held, right after our job, what the pass had sampled.
@@ -672,9 +727,12 @@ pub(crate) fn marks(p: &Picture) -> Vec<u64> {
 ///
 /// `dry`, in Vulkan's stead alone: the same job goes into memory of ours first, then into iOS's image, where the CPU compares the two. Vulkan
 /// draws the pass whatever comes out.
+///
+/// `copies`: the plan's buffers out of iDroid's copy, as they are now. A dry job that reads them where iOS wrote them would else be held against itself: both of its pictures come from the same bytes, and are
+/// alike if those are wrong. With this the job for memory of ours is made of the copies instead, anew, and the answer is [`End::Against`]. It costs a second making while Vulkan waits.
 #[allow(clippy::too_many_arguments)]
-pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool, turn: Option<&dyn Turn>, cpu: &dyn Cpu, dry: bool,
-    submit: &mut dyn FnMut(&Prepared) -> Result<(), No>) -> End {
+pub fn into_against(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool, turn: Option<&dyn Turn>, cpu: &dyn Cpu, dry: bool,
+    submit: &mut dyn FnMut(&Prepared) -> Result<(), No>, copies: Option<Copies<'_>>) -> End {
     let Some(turn) = turn else { return End::NotDrawn(No("shared-fence".into(), "nothing orders Vulkan's work and ours".into())) };
     let mut held = Held(turn, TurnEnd::Untouched);
     let instead = !turn.vulkan_drew();
@@ -698,11 +756,34 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
             return no("shared-copy", format!("texture {i} is not in shared memory"));
         }
         let job = prepare(m, ui, &pics, rec)?;
+        let other = match copies.filter(|_| dry && !pics.rings.is_empty()) {
+            None => None,
+            Some(copies) => {
+                let rings = std::mem::take(&mut pics.rings);
+                let made = copies().and_then(|bytes| {
+                    let ui = Ui { buffers: bytes, ..ui.clone() };
+                    let other = prepare_as(&Maker { rings: false, ..*m }, &ui, &pics, rec, true)?;
+                    Ok(Other { job: other, copies: ui.buffers, rings })
+                });
+                match made {
+                    Ok(o) => {
+                        crate::uisession::say("against-copies", 1);
+                        lap("against");
+                        Some(o)
+                    }
+                    Err(why) => {
+                        // It may be a kept one, which is waited for.
+                        crate::uisession::done(job.snap);
+                        return Err(why);
+                    }
+                }
+            }
+        };
         turn.wait(TURN_WAIT).map_err(|e| No("shared-fence".into(), e))?;
         submit(&job)?;
-        Ok((job, target))
+        Ok((job, other, target))
     });
-    let (mut job, target) = match made {
+    let (mut job, mut other, target) = match made {
         Ok(x) => x,
         Err(why) => return End::NotDrawn(why),
     };
@@ -715,9 +796,10 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
             Ok(b) => b.map(|b| tight(&b)),
             Err(why) => return End::NotDrawn(No("shared-look".into(), why)),
         };
-        let r = job.submit(None, None, before.as_deref().map(|b| (b, row)), Some(&|| turn.wait(Duration::ZERO)), rec);
+        let own = other.as_mut().map_or(&mut job, |o| &mut o.job);
+        let r = own.submit(None, None, before.as_deref().map(|b| (b, row)), Some(&|| turn.wait(Duration::ZERO)), rec);
         lap("own");
-        match r.and_then(|()| job.picture(ui.width, ui.height).map_err(Step::Fault)) {
+        match r.and_then(|()| own.picture(ui.width, ui.height).map_err(Step::Fault)) {
             Ok(b) => Some(b),
             Err(Step::Refuse(why)) => return End::NotDrawn(No("shared-job".into(), why)),
             Err(Step::Fault(why)) => return End::Over(why),
@@ -742,8 +824,13 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
         sent.set(true);
         Ok(())
     };
+    let mut bytes = Bytes { before: other.as_ref().map_or_else(Apart::default, Other::apart), ..Bytes::default() };
     let r = job.submit(Some(target.fd), None, None, Some(&ask), rec);
     lap("job");
+    if let Some(o) = &other {
+        bytes.after = o.apart();
+        lap("against-after");
+    }
     let end = match r {
         Err(why) => {
             // What was never sent has written nothing.
@@ -776,7 +863,17 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
                 (Some(0), ..) if ui.load && !dry => End::NotDrawn(No(UNCHANGED.into(), "the GPU signalled, and nothing of iOS's image changed".into())),
                 (_, Some(b), Some(own)) => {
                     let seen = tight(&b);
-                    End::Dry(difference(&own, &seen, ui.width), before.as_ref().map(|b| Loaded::of(b, &own, &seen, 4)))
+                    let (d, loaded) = (difference(&own, &seen, ui.width), before.as_ref().map(|b| Loaded::of(b, &own, &seen, 4)));
+                    match &other {
+                        None => End::Dry(d, loaded),
+                        Some(o) => {
+                            if let Some(Ok(now)) = copies.map(|c| c()) {
+                                o.copies.iter().zip(&now).enumerate().filter(|(i, _)| o.rings.contains_key(i)).for_each(|(i, (was, now))| bytes.copy.add(i, now, was));
+                            }
+                            bytes.flat = own.chunks_exact(4).all(|p| p == &own[..4]);
+                            End::Against(d, loaded, bytes)
+                        }
+                    }
                 }
                 _ => {
                     held.1 = TurnEnd::Drawn;
@@ -790,8 +887,35 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
     crate::turn::lap("ends");
     crate::uisession::mark_end();
     job.kicker.exec.ui_look_due();
+    if let Some(o) = other { crate::uisession::done(o.job.snap) }
     crate::uisession::done(job.snap);
     end
+}
+
+/// The plan's buffers out of iDroid's copy, now ([`into_against`]).
+pub type Copies<'a> = &'a dyn Fn() -> Result<Vec<Arc<Vec<u8>>>, No>;
+
+/// The job of copies that one in place is held against, what it was made of, and where the other reads.
+struct Other {
+    job: Prepared,
+    copies: Vec<Arc<Vec<u8>>>,
+    rings: BTreeMap<usize, crate::uirings::Ring>,
+}
+
+impl Other {
+    /// What the CPU finds in place now, beside the copies. Whole buffers, though a draw may read only part of one: which part is not known.
+    fn apart(&self) -> Apart {
+        let mut a = Apart::default();
+        for (&i, r) in &self.rings { a.add(i, &r.read(0, r.len).unwrap_or_default(), &self.copies[i]) }
+        a
+    }
+}
+
+/// [`into_against`] without copies.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool, turn: Option<&dyn Turn>, cpu: &dyn Cpu, dry: bool, submit: &mut dyn FnMut(&Prepared) -> Result<(), No>) -> End {
+    into_against(m, rec, plan, ui, equal, turn, cpu, dry, submit, None)
 }
 
 /// A buffer that another driver made for one picture of ours (iDroid's `RecLanding`): its rows are as long as those of our own target, whatever the pass's size.
@@ -1889,6 +2013,41 @@ pub(crate) mod tests {
                 "the job into an image"
             } else { "checked" };
             println!("KIND landing format {format} {w}x{h} in rows of {} bytes, {size:#x} in all: {same}", good.bytes_per_row);
+        }
+    }
+
+    /// A landing of a size whose own layout would lie over what every job brings along (136x48) is refused by name before any call: the turn goes back untouched, nothing is kicked, and the session draws the
+    /// next one. Before, the kernel refused the slot's second mapping, and that ended every submit of the process.
+    #[test]
+    fn a_landing_over_the_base_is_refused_and_the_next_one_drawn() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::tests::a_landing_over_the_base_is_refused_and_the_next_one_drawn") { return }
+        let own = |w: u32| (w as u64 * 4).next_multiple_of(128);
+        let size = |w: u32, h: u32| (own(w) * h as u64).next_multiple_of(0x10000);
+        let all = [(126u32, 126u32, 70), (136, 48, 71), (126, 126, 72)];
+        let cases: Vec<Case> = all.iter().filter_map(|&(w, h, _)| {
+            let mut c = case(w, h, (own(w) / 4) as u32)?;
+            c.rec.textures.get_mut(&1).unwrap().shared = None;
+            Some(c)
+        }).collect();
+        if cases.len() < 3 { return }
+        let source = cases[0].rec.textures[&3].shared.unwrap();
+        let fds: Vec<_> = all.iter().map(|&(w, h, fd)| (fd, size(w, h))).chain([(source.fd, source.size)]).collect();
+        let (k, seen) = kicker(&cases[0].dir, &cases[0].base, &fds, false);
+        for (c, (w, h, fd)) in cases.iter().zip(all) {
+            let (rec, plan, ui) = c.made();
+            seen.lock().unwrap().order.clear();
+            let mut buffer = crate::uisession::LandingBuffer::made(fd, Arc::new(()));
+            let landing = buffer.next().unwrap();
+            let t = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+            let at = Buffer { fd, offset: 0, size: size(w, h), bytes_per_row: own(w), rows: h, loaded: false };
+            let end = land(&c.maker(&k), &rec, &plan, &mut || Ok(ui.clone()), &at, &landing, &t, &Hands { looks: vec![1, 2, 3].into(), ..Hands::default() }, &mut |_| Ok(()));
+            assert_eq!(*t.ends.borrow(), [TurnEnd::Untouched]);
+            let kicks = seen.lock().unwrap().order.iter().filter(|x| *x == "kick").count();
+            println!("KIND landing {w}x{h} into {fd}: {kicks} kicks, {}", match &end { Landed::Drawn { .. } => "drawn".into(), e => format!("{e:?}") });
+            match (w, h) {
+                (136, 48) => assert!(kicks == 0 && matches!(&end, Landed::NotDrawn(n) if n.1.contains("own-size-over-base")), "{end:?}"),
+                _ => assert!(kicks == 1 && matches!(end, Landed::Drawn { .. }), "{w}x{h} into {fd}: {end:?}"),
+            }
         }
     }
 

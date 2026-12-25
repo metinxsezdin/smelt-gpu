@@ -552,6 +552,11 @@ struct Memory {
     bufs: Vec<Buf>,
 }
 
+/// A texture's texels as they lie in the job: its rows, or, of one with levels, all of them placed. The making and the patch of a kept job both take them from here.
+fn texels(t: &Texture) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    if t.levels > 1 { uimips::place(&t.bytes, t.width, t.height, t.levels, texel_bytes(t.format).unwrap_or(0)).map(Into::into) } else { Ok(t.bytes.as_slice().into()) }
+}
+
 impl Memory {
     /// The address of each of the pass's buffers: those that stay where they are take no room.
     fn buffers(&mut self, ui: &Ui, outside: &Outside) -> Result<Vec<u64>, String> {
@@ -900,6 +905,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     if ui.textures.len() > IMAGES_MOST || ui.samplers.len() > SAMPLERS_MOST {
         return Err(format!("refused: ui-size: {} textures, {} samplers", ui.textures.len(), ui.samplers.len()));
     }
+    let began = std::time::Instant::now();
     let mut mem = Memory { at: DATA_VA, bufs: Vec::new() };
     let buffers = mem.buffers(ui, outside)?;
     let mut images = Vec::new();
@@ -912,13 +918,15 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
             None => {
                 // The entry first: a refused format costs no copy.
                 image(t, DATA_VA, None)?;
-                if t.format == ASTC { mem.put(&uimips::place_blocks(&t.bytes, t.width, t.height)?)? } else if t.format == TWO_PLANES { mem.put(&laid_planes(t))? } else if t.levels > 1 { mem.put(&uimips::place(&t.bytes, t.width, t.height, t.levels, texel_bytes(t.format).unwrap_or(0))?)? } else { mem.put(&t.bytes)? }
+                if t.format == ASTC { mem.put(&uimips::place_blocks(&t.bytes, t.width, t.height)?)? } else if t.format == TWO_PLANES { mem.put(&laid_planes(t))? } else { mem.put(&texels(t)?)? }
             }
         };
         images.extend(image(t, va, out)?);
         if t.format == TWO_PLANES { seconds.push((i, planes(t, va, out)?[1])) }
         textures.push(va);
     }
+
+    uipool::data(began);
 
     let page = crate::uivert::page(ui)?.map(|p| Ok::<_, String>((mem.put(&p.bytes)?, p.at))).transpose()?;
 

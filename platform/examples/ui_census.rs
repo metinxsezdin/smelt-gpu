@@ -9,6 +9,7 @@
 //! again, until it says yes: that gives the whole set of reasons of a pass. "alone": the passes whose set is that reason only.
 //! With `--features levels` passes that draw into a mip level are asked of `plan` too, as iDroid with `$PVRSP/hybrid/mips/levels-reims-vgpu.diff` offers them.
 //! With `--features half` those into RGBA16F too (`$PVRSP/hybrid/half/half-reims-vgpu.diff`).
+//! `--whole`: the rows from event to event, iDroid's cuts taken out, asked of `uirow::row`: how many runs of passes each step of SHARED-TARGETS.md, 18, takes, and whom they wait for. Run it with SMELT_UI_CHAIN=1.
 //! `--rows`: no sums, but a line for each command buffer with the order of its passes and what lies between them, and one for each pass: `pvr/sh/rows.py` reads them.
 //! Not seen here: what only the phone's compile of a pipeline tells (`vcown::find_programs`, `Pipes::add`), and what needs the buffers' bytes.
 
@@ -214,6 +215,10 @@ struct World {
     points: HashMap<u64, String>,
     /// A view -> the texture it is of.
     views: HashMap<u64, u64>,
+    /// A view -> that texture's level its first one is, where it is another than 0.
+    first: HashMap<u64, u64>,
+    /// A command buffer that iDroid cut -> the one it goes on in.
+    goes_on: HashMap<u64, u64>,
     /// Why metal2vulkan gave no push block, by pipeline.
     without: BTreeMap<String, usize>,
     descriptors: HashMap<u64, V>,
@@ -337,6 +342,7 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                 s if s.starts_with("computeCommandEncoder") => Some("compute".into()),
                 _ => None,
             };
+            if sel == "m2v.split" { w.goes_on.insert(on, made_id); }
             if let Some(what) = what {
                 match w.order.iter_mut().rev().take(64).find(|x| x.0 == on) { Some(x) => x.1.push(what), None => w.order.push((on, vec![what])) }
             }
@@ -408,13 +414,16 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     w.views.insert(made_id, of);
                     let mut t = base.clone();
                     t.pixel_format = a[0].int().unwrap();
+                    let mut first = w.first.get(&on).copied().unwrap_or(0);
                     if s.contains("levels:slices:") {
                         let of = |v: &V| (v.n("location", 0), v.n("length", 1));
                         let (l, s) = (of(&a[2]), of(&a[3]));
+                        first += l.0;
                         t.texture_type = a[1].int().unwrap();
                         (t.width, t.height, t.mipmap_level_count) = ((t.width >> l.0).max(1), (t.height >> l.0).max(1), l.1);
                         t.array_length = if t.texture_type == 2 { 1 } else { s.1 };
                     }
+                    if first > 0 { w.first.insert(made_id, first); }
                     w.textures.insert(made_id, t);
                     w.root.insert(made_id, w.root.get(&on).copied().unwrap_or(on));
                     if w.surfaces.contains(&on) { w.surfaces.insert(made_id); }
@@ -958,6 +967,101 @@ fn frames(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
     }
 }
 
+/// The rows from event to event, asked of `uirow::row` (`--whole`). A run: passes next to each other that it takes together, two at least; a row falls into runs from its beginning on.
+fn whole(w: &World, all: &[Pass], sampled: smelt_platform::uilive::Sampled) {
+    use smelt_platform::uirow::{Asked, Begin, Read, Row, Takes, row};
+    use smelt_platform::uilive::Plan;
+    struct One<'a> { p: &'a Pass, plan: Result<Plan, String>, picture: (u64, u64), shared: bool }
+    let at = |t: u64| (*w.views.get(&t).unwrap_or(&t), w.first.get(&t).copied().unwrap_or(0));
+    let mut lifted: BTreeMap<String, usize> = BTreeMap::new();
+    let passes: Vec<One> = all.iter().map(|p| {
+        let c0 = p.rec.colors.iter().find(|c| c.index == 0).map_or(0, |c| c.texture);
+        let (image, first) = at(c0);
+        let plan = plan(&p.rec, sampled).map_err(|e| reason(&e)).and_then(|q| if p.rec.pipelines.values().any(|x| x.vertex.name == "displayPresentVertex") { Err("the host's own".into()) } else { Ok(q) });
+        if let Err(e) = &plan { *lifted.entry(e.clone()).or_default() += 1 }
+        One { p, plan, picture: (image, first + p.rec.level as u64), shared: w.maker.get(&image).is_none_or(|m| m != "newTextureWithDescriptor:offset:") }
+    }).collect();
+    println!("WHOLE refused by the planner: {lifted:?}");
+    // By command buffer, a cut one with what it goes on in.
+    let by: HashMap<u64, &Vec<String>> = w.order.iter().map(|(b, o)| (*b, o)).collect();
+    let later: HashSet<u64> = w.goes_on.values().copied().collect();
+    let place: HashMap<usize, usize> = passes.iter().enumerate().map(|(i, p)| (p.p.began, i)).collect();
+    let mut rows: Vec<Vec<usize>> = vec![];
+    let starts = w.order.iter().map(|x| x.0).chain(w.goes_on.keys().copied().filter(|b| !by.contains_key(b))).filter(|b| !later.contains(b)).collect::<BTreeSet<_>>();
+    for b in starts {
+        let (mut b, mut r) = (Some(b), vec![]);
+        while let Some(x) = b {
+            for what in by.get(&x).into_iter().flat_map(|o| o.iter()) {
+                match what.strip_prefix('p').and_then(|n| n.parse().ok()).and_then(|n: usize| place.get(&n)) {
+                    Some(&i) => r.push(i),
+                    None => rows.push(std::mem::take(&mut r)),
+                }
+            }
+            b = w.goes_on.get(&x).copied();
+        }
+        rows.push(r);
+    }
+    rows.retain(|r| r.len() > 1);
+    let settings = |r: &Vec<usize>| r.iter().any(|&i| passes[i].p.frame >= 1245 && passes[i].p.rec.colors.first().and_then(|c| passes[i].p.rec.textures.get(&c.texture)).is_some_and(|t| (t.width, t.height, t.mipmap_level_count) == (512, 224, 6)));
+    println!("WHOLE {} rows of two passes and more, {} passes; {} of Settings", rows.len(), rows.iter().map(Vec::len).sum::<usize>(), rows.iter().filter(|r| settings(r)).count());
+    let plan_of = |run: &[usize], takes: Takes| -> Result<Row, No> {
+        let ones: Vec<&One> = run.iter().map(|&i| &passes[i]).collect();
+        let mut asked = vec![];
+        for (k, o) in ones.iter().enumerate() {
+            let Ok(q) = &o.plan else { return Err(No("planner".into(), String::new())) };
+            let last = |x: (u64, u64)| ones[..k].iter().rposition(|y| y.picture == x);
+            let drawn = q.textures.iter().enumerate().filter_map(|(i, t)| {
+                let (image, first) = at(t.0);
+                let l: Vec<_> = (0..o.p.rec.textures.get(&t.0)?.mipmap_level_count.max(1)).map(|l| last((image, first + l))).collect();
+                l.iter().any(Option::is_some).then_some((i, l))
+            }).collect();
+            asked.push(Asked { rec: &o.p.rec, plan: q, shared: o.shared, before: last(o.picture), drawn, covered: true });
+        }
+        row(&asked, takes)
+    };
+    let off = Takes { loads: false, screen: false, formats: false, levels: false };
+    for (name, takes) in [("2 any pictures", off), ("3 loads", Takes { loads: true, ..off }), ("4 the screen", Takes { loads: true, screen: true, ..off }), ("5 both formats", Takes { levels: false, ..Takes::ALL }), ("6 several levels", Takes::ALL)] {
+        let (mut n, mut of, mut whole, mut turns, mut wholes) = (0, 0, 0, 0, 0);
+        let mut why: BTreeMap<String, usize> = BTreeMap::new();
+        let (mut waits, mut hers, mut begins, mut reads, mut groups, mut most) = (0, 0, [0usize; 3], [0usize; 2], vec![], 0);
+        for r in &rows {
+            let (mut i, mut got) = (0, vec![]);
+            while i + 1 < r.len() {
+                // The longest run from here on: a pass that cannot be added ends it, for the plan of its beginning does not change by what comes after.
+                let mut best = None;
+                for j in i + 2..=r.len() {
+                    match plan_of(&r[i..j], takes) {
+                        Ok(x) => best = Some((j, x)),
+                        Err(no) => { *why.entry(no.0).or_default() += 1; break }
+                    }
+                }
+                match best { Some((j, x)) => { got.push((i, x)); i = j } None => i += 1 }
+            }
+            for (i, x) in &got {
+                n += 1;
+                of += x.steps.len();
+                most = most.max(x.steps.len());
+                groups.push(x.steps.last().unwrap().group + 1);
+                for (k, s) in x.steps.iter().enumerate() {
+                    begins[match s.begin { Begin::Clear => 0, Begin::On => 1, Begin::Ahead => 2 }] += 1;
+                    for y in s.reads.values() { reads[matches!(y, Read::Levels(_)) as usize] += 1 }
+                    // `uilive/picture.rs`: it drew what this one reads, or the same picture, or read where this one draws; a texture counts as all its levels.
+                    let (me, reads_of) = (&passes[r[i + k]], |o: &One| o.plan.as_ref().unwrap().textures.iter().map(|t| at(t.0).0).collect::<Vec<_>>());
+                    let order: BTreeSet<usize> = (0..k).filter(|&j| { let o = &passes[r[i + j]]; reads_of(me).contains(&o.picture.0) || o.picture == me.picture || reads_of(o).contains(&me.picture.0) }).collect();
+                    assert!(s.after.iter().all(|j| order.contains(j)), "pass {k} of a run waits for {:?}, by the other rule for {order:?} alone", s.after);
+                    (waits, hers) = (waits + s.after.len(), hers + order.len());
+                }
+            }
+            let all_of = got.len() == 1 && got[0].1.steps.len() == r.len();
+            whole += all_of as usize;
+            if settings(r) { (turns, wholes) = (turns + got.len(), wholes + all_of as usize) }
+        }
+        groups.sort();
+        println!("WHOLE {name}: {n} runs, {of} passes, longest {most}, {whole} rows whole; Settings {turns} turns, {wholes} whole; clears {}, goes on {}, copied ahead {}; reads one level {}, several {}; groups {:?} at the median, {:?} at most; waits {waits}, by the other rule {hers}; what ended a run {why:?}",
+            begins[0], begins[1], begins[2], reads[0], reads[1], groups.get(groups.len() / 2), groups.last());
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let since: u64 = a.iter().position(|x| x == "--since-frame").map_or(1245, |i| a[i + 1].parse().unwrap());
@@ -983,6 +1087,9 @@ fn main() {
     }
     if a.iter().any(|x| x == "--frames") {
         return frames(&w, &used, sampled);
+    }
+    if a.iter().any(|x| x == "--whole") {
+        return whole(&w, &all, sampled);
     }
     if a.iter().any(|x| x == "--repeat") {
         return repeat(&used, sampled);

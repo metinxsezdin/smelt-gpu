@@ -3,7 +3,7 @@
 //!
 //! The program is what the vendor makes of our own shader (capaddr `e_k`), whole, out of a file ([`crate::captured`]). All that shader is given lies in one block of eight words, so nothing is left to a program that runs once a draw.
 //! Two constants and the noise's pair have other registers here, in fields that are decoded; the other six words stay in the registers they were captured in, for groups read them whose fields are not.
-//! Its roundings are iOS's in what the readers see (`pvr/sh/gencapnext.py`): what goes into either table, and the end. **What they do not see:** the look-ups themselves, whole numbers. **No picture has shown it yet.**
+//! Its roundings are iOS's in what the readers see (`pvr/sh/gencapnext.py`): what goes into either table, and the end. What they do not see, the look-ups themselves, a picture has shown: edrpic, 2026-12-25, 16 draws over noise with three pairs of tables, 0 of 1,357,200 pixels other than iOS's.
 //!
 //! Our compiler does not lower iOS's function (a half's bits taken as a whole number), so the caller must know it by its pipeline.
 

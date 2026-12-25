@@ -774,6 +774,12 @@ struct Counts {
 /// How long Vulkan waited in the turns, in microseconds, and what the ones into iOS's image did.
 #[derive(Default)]
 struct TurnSums {
+    /// Of the passes whose buffers are read where iOS wrote them, by size and shape: what came of the first ones, which are held against copies.
+    #[cfg(feature = "turn")]
+    against: BTreeMap<String, against::Against>,
+    /// One of them differed and nobody knows why: no buffer is read in place any more in this process.
+    #[cfg(feature = "turn")]
+    rings_off: bool,
     /// "real": left out of Vulkan's work, or meant to be; "dry": into iOS's image, and Vulkan drew; "beside".
     waits: BTreeMap<&'static str, Vec<u64>>,
     drawn: BTreeMap<String, u32>,
@@ -938,6 +944,8 @@ macro_rules! say { ($($t:tt)*) => { eprintln!("smelt-hybrid: ui: {}", format_arg
 mod row;
 #[cfg(feature = "timing")]
 mod picture;
+#[cfg(feature = "turn")]
+mod against;
 
 impl Ui {
     fn new(settings: Settings, sampled: Sampled, worker: Sender<Message>) -> Ui {
@@ -987,6 +995,9 @@ impl Ui {
         let look = false;
         #[cfg(feature = "timing")]
         if let Some(copies) = picture::offered(self, &mut s, seq, rec, &plan) { return copies }
+        // A row lacked one, of a pass like this.
+        #[cfg(feature = "rows")]
+        let (row, look) = { let row = s.rows.look.is_some() && plan.as_ref().is_ok_and(|p| s.rows.look.as_ref() == Some(&outline(p))); (row, look || row) };
         let ours = match plan {
             Err(why) => {
                 s.refuse(why);
@@ -999,6 +1010,9 @@ impl Ui {
             }
             Ok(p) => self.turn(&mut s, seq, &p, rec.before.is_some()),
         };
+        // Kept until one of them is copied.
+        #[cfg(feature = "rows")]
+        if row && ours { s.rows.look = None }
         if let Some(l) = s.stands() { say!("{l}") }
         s.summary(false);
         ours
@@ -1483,6 +1497,8 @@ impl State {
         say!("{}; {} passes waited since the last submit, {} passes ago; turns taken back {}", self.requests(), c.waiting - self.since.2.min(c.waiting), c.seen - self.since.1.min(c.seen), self.taken_back);
         if !self.kinds.is_empty() { say!("{}", self.by_kind()) }
         if let Some(l) = self.turns.line() { say!("{l}") }
+        #[cfg(feature = "turn")]
+        if !self.turns.against.is_empty() { say!("in place against copies, by shape: {:?}{}", self.turns.against, if self.turns.rings_off { "; off since one differed and nobody knows why" } else { "" }) }
         if self.landings.sent > 0 { say!("landings: {:?}", self.landings) }
         #[cfg(feature = "rows")]
         if self.rows.sent > 0 { say!("rows: {:?}", self.rows) }
@@ -2235,7 +2251,7 @@ impl Worker {
         // And only where iDroid said at the commit that nothing under way writes a buffer: what the GPU writes reaches iOS's own pages late, and `buffers` reads iDroid's copy.
         // Why not, by name: said once the job's line has begun.
         #[cfg(feature = "rings")]
-        let not = if !instead || !crate::uirings::on() { Some("") } else if !crate::turn::apart(&t.record, p) { Some("rings-maybe-picture") } else {
+        let not = if !instead || !crate::uirings::on() { Some("") } else if ui.state().turns.rings_off { Some("rings-off") } else if !crate::turn::apart(&t.record, p) { Some("rings-maybe-picture") } else {
             match crate::turn::commits::wait(turn.seq(), Duration::from_millis(100)) { Some(true) => None, Some(false) => Some("rings-not-final"), None => Some("rings-no-word") }
         };
         #[cfg(not(feature = "rings"))]
@@ -2284,6 +2300,7 @@ impl Worker {
             return self.landed(t, n, end, waited);
         }
         let mut kind = "beside";
+        let of = format!("{}x{} {}", p.width, p.height, p.shape);
         let end = if instead {
             // In Vulkan's stead only what was right in iOS's image while Vulkan drew behind it.
             let dry = ui.settings.dry || self.drawn.get() >= ui.settings.into || !ui.state().equal_dry.contains(&key);
@@ -2293,7 +2310,10 @@ impl Worker {
             kind = if dry { "dry" } else { "real" };
             let what = format!("into iOS's own image, {:?} Vulkan's pass{}", turn.kind(), if dry { ", dry" } else { "" });
             let intos = &self.intos;
-            crate::turn::into(&m, &t.record, p, &mut || describe(), equal, turn, self.cpu, dry, &mut |job: &Prepared| {
+            // The first dry ones of each shape whose buffers are read in place are held against copies: else such a job is held against itself (`against`).
+            let copies: crate::uishared::Copies<'_> = &|| crate::turn::buffers(&t.record, p, false);
+            let first = rings && dry && against::Against::due(ui.state().turns.against.get(&of));
+            crate::turn::into_against(&m, &t.record, p, &mut || describe(), equal, turn, self.cpu, dry, &mut |job: &Prepared| {
                 count(&what)?;
                 if !dry {
                     self.drawn.set(self.drawn.get() + 1);
@@ -2305,7 +2325,7 @@ impl Worker {
                     self.dump(&format!("into-{}", intos.get()), t, Some(&job.whole()), &[]);
                 }
                 Ok(())
-            })
+            }, first.then_some(copies))
         } else {
             crate::turn::beside(&m, &t.record, p, &mut || describe(), &self.look, turn, &mut |_: &Prepared, pics: &Pictures| count(&format!("beside, {} textures in place", pics.textures.len())))
         };
@@ -2360,6 +2380,28 @@ impl Worker {
                 }
                 let changed = loaded.map_or("a clearing pass".into(), |l| format!("the job changed {} pixels of what it loaded", l.changed));
                 say!("submit {n}: turn: DRY: iOS's image held what our own memory did, EQUAL, {} pixels; {changed}; Vulkan draws the pass", p.width * p.height);
+            }
+            End::Against(d, loaded, bytes) => {
+                let said = against::judged(&d, loaded, &bytes);
+                let line = s.turns.against.entry(of.clone()).or_default().add(&said, &d, &bytes, &of);
+                say!("submit {n}: turn: {line}");
+                match said {
+                    against::Said::Equal | against::Said::Nothing(_) => {
+                        s.counts.equal += 1;
+                        if said == against::Said::Equal && proves(s.barred(p), loaded.map(|l| l.changed), vert) { s.equal_dry.insert(key); }
+                    }
+                    // Not surely ours, and not harmless either: nothing is read in place any more.
+                    against::Said::Undecided(_) => {
+                        s.turns.rings_off = true;
+                        if bytes.ahead { crate::turn::no_more_early() }
+                        say!("rings: off for the rest of this process{}: a picture read in place was another than out of copies, and why is not known", if bytes.ahead { ", and no job is made at the commit any more" } else { "" });
+                    }
+                    against::Said::Different => {
+                        s.counts.different += 1;
+                        s.bar(&p.shape, &t.pipes);
+                        s.end(format!("submit {n} (pass {}, turn), dry: DIFFERENT: read in place the pass is another than out of copies: {d:?}", t.seq), true);
+                    }
+                }
             }
             End::Dry(d, Some(l)) if l.dropped => {
                 s.counts.different += 1;
@@ -2472,7 +2514,7 @@ impl Worker {
                 Sources::Moved => "a texture's memory holds something else now, so this says nothing",
                 Sources::Unknown => "the CPU cannot read the textures: perhaps written since",
             }),
-            End::Drawn | End::Dry(..) => {}
+            End::Drawn | End::Dry(..) | End::Against(..) => {}
             End::Over(why) => s.end(format!("submit {n} (pass {}, shared): {why}", t.seq), true),
         }
     }
@@ -2587,6 +2629,10 @@ pub fn install() {
     #[cfg(feature = "rows")]
     if std::env::var("SMELT_UI_ROW").is_ok_and(|v| v == "1") {
         if !uichain::wanted() || !uisession::on() { say!("rows: off: SMELT_UI_ROW needs SMELT_UI_CHAIN=1 and SMELT_UI_SESSION=1") } else {
+            if std::env::var("SMELT_UI_ROW_DONTCARE").is_ok_and(|v| v == "1") && let Some(u) = UI.get() {
+                u.state().rows.dontcare = true;
+                say!("rows: passes of undefined contents too, once an equal copy had every pixel written (SMELT_UI_ROW_DONTCARE=1)");
+            }
             offload::set_rows(|r| UI.get().is_some_and(|u| u.row_asked(r)), |r, t| if let Some(u) = UI.get() { u.row_given(r, t) });
         }
     }
@@ -2632,7 +2678,7 @@ pub(crate) mod tests {
         l
     }
 
-    fn texture(format: u64, width: u64, height: u64) -> RecTexture {
+    pub(crate) fn texture(format: u64, width: u64, height: u64) -> RecTexture {
         let mut t = RecTexture::default();
         (t.texture_type, t.pixel_format, t.width, t.height) = (2, format, width, height);
         (t.depth, t.mipmap_level_count, t.sample_count, t.array_length) = (1, 1, 1, 1);
@@ -2876,6 +2922,109 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         r
+    }
+
+    /// The worker itself, with turns as iDroid gives them: of a shape whose buffers are read in place the first 20 dry turns are held against copies, and no more; a picture that differs while other bytes lay in
+    /// place ends the reading in place and nothing else; one that differs although the CPU found the right bytes ends our submits.
+    #[cfg(feature = "rings")]
+    #[test]
+    fn the_first_turns_in_place_go_against_copies() {
+        use crate::uirings::tests::{block, gpu, in_block, write, Mem, USED};
+        use std::sync::atomic::Ordering;
+        if !uisession::tests::as_on_the_phone("uilive::tests::the_first_turns_in_place_go_against_copies") { return }
+        /// Vulkan draws once it may go on.
+        struct Events;
+        impl offload::TurnEvents for Events {
+            fn wait_done(&self, _: Duration) -> Result<bool, String> { Ok(true) }
+            fn leave_out(&self) { panic!("dry: Vulkan's pass is never left out") }
+            fn go_on(&self) {}
+            fn as_any(&self) -> &dyn std::any::Any { self }
+        }
+        let of = |a: &BTreeMap<String, against::Against>| { assert!(a.len() <= 1); a.values().next().copied().unwrap_or_default() };
+        let mut seq = 70_000;
+        for case_of in ["right", "wrong bytes in place", "wrong bytes, made at the commit", "stale for the GPU alone"] {
+            let early = case_of.ends_with("commit");
+            let (Some(mut c), Some((_, found))) = (crate::uishared::tests::case(100, 36, 128), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+            let (k, w) = uisession::tests::kicker(&c.dir, &c.base);
+            let mem: &'static Mem = Box::leak(Box::new(Mem::of(&c.sizes(), &w)));
+            let (b, _held) = block(11, 0x1_0000);
+            in_block(&mut c.rec, &b);
+            let settings = Settings { most: 99, each: 99, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false };
+            let (mut worker, ui, from) = worker(k, base().unwrap().1, settings, Pipes::default(), None, Box::new(move |_| Ok(found.clone())));
+            worker.cpu = mem;
+            std::thread::spawn(move || { crate::uirings::ON.set(true); crate::turn::APART.set(true); crate::turn::EARLY.set(early); worker.run(from) });
+            let mut exec = UiExec(ui.clone());
+            offer(&mut exec, &mut seq, &c.rec).unwrap();
+            // Proved by copies and from iOS's own memory, as after its first turn beside Vulkan's picture.
+            let p = plan(&c.rec, sampled).unwrap();
+            {
+                let mut s = ui.state();
+                s.equal(&p.shape, &[0], &[SHOWN]);
+                let prints = s.prints_of(&p).unwrap();
+                s.equal_in_place.insert(in_place(&p, &c.rec, &prints));
+            }
+            let stale = gpu(&w);
+            let mut rec = c.rec.clone();
+            (rec.after, rec.before) = (None, None);
+            rec.textures.values_mut().for_each(|t| t.late = None);
+            let mut turn = || {
+                seq += 1;
+                let (turns, id) = (offload::Turns::new(Duration::from_secs(60), true), Arc::new(0u8) as offload::TurnBufferId);
+                let turn = turns.give(seq, &rec, (true, true), &id, &|| Ok(Arc::new(Events) as _), &|n, r, a| ui.turned(n, r, a));
+                let Some(turn) = turn else { return false };
+                assert_eq!(turn.kind(), offload::TurnKind::Instead);
+                crate::turn::commits::told(&[seq], true);
+                turn.cell().encoded();
+                let rec = PassRecord { turn: Some(turn), ..rec.clone() };
+                exec.try_pass(&PassView { record: Some(Arc::new(rec)), seq, width: 100, height: 36, format: BGRA8, bytes_per_pixel: 4 }).unwrap();
+                let until = Instant::now() + Duration::from_secs(60);
+                while ui.state().turn != Turn::Idle { assert!(Instant::now() < until, "{case_of}: our thread"); std::thread::sleep(Duration::from_millis(2)) }
+                true
+            };
+            match case_of {
+                "right" => {
+                    let before = ui.state().counts.equal;
+                    for n in 1..=23 {
+                        assert!(turn(), "{n}: {:?}", ui.state().counts);
+                        let s = ui.state();
+                        let a = of(&s.turns.against);
+                        assert_eq!((a.sent, a.equal, a.undecided + a.different + a.nothing), (n.min(against::FIRST), n.min(against::FIRST), 0), "{n}: {:?}", s.counts);
+                        assert!(s.counts.equal == before + n && s.over.is_none() && !s.turns.rings_off, "{n}");
+                    }
+                    // After them a job is held against itself again, and wrong bytes are not seen: what the count is there for.
+                    write(&b, USED, &[9; 4]);
+                    assert!(turn());
+                    assert!(ui.state().counts.different == 0 && ui.state().over.is_none());
+                }
+                "wrong bytes in place" => {
+                    write(&b, USED, &[9; 4]);
+                    assert!(turn());
+                    { let s = ui.state(); assert!(s.turns.rings_off && of(&s.turns.against).undecided == 1 && s.counts.different == 0 && s.over.is_none(), "{:?}", s.turns.against) }
+                    // From now on out of copies: right, whatever lies in place.
+                    for _ in 0..2 { assert!(turn()) }
+                    let s = ui.state();
+                    assert!(of(&s.turns.against).sent == 1 && s.over.is_none() && s.counts.different == 0);
+                }
+                // Nobody knows whether the early reading or the reading in place is at fault: neither goes on.
+                "wrong bytes, made at the commit" => {
+                    assert!(turn());
+                    { let s = ui.state(); let a = of(&s.turns.against); assert!((a.equal, a.equal_ahead) == (1, 1) && !s.turns.rings_off, "{a:?}") }
+                    write(&b, USED, &[9; 4]);
+                    assert!(turn());
+                    { let s = ui.state(); assert!(s.turns.rings_off && of(&s.turns.against).undecided == 1 && s.over.is_none(), "{:?}", s.turns.against) }
+                    let before = crate::turn::EARLY_STOPS.load(Ordering::Relaxed);
+                    assert!(turn());
+                    assert_eq!(crate::turn::EARLY_STOPS.load(Ordering::Relaxed), before + 1, "the next job is not made at the commit");
+                }
+                _ => {
+                    stale.store(true, Ordering::Relaxed);
+                    assert!(turn());
+                    { let s = ui.state(); assert!(of(&s.turns.against).different == 1 && s.counts.different == 1 && s.over.is_some() && !s.turns.rings_off, "{:?}", s.turns.against) }
+                    assert!(!turn(), "nothing is asked for after that");
+                }
+            }
+            println!("KIND the worker, {case_of}: {:?}", ui.state().turns.against);
+        }
     }
 
     /// Record to compare and dump, on a GPU that draws nothing: its picture is the fill (0x5a), so a Vulkan picture of that is equal.
@@ -3796,9 +3945,22 @@ pub(crate) mod tests {
     #[cfg(feature = "rows")]
     #[test]
     fn a_row_goes_the_whole_way() {
+        if uisession::tests::as_on_the_phone("uilive::tests::a_row_goes_the_whole_way") { a_row(None) }
+    }
+
+    /// The same with a level that neither loads nor clears, the first or a later one: refused by name without its switch, and with it until an equal copy of just these draws had every pixel written.
+    /// That copy is asked for of the next such pass, three times at most.
+    #[cfg(feature = "rows")]
+    #[test]
+    fn a_row_with_undefined_contents_goes_the_whole_way() {
+        if uisession::tests::as_on_the_phone("uilive::tests::a_row_with_undefined_contents_goes_the_whole_way") { [0, 1].into_iter().for_each(|k| a_row(Some(k))) }
+    }
+
+    /// `dontcare`: the level of undefined contents.
+    #[cfg(feature = "rows")]
+    fn a_row(dontcare: Option<u32>) {
         use crate::uishared::tests::kicker;
         use std::sync::atomic::{AtomicU32, Ordering};
-        if !uisession::tests::as_on_the_phone("uilive::tests::a_row_goes_the_whole_way") { return }
         /// Vulkan draws all levels once it may go on, and its one copy is ready then.
         struct Events { on: AtomicU32, after: Late, theirs: Vec<u8>, row: usize }
         impl offload::TurnEvents for Events {
@@ -3815,7 +3977,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed_which(true, |p| p.fields.iter().any(|f| f.stage == Stage::Fragment && matches!(f.kind, Kind::Buffer { slot: 1, .. })))) else { return println!("SKIP: no pm4 or grabs") };
         let (w, h, levels) = (40u64, 120u64, 3u32);
         let blur = Arc::new(RecPipeline { fragment: Some(Arc::new(RecFn { name: "variable_blur_downsample_frag_lph".into(), ..Default::default() })), ..(*p).clone() });
-        let pass = |n: u32, asked: f32, all: Vec<u8>| level_pass(&blur, (w, h, levels), n, asked, all);
+        let pass = |n: u32, asked: f32, all: Vec<u8>| { let mut r = level_pass(&blur, (w, h, levels), n, asked, all); if dontcare == Some(n) { r.colors[0].load = DONTCARE } r };
         // All levels, untouched by "the GPU" but for one pixel in the second row of each.
         let theirs = |v: u8| -> Vec<u8> { (0..levels).flat_map(|n| { let (w, h) = ((w >> n) as usize, (h >> n) as usize); let mut b = vec![crate::iosgpu::UNWRITTEN; w * h * 4]; b[4 * w + 9] = v; b }).collect() };
         let size = (780 * 4 * 1740u64).next_multiple_of(0x10000);
@@ -3846,16 +4008,51 @@ pub(crate) mod tests {
             ui.state().equal(&p.shape, &[0], &[SHOWN]);
         }
         let refused = |c: &str| ui.state().counts.refused.get(c).map_or(0, |x| x.0);
+        if dontcare.is_some() {
+            let was = refused("row-undefined");
+            assert!(!ui.row_asked(&row(9000, right, &Late::default(), before())) && refused("row-undefined") == was + 1 && ui.state().rows.look.is_none(), "off by default: {:?}", ui.state().counts.refused);
+            ui.state().rows.dontcare = true;
+        }
+        let was = refused("row-undefined");
         // By name, and nothing is given to us.
         assert!(!ui.row_asked(&row(9000, right, &Late::default(), [vec![], vec![None; 3], vec![Some(0), Some(1), None]])) && refused("row-level") == 1);
         assert!(!ui.row_asked(&{ let mut r = row(9000, right, &Late::default(), before()); r.passes[1].drawn.clear(); r }) && refused("row-level") == 2);
         assert!(!ui.row_asked(&{ let mut r = row(9000, right, &Late::default(), before()); Arc::make_mut(&mut r.passes[0].record).colors[0].load = 1; r }) && refused("row-load") == 1, "{:?}", ui.state().counts.refused);
+        if let Some(k) = dontcare {
+            let this = pass(k, right[k as usize], whole.clone());
+            let just = outline(&plan(&this, sampled).unwrap());
+            assert_eq!(ui.state().whole.get(&just), Some(&(true, 1)), "the copy above wrote every pixel");
+            // No copy yet, or one that left pixels out: the next such pass is copied although its shape is proved, no other one, and then none any more.
+            let idle = |s: &mut State| (s.turn, s.vulkan_waits) = (Turn::Idle, false);
+            let other = pass(2, right[2], whole.clone());
+            for known in [None, Some((false, 1)), Some((false, WHOLE_TRIES - 1))] {
+                { let mut s = ui.state(); s.whole.remove(&just); if let Some(x) = known { s.whole.insert(just.clone(), x); } }
+                assert!(!ui.row_asked(&row(9000, right, &Late::default(), before())) && ui.state().turn == Turn::Idle, "{known:?}");
+                assert!(!ui.after(9101, &other) && ui.state().rows.look.is_some(), "{known:?}: another pass is copied");
+                assert!(ui.after(9102, &this) && ui.state().rows.look.is_none(), "{known:?}: it is not copied");
+                idle(&mut ui.state());
+                assert!(!ui.after(9103, &this), "{known:?}: copied again, and nobody asked");
+            }
+            assert_eq!(refused("row-undefined"), was);
+            ui.state().whole.insert(just.clone(), (false, WHOLE_TRIES));
+            assert!(!ui.row_asked(&row(9000, right, &Late::default(), before())) && refused("row-undefined") == was + 1 && ui.state().rows.look.is_none() && !ui.after(9104, &this), "no more copies");
+            // Of other draws than those that were seen.
+            ui.state().whole.insert(just.clone(), (true, 1));
+            let mut r = row(9000, right, &Late::default(), before());
+            let Some(RecCmd::DrawIndexed { count, .. }) = Arc::make_mut(&mut r.passes[k as usize].record).cmds.last_mut() else { panic!() };
+            *count = 3;
+            assert!(!ui.row_asked(&r) && ui.state().turn == Turn::Idle, "fewer corners: another pass");
+            ui.state().rows.look = None;
+        }
         assert!(!ui.row_asked(&{ let mut r = row(9000, right, &Late::default(), before()); let one = offload::RowPass { seq: 9, record: r.passes[2].record.clone(), drawn: r.passes[2].drawn.clone() }; r.passes.push(one); r }) && refused("row-slots") == 1);
         assert_eq!(ui.state().turn, Turn::Idle);
 
         // What "the GPU" changed in each buffer; what the data say of the levels; good, nothing, different; jobs sent.
         let pixel = 780 * 4 + 9;
-        for (n, ours, asked, want, kicks) in [(1u32, vec![], right, [0, 1, 0], 3), (2, vec![(pixel, 9)], right, [1, 1, 0], 3), (3, vec![(pixel, 9)], [9.0, 0.0, 0.0], [1, 1, 0], 2), (4, vec![(pixel, 1)], right, [1, 1, 1], 3)] {
+        let mut runs = vec![(1u32, vec![], right, [0, 1, 0], 3), (2, vec![(pixel, 9)], right, [1, 1, 0], 3), (3, vec![(pixel, 9)], [9.0, 0.0, 0.0], [1, 1, 0], 2), (4, vec![(pixel, 1)], right, [1, 1, 1], 3)];
+        // Between the asking and the drawing a copy of these draws shows a pixel left out: nothing is sent.
+        if dontcare.is_some() { runs.insert(3, (5, vec![(pixel, 9)], right, [1, 1, 0], 0)) }
+        for (n, ours, asked, want, kicks) in runs {
             std::thread::sleep(Duration::from_millis(260));
             *LANDED.lock().unwrap() = ours;
             seen.lock().unwrap().order.clear();
@@ -3873,6 +4070,8 @@ pub(crate) mod tests {
             let (turns, id) = (offload::Turns::new(Duration::from_secs(60), true), Arc::new(0u8) as offload::TurnBufferId);
             let turn = turns.give(seq, &r.passes[2].record, (false, true), &id, &|| Ok(events.clone() as _), &|_, _, _| Some(offload::TurnKind::Instead)).expect("a turn");
             turn.cell().encoded();
+            let just = dontcare.map(|k| outline(&plan(&r.passes[k as usize].record, sampled).unwrap()));
+            if n == 5 { ui.state().whole.insert(just.clone().unwrap(), (false, 2)); }
             ui.row_given(r, turn);
             let until = Instant::now() + Duration::from_secs(60);
             while ui.state().turn != Turn::Idle || Arc::strong_count(&keep) > 1 {
@@ -3883,7 +4082,12 @@ pub(crate) mod tests {
             assert!(did.matches("kick").count() == kicks && events.on.load(Ordering::SeqCst) == 1, "{n}: {did}");
             let s = ui.state();
             assert_eq!(([s.rows.good, s.rows.nothing, s.rows.different], s.over.is_none()), (want, true), "{n}: {:?}", s.counts.refused);
-            println!("KIND a row the whole way, {n}: {did}");
+            drop(s);
+            if n == 5 {
+                assert_eq!(refused("row-undefined"), was + 2);
+                ui.state().whole.insert(just.unwrap(), (true, 3));
+            }
+            println!("KIND a row the whole way{}, {n}: {did}", dontcare.map_or(String::new(), |k| format!(", level {k} of undefined contents")));
         }
         assert_eq!(refused("ui-chain-level"), 1, "the third row's data named level 0 for the pass into level 2");
         std::thread::sleep(Duration::from_millis(260));
