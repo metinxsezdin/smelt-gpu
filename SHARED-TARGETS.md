@@ -784,7 +784,7 @@ draws had every pixel written. Without that copy the row is Vulkan's, and the ne
 | Today's row [rec, run1, all 21,569 passes] | next to each other, each another level of one texture, not loaded | 1,792 (7,217 passes) | **0** |
 | the same [phone, the compared passes of all logs] | passes into a further level: 731 | all clear | **0** |
 | Any landings next to each other, one format [rec] | not built | 2,217 (8,400 passes) | 1 (2 passes) |
-| The row from event to event, screen and loads too (section 10) [rec] | not built | 1,598 of 1,730 that the planner takes whole | **298** (4,054 passes, 326 of them undefined) |
+| The row from event to event, screen and loads too (section 10) [rec, as iDroid had cut them there: section 18] | not built | 1,598 of 1,730 that the planner takes whole | **298** (4,054 passes, 326 of them undefined) |
 | the same [phone, 8 runs with the line `turn: rows:`] | the line names 8 or 16 of 512 orders, 48 to 65 % of the rows | 41,000 to 58,400 a run | 5,300 to 12,400 at least |
 
 - iOS's 331 such passes in run1 have one level each; 283 stand right behind a pass of the screen and 317 right before one. So the rule is worth something only when a row holds the screen as well: then for about one row in five.
@@ -818,6 +818,90 @@ draws had every pixel written. Without that copy the row is Vulkan's, and the ne
 
 **832x1792** (240 passes, all load): 0xb60000 bytes in rows of 832, just what our map has room for; iDroid's landings end at 780x1740. A target of that size was captured with this very pair, loaded.
 **In this order:** a size that clears, full rows; loads with full rows, once iDroid copies ahead; own rows with a clear; the capture with three row lengths; own rows with a load.
+
+### 18. The row from event to event in one turn: the plan (2026-12-25; of the code only step 1)
+Asked for by the coordinator; it takes the place of "In this order" in section 14. **One design** with aee277e35403c93ec's picture timing (`uilive/picture.rs`, `$PVRSP/hybrid/picture`): hers measures what such a row costs, this one draws it. iDroid's side is aac35f24977905329's answer, by reading its tree; "supposed" is his word.
+
+**The form: everything lands, the screen too.** Every picture the row draws (one level of one texture) gets ONE buffer of ours for the whole row. A pass that loads such a picture draws on in its buffer. At the end Vulkan copies each buffer into its picture, if the word says drawn.
+- Section 14 wanted the screen drawn straight into iOS's picture, and a fifth segment that puts it back when a later job fails. That is not needed: nothing of ours touches iOS's memory before the word, so *all or nothing* holds by itself. One copy of the screen it costs either way, at the end here, ahead there.
+- A dry run is the same row with another word. What is tried dry is what would run for real, but for the copy at the end.
+
+**The rows as they are** [rec, run1; counted by step 1 itself, `ui_census --whole`; `$PVRSP/landing/wholerow/steps.py` and aac each counted the same rows by another way]. Sections 10, 14 and 16 counted rows as iDroid had cut them in the recording (1,066 times by time, 82 by the deal to two threads). From event to event they are fewer and longer:
+| | as iDroid cut them | from event to event |
+|---|---|---|
+| rows of two passes or more, their passes | 1,730, 15,986 | 1,125, 16,359 |
+| Settings' (with the chain of 512x224): rows, passes at the median | 512, 11 | **411, 15** (90 %: 17) |
+
+**What one turn must hold** (from event to event, all of run1; median, 90 %, most)
+| | how often | what it takes |
+|---|---|---|
+| Pictures, one buffer each | 13 (17, 55), 6.4 MiB (9.8, 18.9) | the lengths of section 13 and the two full ones |
+| Loads what the row drew before | 2,096 of 5,127 loads | the same buffer, after the job that drew there and after those that read it since. No copy |
+| Loads what it did not draw | the other 3,031: 3 pictures a row (4, 8), 5.7 MiB (7.2, 11.9), nearly all of it the screen | copied into the buffer ahead, by iDroid, in the buffer's rows |
+| The screen's own passes | 3 (6, 31) | nothing of their own: a picture like the others, and the largest |
+| Reads one level the row drew | nearly every pass of a chain | the buffer as a plain picture: built (`row::land`, lodpic2 [phone]) |
+| Reads several levels the row drew | 1,735 times | the levels put into the vendor's layout by the CPU (`uimips::place`), so a new GROUP begins: the CPU waits for what is under way. 2 groups a run at the median, 9 at most. Every such chain has a layout we know |
+| Both formats, BGRA8 and RGBA16F | every row of Settings | a kicker for each format in one row; `row-format` refuses it today |
+| DontCare | 327 passes | built (section 16): a clear, once every pixel was seen written |
+
+**Built already:** one turn with several jobs that wait for each other on the GPU (`uishared::row::land`, on the phone first with row4); a landing buffer as target and as source; loads out of a landing buffer (`uishared::land`, tested, never on the phone); rows of the pass's own width (landrows [phone]); copies ahead (land68b [phone]); DontCare; the compare.
+
+**Missing in Smelt:** the plan of a row over any pictures (step 1); one buffer for several passes; both formats; groups; more than 6 address spaces (`PvrExecutor::ui_room` is general, says aee, and stands behind `timing`; slots cost 7 to 12 ms each to make, so all are laid once before anything holds Vulkan).
+
+**Missing in iDroid** (nothing is changed yet):
+1. *Rows over different pictures.* rt allows it; the hook does not: only textures with levels take the row's way, `Chain` has one target, one format, one size and one compare copy, 8 landings at most.
+2. *Loads:* rt takes a loading pass into a run, `lands` refuses it. The copy ahead needs a form for one level in the landing buffer's rows; the routine below it has a row length already. `RecLanding::loaded` stands ready.
+3. *The screen:* `Landing::plan` and `Ahead::takes` refuse shared images by name; letting them in should be enough (supposed).
+4. *One landing for each picture,* in the order of the last passes, and the number of passes it stands for, so that rt can still refuse what does not fit.
+5. *Who loaded whom:* a row says today which pass drew what another SAMPLES. It must say the same of what a pass loads.
+6. *The cut by time* must wait for the whole run, not only inside a chain (`$PVRSP/landing/diff-keep`, green, not applied). 481 of 1,003 rows have one inside. Price: the GPU starts up to some 2 ms later for 15 passes (his estimate). The cut by the deal cannot wait; 20 rows.
+7. *Two pictures over the same bytes of a heap:* 332 of 1,003 rows (95 of Settings' 411). Behind the row the first one's bytes are the second's, so a dry run cannot compare it. First such rows are refused by name (rt must tell; the hook sees only that a texture shares); then a copy for the compare between the passes, a new call in rt.
+
+**The limits** (the user's, as the code has them beside iOS, `PvrExecutor::beside_vulkan`)
+- *Late over 5 ms, a hang at 50 ms, 300 ms without a fence* are counted **for each job**, from the later of its kick's return and the end of the job it came after. A row of fifteen good jobs breaks none of them. That stays as it is.
+- *iDroid takes a turn back 300 ms after Vulkan came,* and lets nothing begin after 200; after that it gives no turn any more in the process.
+- **How long a row holds Vulkan is limited by neither, and nobody has said a number for it.** Nor does anybody stand for a figure: aee reckons 3 to 7 ms for a third of a picture, over 5 for the part with the large pass, and all of it with kept jobs, which cpu1 has just shown wrong; with jobs made anew far more. A row from event to event is nearly a whole picture.
+  So: **no whole row goes to the phone before picture1 has run** (its figure `all` of the way Row, and each round's spans), and what a row may hold is the user's to say, with that figure before him.
+- Until then a guard of our own: a row is asked for only if, by the times its shapes had in this run, it ends within the number the user gave; else it is Vulkan's by name (`row-long`). Before each kick the turn must still be ours, as today.
+
+**If our half fails in the middle** the word is "not drawn" for the whole row, whatever was finished:
+| what fails | what we do | what Vulkan does |
+|---|---|---|
+| A pass is refused before the first kick | no kick | draws the row at once |
+| A later job is refused, or the turn is no longer ours | no more kicks; the CPU waits for those under way, for they read what Vulkan gets back | then draws the row |
+| A job is dropped (its fence came, its buffer is as it was) | seen by the fence's status and the look; the row's pictures are thrown away | draws the row |
+| No fence in time | our session ends for this process, its buffers go to nobody (`poison_keep`); the word is "broken" | iDroid takes the turn back at its limit and draws the row. What our late job still writes is our buffers alone |
+
+In each case the passes find what they would have found, for we wrote nothing of iOS's. For a real row that holds up to the word. *Behind the word stands what nobody has shown:* Vulkan's copy OUT of a buffer we drew. Every run so far was dry, so those commands never went (aac). It needs a step of its own, beside section 11's list, and the user's yes.
+
+**How a dry run shows it right, with nothing of ours on the screen.** The word is always "not drawn": Vulkan draws all passes, and the screen has its picture. Behind the row iDroid copies out every picture the row drew, and each is compared with our buffer, pixel for pixel.
+- One compare for each PICTURE, as it is after the last pass that drew there. What an earlier pass drew is in it unless a later one covered it; such a fault would not show, nor would anybody see it on the screen. No picture of run1 is cleared twice in one row, so none is lost whole.
+- It counts only where a picture has more than one colour and our jobs changed it. One pixel off ends the rows for the process. The first wrong picture in the row's order says where to look.
+
+**The steps** (runs: passes that the planner of step 1 takes together, next to each other, two at least; each step with those before it; from event to event; a pass of undefined contents taken for proved)
+| step | tested alone by | all of run1: runs, passes of 16,359, rows whole of 1,125 | Settings: turns for its 411 rows, rows whole | needs of iDroid |
+|---|---|---|---|---|
+| today: levels of one texture | row4 [phone] | 1,614, 7,022 (43 %), 0 (`steps.txt`) | some 820, 0 | has it |
+| **1** the plan of a row, no GPU | the Mac, against run1 and aee's waits | admits nothing itself | | nothing |
+| **2** any pictures that land, one buffer for each, with DontCare | the Mac's fake kernel; then dry | 2,016, 8,007 (49 %), 0 | 823, 0 | 1, 4, 7 (refusal) |
+| **3** loads | the same | 2,016, 8,393 (51 %), 0 | 823, 0 | 2, 5 |
+| **4** the screen | the same | 2,571, 10,326 (63 %), 8 | 922, 0 | 3 |
+| **5** both formats | iOS off, then dry | 2,206, 14,156 (87 %), 49 | 822, 0 | nothing more |
+| **6** readers of several levels: groups | iOS off, then dry | 1,171, 14,717 (90 %), **649** | **411, 411** | nothing more |
+
+These are counts by what the passes are. To be taken off them: a third of the rows while 7 is a refusal, and half of them while 6 cuts them.
+
+**Read from it:**
+1. **No step pays alone.** Up to step 5 Settings has not one whole row and two turns in each. Both formats bring its passes from 63 to 94 % (`steps.txt`), and only the groups make one turn of a row. So 2 to 6 are built and tested one by one and judged together.
+2. The DontCare passes are the screen's neighbours; without them 4 % fewer passes and a quarter fewer whole rows at the end (`steps.txt`).
+3. What ends a run at step 6: 648 passes that render a part of their target, 709 of a kind without a turn (depth, ASTC, lines, points, empty), 310 that the planner refuses (most for their format: 542, 554, 550), 15 over 780x1740. None is in Settings' rows.
+4. The part that decides is not in the table: whether Vulkan may be held that long.
+
+**What ends the plan:** the time a row holds Vulkan is over what the user allows, even made at the commit; or row4 is wrong; or the kernel refuses some 20 address spaces beside iOS and going in waves (a slot is laid again once its job is done) costs more than it saves.
+
+**Step 1, `platform/src/uirow.rs`, no switch, nothing calls it yet.** In: the row's passes, each with its plan, its picture, and by level who in the row drew what it reads or loads. Out: the buffers; for each pass its buffer, whether it clears, goes on or finds what was copied ahead, what it reads from which buffer, whom it waits for, and its group; or the refusal by name. The rule for the waits is aee's, with her correction:
+a pass waits for those that drew what it reads, for the last that drew its own picture, and for those that read *its buffer* since. Who read Vulkan's memory is not disturbed and not waited for. So the waits are a part of hers, and her GPU time bounds this form from above. **Over run1, at step 6: 12,317 waits, by her rule 37,680, and not one that her rule does not have** (`ui_census --whole` stops at the first).
+Refusals: `row-short`, `row-pass`, `row-part`, `row-format`, `row-size`, `row-undefined`, `row-load`, `row-screen`, `row-level`, `row-levels`, and where what the row says of itself does not hold together `row-order`, `row-view`, `row-loop`, `row-again`.
 
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here

@@ -52,6 +52,8 @@ pub mod uiqueue;
 #[cfg(feature = "ui")]
 pub mod uichain;
 #[cfg(feature = "ui")]
+pub mod uirow;
+#[cfg(feature = "ui")]
 pub mod uiclock;
 #[cfg(feature = "ui")]
 pub mod uilike;
