@@ -5,7 +5,7 @@ Scripts and the expectation (`CPU-EXPECT.txt`): `$PVRSP/hybrid/sources/gputime/`
 
 ## 0. In short
 1. **The largest user of the CPU is not our thread but gpu-host without it: 19 to 23 ms a picture** over all its threads [P, an upper value]. Our own thread took at most 1.9 to 3.8, in runs with one to three turns a second. I had expected half or more to be ours: wrong. What the 19 to 23 consist of is measured for 3 to 5 of them.
-2. **Of iOS's and iDroid's single threads nothing is measured.** There is only a bound: iOS showed up to 109 to 116 pictures in the best seconds, so no thread that works once a picture needed more than 8.6 to 9.2 ms there.
+2. **Since land5 the threads are measured (end of section 4): none of iOS's or iDroid's is over 3.8 ms a picture.** Before that: There is only a bound: iOS showed up to 109 to 116 pictures in the best seconds, so no thread that works once a picture needed more than 8.6 to 9.2 ms there.
 3. **If every pass were ours, as built today: some 60 ms a picture of our thread** (47 if the GPU stays awake) [R]. No single change brings it under 8.3. One turn a row takes most away; kept jobs and buffers in place are worth much only together.
 4. **A picture has 3.2 rows, not 1.9** [P]. iOS sends one command buffer a picture and iDroid makes several of it. For our thread that is 1.2 to 2.4 ms a picture, for the GPU some 0.6.
 5. **Does a picture fit into 8.3 ms? On paper, narrowly, with all five changes: two threads of ours beside iOS's and iDroid's. The longest we know is ours with the kept passes, the asking and the kicks: 6.3 ms with one row a picture, 7.5 to 8.7 with today's 3.2.** The second has 2.2 to 3.7. On one thread 8.6 to 11: no, unless the thread stays warm (6.7 to 7.6) [S].
@@ -100,6 +100,22 @@ Prices: section 10 (medians of the phone by draws, mostly on a cold thread), for
 - **Who cuts the rows:** iDroid's reason for each cut, one word in the `rows` line. This one does need a library.
 
 *What would change the plan:* one thread of iDroid's or iOS's over 8 ms at 100 pictures a second. Then that thread is next, not ours.
+
+### Measured by thread: land5 (2026-12-25) [P]
+Settings scrolling, 20.5 s, 1,933 pictures, 94 a second: **one pair of readings.** The other had 39 a second and does not count, so the bar's second opinion is missing.
+
+| ms of CPU a picture | | waits for a core |
+|---|---|---|
+| the app's main thread | **3.79** | 0.64 |
+| `rvg-lane`, the busiest; the three together | 3.15; 6.69 | 0.57 |
+| backboardd's busiest thread; the process | 3.11; 6.2 | 0.82 |
+| `m2v-submit` (two thirds of it in the kernel) | 2.76 | 0.25 |
+| `m2v-complete` | 1.73 | 0.30 |
+| Smelt's threads together, in shadow | 0.78 | |
+| gpu-host as a whole; everything of the app's user | 16.0; 30.1 | |
+
+**By the frozen bar (under 5.0): ours first.** No thread of iOS's or iDroid's stands in the way of 120 at this price; our own, reckoned at 6.3 and more, does. gpu-host's 16 ms are spread over many threads, which is why the large sum was no obstacle.
+*Expected:* backboardd as the longest, 4 to 6: **wrong**, it is the app, and lower. The window's thread 1 to 2: wrong, 0.47. Right: the lane, `m2v-submit`, `m2v-complete`, gpu-host as a whole (13 to 18), SpringBoard under 1, the waits, ours.
 
 ## 5. Expected and come out
 | written before | came out |
