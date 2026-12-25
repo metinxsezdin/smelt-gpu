@@ -619,7 +619,8 @@ In both cases, and in doubt, the passes are made at the signal as today. Program
 ### 11. Before a landing that is not dry: what must be closed (2026-12-24)
 `SMELT_LANDING=dry` stays the only value the code takes until every line here is done, a dry run on the phone was read, and the user has said yes.
 1. **The withdrawal.** The landing's segment was submitted, the passes' is withdrawn for want of memory: rt records the passes' moves in their stead, from undefined, over the landed picture. Must not happen for a run whose landing went (`only_drawn`). Dry it does no harm. (a7648c1598bf253e4, second reading of diff B)
-2. **rt's own tests of heaps:** 7 are skipped on this Mac for want of llvm-as. They have to run somewhere with the changed order of the moves.
+2. **rt's own tests of heaps: closed for iDroid's tree at 319dbb9** (heap9 [phone], 2026-12-25; expected so in its pred.txt). All seven ok on the phone's driver: two images over the same bytes hold what the later write left, in one command buffer, in the next, on another queue, for arrays, run after run. That tree has the changed order of the moves, but not diff C, which gathers the commits' flushes; no layers looked on. It shows rt's order alone, not a landing into such an image.
+   Beside them: `no_attachment` ok; `storage_element` red, by reading because the test expects too much: over a Shared block this driver's linear image lacks a feature (`LinearFeatures`), and once the test refuses the extended image as well, iDroid names the missing image first (`Linear`). Both mean the same counted copy, the write landed, and no landing goes that way.
 3. **HOLE:** a pass whose draws were kept from Vulkan and that got no turn.
 4. **rt's own order on the phone:** the whole image from undefined, then each level from undefined and its copy. over1 showed the first with whole images over memory that others had written, land1 the second level by level (each right); the two together, as rt does them, only the first dry and then real landings show. A run of vk_land for it alone would say little more. (Corrected: it said here that over1 had no such move.)
 5. **A pass that loads:** rt takes one into a run, and only the hook keeps it out. When loading passes land, the buffer must hold what they load, or rt refuses.
@@ -641,6 +642,10 @@ The copies are asked for by the small passes, and those wait as long without any
 **Flushes and invalidates: 0.39 to 0.60 ms of CPU a picture** (three minutes of the run, 854, 2,519 and 3,073 pictures; 3.8 to 5.2 flushes of 2 to 3 MB each), not the 3 ms that were feared. Bytes: 48 % for commands that reach a buffer, 29 % for events, 23 % at retirement. A dry run shows fewer pictures than a free one; work that comes once a picture is right in these figures, work that comes by time is too high.
 
 **Rows are longer than the recording's:** it had 21 passes at most; here 24 passes 982 times, 26 377 times, 31 280 times: both chains, the one of 512x224 and the one of 68x72, in one command buffer (996 times the same order).
+
+### 13. The first pictures that landed (land5 [phone], 2026-12-25), and why land68 has none
+**land5: right by its frozen bar.** 40 of 40 dry landings of 126x126 are EQUAL to Vulkan's picture; Vulkan was held 3.3 ms (median). land2 to land4 landed nothing: the job's length was not the buffer's (cured, diff b3), then a size whose passes neither load nor clear (they are drawn as clears now).
+**land68 says nothing:** each of its 560 passes had its source copied ahead (a 42x46 picture, 16 KiB), and none was drawn. Our landing looked for the copies before it waited for its turn, when they had not run; behind the wait they were there, and were taken for mapped. The way into shared images waits first. Found by reading; the cure is a846dece5ad5ac379's.
 
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
