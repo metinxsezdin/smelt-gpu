@@ -1,0 +1,13 @@
+q rgba8_storage_optimal 1
+q bgra8_storage_optimal none
+q any_storage_rows none
+run every_job_that_runs PASS
+h_2 least_sure PASS
+stream blocks_for_n n*(shared,kernel)+(n-1)*2 barrier blocks + tail
+stream kernel_word3 ceil(w/8)-1
+stream kernel_word4 ceil(h/8)-1
+stream kernel_word7 0x00701c00
+kick cdm_kicks_per_command_buffer 1
+entry written_picture one descriptor more, entry in the texture heap
+entry width_height_address_level as a sampled picture's
+entry other_bits none

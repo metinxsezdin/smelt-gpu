@@ -519,6 +519,7 @@ the phone folder /data/local/tmp/pvrfrag was deleted. Patch files: scratchpad `f
 
 ## The fences a kick is told to check: never used in any capture (2026-12-23, offline)
 Every IOCTL line of the logs under `$PVRSP` (307 files with a kick; `out/`-like folders, no build trees): 294 x 130.10, 320 x 137.4, 7 x 129.8, inputs whole.
+- **Seen used since** (vkrows, 2026-12-24, 23 kicks): a submit that waits at the pixel stages alone sets `hCheckFence3D` and leaves `hCheckFence` at -1 (12 of 12); one that waits at every stage sets both (11 of 11). GPU-TIME-NOTES, section 4.
 - `hCheckFence` and `hCheckFence3D` of 130.10 (+176, +180), the check fence of 137.4 and 129.8 (+72) and the export fence of both (+76): **-1 in all 621.**
 - That says nothing about whether they work. All 314 times two kicks follow each other in a log (274 a copy after a render, 40 a render after a copy), a `poll` between them had already seen the first
   one's fence signalled: our capture programs wait on the CPU, so the driver never had a kick to make wait. The two were on different timelines each time.
@@ -536,7 +537,7 @@ Source: TI `ti-img-rogue-driver` 26.1.6967606, `rgxta3d.c` = `services/server/de
 interface, not a hardware encoding.
 - **The field.** `hCheckFence` of 130.10 (`bridge.h`:265, byte +176 of the input), a file descriptor of a sync file, reaches the kick as `iCheckTAFence` (`rgxta3d.c`:3612). `hCheckFence3D` (:266, +180) is `iCheck3DFence`.
 - **What it does.** Not -1: `SyncCheckpointResolveFence` turns the descriptor into sync checkpoints (:3970-3984), which are added to what the TA command waits for (:4048-4053, :4676-4680) and go into
-  its firmware command (:5035). A kick with a TA has the 3D behind it, so the whole job waits. The 3D's own fence goes to the partial render's command instead when there is a TA (:4124-4135): we leave it at -1.
+  its firmware command (:5035). A kick with a TA has the 3D behind it, so the whole job waits. The 3D's own fence goes into a fence command in the 3D's queue, in front of the partial render and so of the 3D too (:5081-5096, :5165-5172; read again 2026-12-24, an earlier note here said less): the 3D waits, the TA does not. **Only with `bKickPR` 1:** without it a kick with a TA would drop that fence. Checkpoints of another process are put before the TA as well (:4830-4880). Not shown on the phone (GPU-TIME-NOTES 7).
 - **When the descriptor cannot be resolved** the kick returns that error (:3985-3990, :5633-5659) before anything is scheduled: nothing was sent.
 - **Not in the source we have:** `SyncCheckpointResolveFence` itself. So what it answers for a wrong number, for a closed one, and for a fence already signalled is not known from here. A closed number is the
   dangerous one: by then it can be another open file, even another fence. So no number is taken at all: `Fence::after` takes open `Fence`s of ours, asks the kernel for the state of each (SYNC_IOC_FILE_INFO), leaves out those
