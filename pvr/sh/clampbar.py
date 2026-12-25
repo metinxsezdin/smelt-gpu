@@ -18,7 +18,7 @@ FAILED if 3 does not hold. The first such pass is dumped as bad-N; it is read be
 SAYS NOTHING if only 1, 2 or 4 does not hold. The run is made again, not the bar.
 A hang, a reboot or a lost phone ends everything, as always.
 WHAT PASSED IS WORTH: 1,381 of the 135,490 fragment binds of the recording run1 (1.02 %%).
-WHAT IT CANNOT SAY: whether the bias is right where it changes no level: the recorded textures have one level or few. Nothing about turns, or about iOS's own images.
+WHAT IT CANNOT SAY: that the bias comes out of the right bytes, if it is 0 in every pass or changes no level: the log does not show it, the kept dumps do. Nothing about turns, or about iOS's own images.
 THE READER: %s  clampbar.py
 """
 
@@ -46,7 +46,7 @@ def read(run):
 
 
 def test(run):
-    L = open(run + '/log.txt', errors='replace').read().split('\n'); was = ID + " vendor's:own-compile"; ok = []; at = [i for i, l in enumerate(L) if was in l and 'draws with OUR program' in l]; num = lambda i: re.search(r'submit (\d+):', L[i])[1]; mine = {num(i) for i in at}; mid = num(at[len(at) // 2])
+    L = open(run + '/log.txt', errors='replace').read().split('\n'); was = ID + " vendor's:own-unseen"; ok = []; at = [i for i, l in enumerate(L) if was in l and 'draws with OUR program' in l]; num = lambda i: re.search(r'submit (\d+):', L[i])[1]; mine = {num(i) for i in at}; mid = num(at[len(at) // 2])
     def case(name, want, change, first='smelt-hybrid: ui: own: ' + ON + ', in shadow mode alone'):
         t = tempfile.mkdtemp(); X = [first] + [l.replace(was, ID + ' ours') for l in L]; Y = change(list(X)); open(t + '/log.txt', 'w').write('\n'.join(Y)); s = io.StringIO()
         if name != 'as if ours had drawn it' and Y == X: raise SystemExit('the case changes nothing: ' + name)
