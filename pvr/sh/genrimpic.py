@@ -140,7 +140,7 @@ WHAT THE PROGRAMS ARE: the vendor's compile of our own shader (caprims3 b_s and 
 THE STATE: iOS's two pipelines have 042e0f00 in item 1 of the state and the group 800041dc in their programs; ours have no such group and stand in 022e0f00. That word is the vendor's own for just these two programs (caprims3, there with a vertex program of
   ours); behind iOS's vertex program it is sent with them for the first time. What the one bit between the two words does is not decoded.
 FOUR SUBMITS OF OURS, in this order, each once, each in a process of its own (ui_replay --draws, which loads the noise of before.bgra):
-  1-live-recorded   a pass that iOS had (step4c, submit 569; it came out EQUAL on 2026-12-24 or before), its job AS IT WAS RECORDED, but only its last two draws, the rims.   REFERENCE if the fence came in time, it changed pixels and none
+  1-live-recorded   a pass that iOS had (step4c, submit 569; 2026-12-23, EQUAL), its job AS IT WAS RECORDED, but only its last two draws, the rims.   REFERENCE if the fence came in time, it changed pixels and none
                     outside of the two draws' own. How near the model is, is reported and decides nothing: the job is iOS's own, so there is no layout to doubt. If it changes NOTHING, the run ends, and the fault is not in the table.
   2-ours-recorded   the same pass and draws with our two programs.   GOES ON if the fence came in time, it changed something, and no pixel is more than 1 step from 1-live-recorded's.
   3-live            iOS's programs, the 16 draws of the table.       REFERENCE under the conditions of the first, and each of the 16 changes pixels; and, as a guard against another wrong layout, of the pixels
