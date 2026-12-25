@@ -282,7 +282,9 @@ mod tests {
                 unordered: false, beside: Beside { ta: &m.ta, ..Beside::default() } }).unwrap();
             maker.done(m.job.snap);
             // Behind the steps' times, of which one is called slot too.
-            let line = crate::uisession::said().split_once(';').unwrap().1.to_string();
+            let line = crate::uisession::said();
+            println!("LINE turn: steps us: buffers=0; Vulkan waited 0;{line}");
+            let line = line.split_once(';').unwrap().1.to_string();
             let of = |name: &str| line.split_once(name).and_then(|x| x.1.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or_else(|| panic!("{line}"));
             said += &format!(" pass {i} slot {} wrote {};", of(" slot="), of(" wrote-bytes="));
             (t, of(" slot="))

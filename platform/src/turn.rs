@@ -803,6 +803,8 @@ mod tests {
         let go = |s: &Fake| {
             seen.lock().unwrap().order.clear();
             let end = into(&c.maker(&k), &rec, &plan, &mut || make(), true, s, &CPU, false, &mut |_| Ok(()));
+            // As in the log, for who reads it.
+            println!("LINE turn: {}", steps().0);
             (end, std::mem::take(&mut seen.lock().unwrap().order))
         };
         let new = |last| Fake { drew: false, last, ..side(&seen) };
