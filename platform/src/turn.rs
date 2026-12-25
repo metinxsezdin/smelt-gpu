@@ -91,14 +91,16 @@ fn all_there(rec: &PassRecord, plan: &Plan) -> bool {
 }
 
 /// Whether every buffer of the pass is known to share no byte with a shared picture. A pass drawn into such a picture counts as writing no buffer, so iDroid's word at the commit, that the
-/// bytes are final, does not cover a buffer over the same pages. iDroid does not say yet which one that is, so none is known, and the ways that read a buffer early or in place are refused by
-/// this name: `buffer-maybe-picture`. The pass itself is made as ever.
+/// bytes are final, does not cover a buffer over the same pages. iDroid says of each buffer whether it is one (`RecBuffer::over_a_surface`, `$PVRSP/landing/diff-d`): only one that is surely
+/// none counts, not one of which it is not known. With any other the ways that read a buffer early or in place are refused by this name: `buffer-maybe-picture`. The pass itself is made as ever.
 pub fn apart(rec: &PassRecord, plan: &Plan) -> bool {
     let all = plan.buffers.iter().all(|id| rec.buffers.get(id).is_some_and(known_apart));
     if !all { crate::uisession::say("buffer-maybe-picture", 1) }
     all
 }
-#[cfg(not(test))]
+#[cfg(all(not(test), feature = "commit"))]
+fn known_apart(b: &reims_vgpu_vulkan::offload::RecBuffer) -> bool { b.over_a_surface() == Some(false) }
+#[cfg(all(not(test), not(feature = "commit")))]
 fn known_apart(_: &reims_vgpu_vulkan::offload::RecBuffer) -> bool { false }
 #[cfg(test)]
 thread_local!(static APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });

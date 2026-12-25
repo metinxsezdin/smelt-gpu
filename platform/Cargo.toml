@@ -43,7 +43,7 @@ planes = ["ui"]
 depth = ["ui"]
 # UI passes that sample an ASTC texture (MTLPixelFormatASTC_4x4_LDR, 204). Needs the iDroid change of `$PVRSP/hybrid/astc` in the tree above.
 astc = ["ui"]
-# Jobs made at the commit, before Vulkan comes to the turn (`SMELT_UI_EARLY=1`). Needs the iDroid change of `$PVRSP/landing/diff-c` in the tree above.
+# Jobs made at the commit, before Vulkan comes to the turn (`SMELT_UI_EARLY=1`). Needs the iDroid changes of `$PVRSP/landing/diff-c` and `diff-d` in the tree above.
 commit = ["turn"]
 # A pass's buffers read where iOS wrote them (`SMELT_UI_RINGS=1`). Needs the iDroid change of `$PVRSP/hybrid/rings` in the tree above.
 rings = ["commit"]
