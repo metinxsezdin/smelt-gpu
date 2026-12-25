@@ -78,7 +78,7 @@ impl Kept {
         let through = |i: usize, o: &Outside| !o.textures.contains_key(&i);
         let given = |i: usize, o: &Outside| !o.buffers.contains_key(&i);
         let moves = (0..ui.buffers.len()).any(|i| given(i, outside) != given(i, &self.outside) || given(i, outside) && was.buffers[i].len() != ui.buffers[i].len())
-            || (0..ui.textures.len()).any(|i| through(i, outside) != through(i, &self.outside) || through(i, outside) && (was.textures[i].bytes.len(), was.textures[i].levels) != (ui.textures[i].bytes.len(), ui.textures[i].levels));
+            || (0..ui.textures.len()).any(|i| through(i, outside) != through(i, &self.outside) || through(i, outside) && room(&was.textures[i]) != room(&ui.textures[i]));
         if moves {
             if !data { return Err(other("other lengths, and nothing to lay there")) }
             self.lay(ui, outside)?;
@@ -118,8 +118,14 @@ impl Kept {
             put(&mut self.job.snap, va, &*w, "clear values")?;
         }
         if data && !moves {
-            let of = ui.buffers.iter().zip(&self.job.buffers).enumerate().filter(|(i, _)| given(*i, outside)).map(|x| x.1).chain(ui.textures.iter().enumerate().filter(|(i, _)| !outside.textures.contains_key(i)).map(|(i, t)| (&t.bytes, &self.job.textures[i])));
-            for (bytes, &va) in of { fill(&mut self.job.snap, va, bytes)? }
+            let began = std::time::Instant::now();
+            for (i, (b, &va)) in ui.buffers.iter().zip(&self.job.buffers).enumerate() {
+                if given(i, outside) { fill(&mut self.job.snap, va, b)? }
+            }
+            for (i, t) in ui.textures.iter().enumerate() {
+                if through(i, outside) { fill(&mut self.job.snap, self.job.textures[i], &texels(t)?)? }
+            }
+            uipool::data(began);
         }
         self.elements = elements;
         self.job.textures = ui.textures.iter().enumerate().map(|(i, _)| outside.textures.get(&i).map_or(self.job.textures[i], |o| o.va)).collect();
@@ -156,6 +162,7 @@ impl Kept {
 
     /// Lays what of `ui` goes through the job as `build_beside` does, in place of what lay there.
     fn lay(&mut self, ui: &Ui, outside: &Outside) -> Result<(), String> {
+        let began = std::time::Instant::now();
         let mut mem = Memory { at: DATA_VA, bufs: Vec::new() };
         let buffers = mem.buffers(ui, outside)?;
         let mut textures = Vec::new();
@@ -165,10 +172,11 @@ impl Kept {
                 None if t.format == TWO_PLANES || t.format == ASTC => return Err(other("a texture of another kind")),
                 None => {
                     image(t, DATA_VA, None)?;
-                    if t.levels > 1 { mem.put(&uimips::place(&t.bytes, t.width, t.height, t.levels, texel_bytes(t.format).unwrap_or(0))?)? } else { mem.put(&t.bytes)? }
+                    mem.put(&texels(t)?)?
                 }
             });
         }
+        uipool::data(began);
         let there = |va: u64| (DATA_VA..DATA_END).contains(&va);
         let bufs = &mut self.job.snap.bufs;
         let (from, to) = (bufs.partition_point(|b| b.va < DATA_VA), bufs.partition_point(|b| b.va < DATA_END));
@@ -189,6 +197,12 @@ impl Kept {
     pub fn wrote(&self) -> usize { self.wrote.len() }
 }
 
+/// The room that a texture's texels take in the job, and the order they lie in: rows by their number of bytes alone, a chain by its sides and its format too (`uimips`). Two chains with as many bytes of rows
+/// may need another room.
+fn room(t: &Texture) -> (usize, u32, Option<(u32, u32, u32)>) {
+    (t.bytes.len(), t.levels, (t.levels > 1).then_some((t.width, t.height, t.format)))
+}
+
 /// `bytes` at `va`, as [`Memory::put`] laid them: over as many buffers as they need, and a word that they do not fill ends with zeros.
 fn fill(s: &mut Snapshot, va: u64, bytes: &[u8]) -> Result<(), String> {
     let mut done = 0;
@@ -198,7 +212,13 @@ fn fill(s: &mut Snapshot, va: u64, bytes: &[u8]) -> Result<(), String> {
         let words = b.words.get_mut(((at - b.va) / 4) as usize..).filter(|w| !w.is_empty()).ok_or_else(|| other("a buffer's place"))?;
         let n = (4 * words.len()).min(bytes.len() - done);
         let (whole, rest) = bytes[done..done + n].as_chunks::<4>();
-        words.iter_mut().zip(whole).for_each(|(w, c)| *w = u32::from_le_bytes(*c));
+        if cfg!(target_endian = "little") {
+            // A full-screen picture of a pass by copies is 5.4 MB, and one word after the other took twice as long as the making of the whole job (cpu1).
+            // SAFETY: as many words lie there, any four bytes are one in the machine's own order, and the two do not meet: one is borrowed for writing.
+            unsafe { std::ptr::copy_nonoverlapping(whole.as_ptr().cast::<u8>(), words.as_mut_ptr().cast::<u8>(), 4 * whole.len()) }
+        } else {
+            words.iter_mut().zip(whole).for_each(|(w, c)| *w = u32::from_le_bytes(*c));
+        }
         if !rest.is_empty() {
             let mut w = [0; 4];
             w[..rest.len()].copy_from_slice(rest);
@@ -351,6 +371,55 @@ pub(crate) mod tests {
         }
         println!("KEPT {n} patched jobs are the ones built anew, of {tried} made alike and {} of {} recorded pairs; not patched: {why:?}", pairs.1, pairs.0);
         assert!(n > 1000);
+    }
+
+    /// Textures of several levels that go through the job, as by copies: a kept job has them placed as one made anew has them, when other bytes come at the same length (cpu1, 2026-12-25: a patch laid the rows over
+    /// the placed texels, and the proof found it), and when a chain of other sides or another format has the same number of bytes, which lie in another order or need another room.
+    #[test]
+    fn a_patched_job_has_its_chains_placed() {
+        let Some((dir, base, pipes, passes)) = roomy() else { return println!("SKIP: no pm4 or grabs") };
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, crate::uipass::tests::region());
+        let mut dice = Dice(0x7a11_0f1e_1d2c_3b4a);
+        // Width, height, levels, format. The first two have as many bytes and another room; the third the room of the second in another order; the last two as many bytes in two formats.
+        let chains = [(20, 48, 2, 80u32), (30, 32, 2, 80), (32, 30, 2, 80), (64, 32, 2, 80), (32, 32, 2, 115)];
+        let bytes = |c: (u32, u32, u32, u32)| uimips::rows_bytes(c.0, c.1, c.2, texel_bytes(c.3).unwrap());
+        assert!(bytes(chains[0]) == bytes(chains[1]) && bytes(chains[1]) == bytes(chains[2]) && bytes(chains[3]) == bytes(chains[4]));
+        let room = |c: (u32, u32, u32, u32)| *uimips::offsets(c.0, c.1, c.2, texel_bytes(c.3).unwrap()).last().unwrap();
+        assert!(room(chains[0]) != room(chains[1]) && room(chains[1]) == room(chains[2]) && room(chains[3]) == room(chains[4]));
+        let (mut n, mut wrong) = (0, BTreeMap::<&str, usize>::new());
+        for (name, ui) in &passes {
+            let which: Vec<usize> = (0..ui.textures.len()).filter(|&i| ui.textures[i].levels == 1 && ui.textures[i].format == 80).collect();
+            if which.is_empty() || ui.draws.is_empty() { continue }
+            let mut with = |c: (u32, u32, u32, u32)| {
+                let mut u = ui.clone();
+                for &i in &which {
+                    let t = &mut u.textures[i];
+                    (t.width, t.height, t.levels, t.format) = c;
+                    t.bytes = Arc::new((0..bytes(c)).map(|_| dice.of(256) as u8).collect());
+                }
+                u
+            };
+            let o = |u: &Ui| outside(u, 0x80_4000_0000);
+            let first = with(chains[0]);
+            let Ok(mut k) = build_beside(&base, &pipes, &first, None, &o(&first)).and_then(|j| Kept::new(j, &pipes, &first, &o(&first))) else { continue };
+            for (what, c) in [("other bytes", chains[0]), ("another room", chains[1]), ("another order", chains[2]), ("other lengths", chains[3]), ("another format", chains[4]), ("and other bytes", chains[4]), ("back", chains[0])] {
+                let u = with(c);
+                let f = build_beside(&base, &pipes, &u, None, &o(&u)).unwrap_or_else(|e| panic!("{name}, {what}: {e}"));
+                if let Err(e) = k.patch(&pipes, &u, &o(&u), true) { panic!("{name}, {what}: {e}") }
+                let j = &k.job;
+                if j.snap.bufs != f.snap.bufs || j.snap.parts != f.snap.parts || (&j.ours, &j.buffers, &j.textures) != (&f.ours, &f.buffers, &f.textures) || j.pass != f.pass || j.built != f.built {
+                    *wrong.entry(what).or_default() += 1;
+                    k = Kept::new(f, &pipes, &u, &o(&u)).unwrap();
+                    continue;
+                }
+                let to = o(&u).target(&u);
+                let (desc, x) = kicker.on(to, target_format(u.format).unwrap()).finish_as(to, &j.snap, u.load).map_err(|e| format!("{e:?}")).unwrap();
+                check_beside(&base, &x, j, &u, &pipes, &desc, &crate::pvrexec::reserved(&desc), &o(&u)).unwrap_or_else(|e| panic!("{name}, {what}: {e}"));
+                n += 1;
+            }
+        }
+        println!("KEPT {n} patched jobs with chains are the ones built anew; not: {wrong:?}");
+        assert!(wrong.is_empty() && n > 200, "{n}, {wrong:?}");
     }
 
     /// `SMELT_BENCH=seconds`: a patch, with and without the bytes of the pass's buffers, against making and checking the same pass anew. A release build says something.

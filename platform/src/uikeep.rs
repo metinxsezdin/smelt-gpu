@@ -103,6 +103,7 @@ impl Shelf {
         let Some(i) = self.items.iter().position(|t| t.shape == shape && t.asked == *asked && t.lent.is_none()) else { return Ok(None) };
         self.now += 1;
         let t = &mut self.items[i];
+        uipool::data_us();
         if let Err(why) = t.kept.patch(pipes, ui, outside, true).and_then(|()| t.kept.apart(&t.desc, &taken(&t.desc))) {
             // Half of it may be written: it is of no more use.
             self.items.swap_remove(i);
@@ -111,6 +112,7 @@ impl Shelf {
         }
         // Said by itself: a proof makes the same job anew right after, so its line has both times for one pass at one moment.
         crate::uisession::lap("patched");
+        crate::uisession::say("patched-data-us", uipool::data_us());
         t.patches += 1;
         t.used = self.now;
         if t.patches <= PROOFS || t.patches.is_power_of_two() {

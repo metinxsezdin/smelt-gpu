@@ -1550,8 +1550,10 @@ mod maker {
                 Ok(job)
             };
             self.stamp = pipes.programs.stamp;
+            crate::uipool::data_us();
             let mut job = build()?;
             lap("build");
+            say("build-data-us", crate::uipool::data_us());
             if crate::uipool::due() {
                 let other = crate::uipool::copied(build)?;
                 if !crate::uipool::holds(&job.snap, &other.snap) {
