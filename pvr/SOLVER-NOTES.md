@@ -1098,6 +1098,8 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
 - *What let it through:* the second reader of the jobs looked for constants, blocks and programs, not for vertices, and rimpic's first submit had no iOS picture beside it. Now a reader takes the coordinates out of the finished job and gives them to the
   model, and iOS's program goes first.
 - *Next:* rimpic3. Its first pair is a pass that iOS had (step4c, submit 569, EQUAL), the job as it was recorded.
+- *A fault found on the way, in `multi::read`:* it finds where a push block begins by what fits in front of the literals. With our corner rim as a pass's first draw the block's second part (39 words from +0x60) ends just where the numbers' literal begins, so
+  a start 0xa0 before the memory fitted as well, and was taken. Such a pass was refused, never drawn wrongly. A push block must lie in memory now. ui_replay has the same reader: older ones refuse such a job.
 
 ## 2026-12-25: capaddr read: loads from an address that lies in shared registers; edr_scale's program
 - *The control is right, word for word.* Asked and answered by the frozen bar: (1) all nine forms of edr_scale get their four numbers and two addresses in one block of eight registers, and no program runs once a draw; of the 14 small shaders b_N only b_0 and
