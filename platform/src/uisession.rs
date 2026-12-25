@@ -2375,17 +2375,39 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every recorded pass that reads levels, with these held by the session: the entry names them there, they are the bytes a job of its own has, and they
-    /// are written once for all jobs of a slot.
+    /// A session's kicker that a failed test leaves as it is: to take a broken session down can panic again, which would end the whole process and with it the other tests' results.
+    struct Whole(std::mem::ManuallyDrop<ReplayKicker>);
+    impl Whole {
+        fn new(k: ReplayKicker) -> Whole { Whole(std::mem::ManuallyDrop::new(k)) }
+    }
+    impl std::ops::Deref for Whole {
+        type Target = ReplayKicker;
+        fn deref(&self) -> &ReplayKicker { &self.0 }
+    }
+    impl Drop for Whole {
+        fn drop(&mut self) {
+            // SAFETY: dropped here alone, once.
+            if !std::thread::panicking() { unsafe { std::mem::ManuallyDrop::drop(&mut self.0) } }
+        }
+    }
+
+    /// Passes that read levels, with these held by the session: the entry names them there, they are the bytes `uimips` places, and they are written once for all jobs of a slot. None of
+    /// the recorded passes has a texture with levels, so each that samples a BGRA8 picture gets a chain of iOS's size in its place, in which every texel is another.
     #[test]
     fn levels_are_written_once() {
         use crate::uipass::{Outside, Span};
         let Some((dir, base, pipes, passes)) = crate::uipass::tests::recorded() else { return println!("SKIP: no pm4 or grabs") };
         let (k, w) = kicker(&dir, &base);
+        let k = Whole::new(k);
         let mut maker = maker::TestMaker::new(&base);
         k.exec.ui_rest(maker.rest.clone());
         let (mut n, mut bytes) = (0u64, 0);
+        let (cw, ch, cl) = (68, 72, 4);
+        let chain = Arc::new((1..=crate::uimips::rows_bytes(cw, ch, cl, 4) as u32 / 4).flat_map(u32::to_le_bytes).collect::<Vec<u8>>());
         for (name, ui) in &passes {
+            let mut ui = ui.clone();
+            for t in ui.textures.iter_mut().filter(|t| t.format as u64 == crate::uipass::BGRA8) { (t.width, t.height, t.levels, t.bytes) = (cw, ch, cl, chain.clone()) }
+            let ui = &ui;
             let mut at = 0x80_4000_0000;
             let (mut outside, mut texels) = (Outside::default(), Vec::new());
             for (i, t) in ui.textures.iter().enumerate().filter(|x| x.1.levels > 1) {
@@ -2417,6 +2439,7 @@ pub(crate) mod tests {
             w.fences.clear();
         }
         println!("SESSION {n} textures with levels, {bytes} bytes, held");
+        assert!(n > 0, "no pass samples a BGRA8 picture: nothing was checked");
         drop(k);
         w.lock().unwrap().clear();
     }
@@ -2602,6 +2625,7 @@ pub(crate) mod tests {
         use crate::uipass::Reload;
         let Some((dir, base, pipes, passes)) = crate::uipass::tests::recorded() else { return println!("SKIP: no pm4 or grabs") };
         let (k, w) = kicker(&dir, &base);
+        let k = Whole::new(k);
         let mut maker = maker::TestMaker::new(&base);
         k.exec.ui_rest(maker.rest.clone());
         let reload = Reload([((80, 0), vec![1; 19]), ((80, 2), vec![2; 18])].into());
