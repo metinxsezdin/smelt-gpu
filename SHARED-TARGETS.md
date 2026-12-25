@@ -676,6 +676,11 @@ the memory's own length. Its copy into the texture goes by `bytes_per_row` alrea
 **Expected, before any run:** a landing of 126x126 with its own rows is equal in every pixel, and its 3D ends some 200 us earlier at 396 MHz than with full rows. **It is not worth it if** the difference is under 60 us in a row of landings, for the slots then cost more care than they save.
 **Order:** first land5 (full rows) must be right. Then the same 126x126 with own rows, dry, as a run of its own. Then the sizes of the chains.
 
+**land5 was right** (2026-12-25): 40 of 40 landings of 126x126 EQUAL, with full rows.
+
+**A source copied ahead in the turn is looked for after the wait.** land68 (68x72, `SMELT_SHARED_FRESH=1`) landed nothing: 560 times "0 bytes of a 42x46 texture". `uishared::land` had asked before the wait which sources can be mapped, and such a copy
+is ready only with the turn; afterwards its texels were left out as mapped. The turns into iOS's images always waited first. What refuses a pass by its sources is asked when the turn is, in `wanted_landing`, so nothing is found out later than before.
+
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).
