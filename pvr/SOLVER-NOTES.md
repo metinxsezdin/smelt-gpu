@@ -1069,6 +1069,7 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
 - *Packed anew:* 34 and 39 words a draw, 4 and 13 numbers. The reader refused a first form, rightly: the scale at 150 is handed on whole to the next group, so it cannot be half of a register.
 
 ## 2026-12-25: rimpic drew nothing: our rims stood in the state of a discard. They are NOT shown to be right
+**(The reason named here is withdrawn: see the next section but one. The counts stand, the conclusion does not.)**
 - *What ran:* one submit, a box's rims with our program, iOS off. The fence came in time, no hang, and the picture is the one before, byte for byte. The model changes 4,505 pixels there. iOS's program was to come second and was not sent.
 - *What was read, no new run:* item 1 of the pipelines' state in the phone's cache. 693 have 022e0f00, 115 have 042e0f00, 14 have 002e0f00. Just the 115 programs with bit 26 have the group 800041dc, once each, none of the other 707. The 115 are
   30 different pipelines: 17 of them are all those that our compiler refuses for their discard, iOS's four rims among them; the other 13 it refuses for something that comes earlier, so whether they have one was not looked at. Of the 23
@@ -1083,3 +1084,26 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
   check of a finished job refuses what rimpic had. A pass that goes back to the vendor's program gets the vendor's state back.
 - *Next:* rimpic2, iOS's program first. Until it has passed SMELT_UI_OWN_RIMS stays off, and nothing here says that our rims are right.
 - *luma_boost has no discard:* no such call in its function, no 800041dc in its live program, 022e0f00 in its state, in all 10 of its pipelines in the cache. The same for edr_scale's 10.
+
+## 2026-12-25: luma_boost is iOS's, bit for bit (lumapic)
+- 16 draws over noise with three curves: 0 of 1,357,200 pixels differ from iOS's own program, alpha among them. So `lumafrag.rs`, with h(c a) made by the CPU, alpha handed on by a group that is not decoded, and the R8 curve in rows, is iOS's
+  function there. The model was at most 4 steps off (96.96 % exact). Next: beside iOS, by the frozen bar of `pvr/sh/lumabar.py`.
+
+## 2026-12-25: rimpic and rimpic2 drew nothing because of their quads
+- rimpic2 sent iOS's own program first, and it drew nothing either. **The cause is the job maker:** each quad covered the whole 780x1740 target, but its corners had the coordinates of its own cell of 372x200. In the first cell lay 88 by 11 units of a shape of
+  162 by 162, a piece of its left side where the light gives no rim. Read out of the job's memory all 16 draws have it, and with those coordinates the model says 0 pixels for the first draw (4,505 as it was meant) and 26,713 for all (81,535).
+- iOS's recorded rims: quads in pixels, the coordinates at the quad's own corners, half a unit a pixel; each rim is four quads, 80d4bb the corners and b20a27 what lies between them.
+- lumapic came from the same maker; luma_boost has no coordinates, so it was not touched.
+- *So no picture says anything about item 1 of the state.* What stays: the count (bit 26 and the group 800041dc go together in 822 pipelines), and that the vendor's own compile of our two programs has 022e0f00. Ours keep that word for the second reason.
+- *What let it through:* the second reader of the jobs looked for constants, blocks and programs, not for vertices, and rimpic's first submit had no iOS picture beside it. Now a reader takes the coordinates out of the finished job and gives them to the
+  model, and iOS's program goes first.
+- *Next:* rimpic3. Its first pair is a pass that iOS had (step4c, submit 569, EQUAL), the job as it was recorded.
+
+## 2026-12-25: capaddr read: loads from an address that lies in shared registers; edr_scale's program
+- *The control is right, word for word.* Asked and answered by the frozen bar: (1) all nine forms of edr_scale get their four numbers and two addresses in one block of eight registers, and no program runs once a draw; of the 14 small shaders b_N only b_0 and
+  b_1 have none. (2) Where the address's register stands: **by the frozen reader not decoded,** it finds no bit.
+- *A second look, after the captures were seen:* b_0 has one group more than the others, behind the load, and the reader counts groups from the end. Without b_0 the same function finds just five bits and no other: **in a load (four words, the first ending in
+  4e) bits 11 to 15 of word 1 are bits 1 to 5 of the address's register.** 14 captures with 12 registers from 0 to 38, all even, b_0 among them, and the 54 loads of e_, f_, g_, whose blocks differ in order alone.
+- *Not decoded:* the group that takes the noise's amount (15203390 819008xx: one bit, seen with registers 2 and 6), and the 64-bit sums that make the place.
+- `edrfrag.rs`: capaddr `e_k`, 147 words, with the two scales and the noise's pair in other registers; the amount, the least alpha and both addresses stay where they were captured. Block: 8 words from register 2. By the readers the values that go into either
+  table and the end have iOS's roundings; the look-ups are whole numbers, which they do not see. SMELT_UI_OWN_EDR, off by default. **No picture yet.**

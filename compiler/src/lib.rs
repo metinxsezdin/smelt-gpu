@@ -14,6 +14,7 @@ pub mod passes;
 pub mod blurfrag;
 pub mod lumafrag;
 pub mod rimfrag;
+pub mod edrfrag;
 pub mod captured;
 pub mod dither;
 pub mod pathfrag;
