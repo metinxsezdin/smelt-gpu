@@ -1993,6 +1993,14 @@ pub(crate) mod tests {
                 for (b, i) in at { t.bufs[b].words[i + 1] ^= 1 }
                 assert!(right(&t).is_err(), "{name}: another number passes");
             }
+            // The rims alone, a corner's first: its words end where the numbers' literal begins, and the stream must read back all the same.
+            let mut two = ui.clone();
+            two.draws.retain(|d| both.contains(&d.pipe));
+            two.draws.sort_by_key(|d| ui.pipes[d.pipe].told.as_deref() != Some(&*format!("{} ours", RIMS[1].0)));
+            let job = build(&p.base, &pipes, &two, Some(&reload)).unwrap();
+            let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+            let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+            pass_check(&p.base, &s, &job, &two, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap_or_else(|e| panic!("{name}: the rims alone: {e}"));
             jobs += 1;
             println!("RIMS {name}: {mine} draws of ours, the job right");
         }

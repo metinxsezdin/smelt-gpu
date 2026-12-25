@@ -885,7 +885,8 @@ pub fn read_any(r: Rd, stream: u64) -> Result<Recorded, String> {
             let split = (1..=own.len()).find_map(|i| {
                 let next = own.get(i).map_or(st, |x| x.0);
                 let base = next - 0x100;
-                (base % 16 == 0 && base <= own[0].0 && own[i - 1].0 < next && fits(next, &own[i..])).then_some((i, base))
+                // A push block lies in memory. One of ours whose second part ends just where a literal begins fits a start before the constants as well (our corner rim as a pass's first draw).
+                (base % 16 == 0 && base <= own[0].0 && own[i - 1].0 < next && fits(next, &own[i..]) && r(base, 64).is_some()).then_some((i, base))
             });
             // Else a literal or the state moved to the next 2 KiB, and only a program that reads the first push word tells the start. Without the
             // fragment program's sources too: a first draw can reuse the data block of the last pass, which names that pass's constants.
