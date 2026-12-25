@@ -78,11 +78,19 @@ impl<'a> Held<'a> {
 /// `SMELT_UI_EARLY=1` (off by default; `2`: `ways`): a job into iOS's own image is made when its command buffer was committed, not when Vulkan has come to the turn, so Vulkan does not wait for the making.
 /// SHARED-TARGETS.md, "The making off the one thread, and at the commit".
 #[cfg(not(test))]
-pub fn early() -> bool { crate::ways::EARLY.on() }
+fn early_wanted() -> bool { crate::ways::EARLY.on() }
 #[cfg(test)]
-thread_local!(static EARLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+thread_local!(pub(crate) static EARLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 #[cfg(test)]
-pub fn early() -> bool { EARLY.get() }
+fn early_wanted() -> bool { EARLY.get() }
+
+// This thread's jobs are not made at the commit any more ([`no_more_early`]).
+thread_local!(static EARLY_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+/// For the rest of the process, whose jobs into iOS's images are all this thread's: a picture that was made ahead was another than one read in place, and nobody knows which of the two read wrong bytes.
+pub fn no_more_early() { EARLY_OFF.set(true) }
+/// How many jobs were not made at the commit for it.
+#[cfg(test)]
+pub(crate) static EARLY_STOPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Whether everything the making looks at is there before Vulkan comes: every picture lies in shared memory. A copy that the turn brings is known only then, where it lies as well as what it holds.
 fn all_there(rec: &PassRecord, plan: &Plan) -> bool {
@@ -102,7 +110,7 @@ fn known_apart(b: &reims_vgpu_vulkan::offload::RecBuffer) -> bool { b.over_a_sur
 #[cfg(all(not(test), not(feature = "commit")))]
 fn known_apart(_: &reims_vgpu_vulkan::offload::RecBuffer) -> bool { false }
 #[cfg(test)]
-thread_local!(static APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+thread_local!(pub(crate) static APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 #[cfg(test)]
 fn known_apart(_: &reims_vgpu_vulkan::offload::RecBuffer) -> bool { APART.get() }
 
@@ -355,25 +363,27 @@ impl Drop for Ends<'_> {
     }
 }
 
-/// [`uishared::into`] in iDroid's turn, after the pass or in Vulkan's stead. `make`'s textures need no texels ([`textures`]); it writes the log
+/// [`uishared::into_against`] in iDroid's turn, after the pass or in Vulkan's stead. `make`'s textures need no texels ([`textures`]); it writes the log
 /// and may refuse, too, as may `submit`.
 #[allow(clippy::too_many_arguments)]
-pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, equal: bool, side: &dyn Side, cpu: &dyn Cpu, dry: bool,
-    submit: &mut dyn FnMut(&Prepared) -> Result<(), No>) -> End {
+pub fn into_against(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, equal: bool, side: &dyn Side, cpu: &dyn Cpu, dry: bool,
+    submit: &mut dyn FnMut(&Prepared) -> Result<(), No>, copies: Option<uishared::Copies<'_>>) -> End {
     begin();
     let mut ends = Ends(Some(side));
     let what = if side.vulkan_drew() { Use::Over } else { Use::Instead };
     let ahead = std::cell::Cell::new(false);
     let made = wanted(rec, plan, what, false).and_then(|()| {
         // Not beside a picture Vulkan drew: there is no commit to wait for any more.
-        if early() && what == Use::Instead {
+        if early_wanted() && what == Use::Instead {
             // Why not, if not, by name.
-            let not = if !all_there(rec, plan) { Some("early-pictures") } else if !apart(rec, plan) { Some("early-maybe-picture") } else {
+            let not = if EARLY_OFF.get() { Some("early-off") } else if !all_there(rec, plan) { Some("early-pictures") } else if !apart(rec, plan) { Some("early-maybe-picture") } else {
                 let word = side.committed(COMES);
                 lap("committed");
                 match word { Some(true) => None, Some(false) => Some("early-not-final"), None => Some("early-no-word") }
             };
             if let Some(why) = not { crate::uisession::say(why, 1) }
+            #[cfg(test)]
+            if not == Some("early-off") { EARLY_STOPS.fetch_add(1, Ordering::Relaxed); }
             ahead.set(not.is_none());
         }
         if ahead.get() {
@@ -392,12 +402,20 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
     // From here on `uishared` ends it.
     ends.0 = None;
     let held = Held::new(side, !ahead.get());
-    let end = uishared::into(m, rec, plan, &ui, equal, Some(&held), cpu, dry, submit);
+    let end = uishared::into_against(m, rec, plan, &ui, equal, Some(&held), cpu, dry, submit, copies);
     lap(if lapped("ends") { "tidy" } else { "ends" });
     match end {
-        End::Drawn | End::Dry(..) if held.late.load(Ordering::Relaxed) => End::Over("our job ended after Vulkan had gone on: iOS's image may hold both".into()),
+        End::Drawn | End::Dry(..) | End::Against(..) if held.late.load(Ordering::Relaxed) => End::Over("our job ended after Vulkan had gone on: iOS's image may hold both".into()),
+        End::Against(d, loaded, bytes) => End::Against(d, loaded, uishared::Bytes { ahead: ahead.get(), ..bytes }),
         end => end,
     }
+}
+
+/// [`into_against`] without copies.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, equal: bool, side: &dyn Side, cpu: &dyn Cpu, dry: bool, submit: &mut dyn FnMut(&Prepared) -> Result<(), No>) -> End {
+    into_against(m, rec, plan, make, equal, side, cpu, dry, submit, None)
 }
 
 /// The turn of a landing: Vulkan is waited for when the pass is first ready for it, not before the buffer is filled.
