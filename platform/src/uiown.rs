@@ -2254,6 +2254,18 @@ pub(crate) mod tests {
             let (x, b) = (ui.draws[i].clone(), |slot: u32| ui.draws[i].buffers[&(Stage::Fragment, slot)]);
             let half = |slot: u32, at: usize| f32::from_bits(smelt_cmd::draws::half_to_f32(u16::from_le_bytes(*ui.buffers[b(slot).buffer][b(slot).offset as usize + at..].first_chunk().unwrap())));
             println!("EDR {name}: draw {i} of {}, scales {} {}, noise {}, scissor {:?}", ui.draws.len(), half(1, 0), half(1, 2), half(5, 0), x.scissor);
+            // For the picture package (`pvr/sh/genedrpic.py`): iOS's numbers, tables and noise, the texels out of the recorded job's memory (here they are made up).
+            if let Ok(to) = std::env::var("EDR_OUT") {
+                let was = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
+                let at = ui.pipes[k].push.fields.iter().find(|f| f.kind == Kind::Texture { slot: 9 }).unwrap().offset as usize / 4;
+                let e = rd(&p.s, IMAGES + 0x20 * was.draws[i].push.as_ref().unwrap()[at] as u64, 8).unwrap();
+                let noise: Vec<u8> = rd(&p.s, e[2] as u64 | ((e[3] & 0xff) as u64) << 32, 1024).unwrap().iter().flat_map(|w| w.to_le_bytes()).collect();
+                let tables = &ui.buffers[b(7).buffer][b(7).offset as usize..][..131072];
+                let file = |what: &str| PathBuf::from(&to).join(format!("{}-{what}", name.split('/').next().unwrap()));
+                std::fs::write(file("noise.bgra"), noise).unwrap();
+                std::fs::write(file("tables.bin"), tables).unwrap();
+                std::fs::write(file("numbers.txt"), format!("{} {} {}\nentry {e:08x?}\n", half(1, 0), half(1, 2), half(5, 0))).unwrap();
+            }
             // Another format of the noise; tables that end too early.
             let t = x.textures[&(Stage::Fragment, 9)];
             let mut u = ui.clone();
