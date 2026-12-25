@@ -3,6 +3,11 @@
 usage: gencaprims.py OUTDIR    writes the package (RIMS_TESTS: the output of `tests`)       gencaprims.py tests    the reader's tests       gencaprims.py read OUTDIR    the bar of pred.txt
  b_v, b_k   b20a27 for draws whose constants are as in every recorded draw (w1 = w2 = 1, c1 = c2 = 0, light (0, -1), inset 0, flag 0, no round normal, limits (> 0, 0)), without the discard
  c_v, c_k   80d4bb likewise     v: every step rounded as iOS's module is written; k: only the roundings that iOS's live program has, each through packHalf2x16 and back
+ gencaprims.py second OUTDIR   caprims2, written after caprims was read: in b_all all but the overlay's strength was iOS's b20a27, in b_k the strength but for how the width 1 was written. So there both, and
+                            _if, _two  the branch on the limit kept, with iOS's one way or both (without it the vendor joins the last two steps into one), roundings of k, the matrix of v
+                            _pre       no branch, the last steps `precise`      the corner's normal chosen between finished vectors, in c_alt by two `?` of numbers
+       gencaprims.py third OUTDIR   caprims3, after caprims2: its forms were iOS's but for one rounding, that of rims 1 and 2 in front of the sum with 3 and 4. _m: the last product of these two marked NoContraction;
+                            _s: the two sums marked      both from _if
  b_all      b20a27 whole: every constant read, the discard too     rim: its first rim alone     press: r / max(c + 1 - c r, .0001) for four halves c     pick: comparisons that choose 0 or 1
 The byte offsets are iOS's: such a program can read iOS's own buffer 1."""
 import collections, hashlib, inspect, math, os, pickle, random, struct, sys, types   # inspect first: the tools folder has a dis.py
@@ -45,7 +50,8 @@ void main() {
 %s}
 '''
 # H: a rounding that iOS's live program has; G: one that its module has and the live program leaves out
-STYLE = {'v': '#define H(x) float(float16_t(x))\n#define H4(x) vec4(f16vec4(x))\n#define G(x) float(float16_t(x))\n#define G3(x) vec3(f16vec3(x))\n#define G4(x) vec4(f16vec4(x))', 'k': '#define H(x) p1(x)\n#define H4(x) p4(x)\n#define G(x) (x)\n#define G3(x) (x)\n#define G4(x) (x)'}
+STYLE = {'v': '#define H(x) float(float16_t(x))\n#define H4(x) vec4(f16vec4(x))\n#define G(x) float(float16_t(x))\n#define G3(x) vec3(f16vec3(x))\n#define G4(x) vec4(f16vec4(x))', 'k': '#define H(x) p1(x)\n#define H4(x) p4(x)\n#define G(x) (x)\n#define G3(x) (x)\n#define G4(x) (x)',
+         'n': '#define H(x) p1(x)\n#define H4(x) vec4(f16vec4(x))\n#define G(x) (x)\n#define G3(x) (x)\n#define G4(x) (x)'}
 PIC = '  vec4 d = subpassLoad(c0);\n  vec4 e = vec4(G3(d.rgb * float(u.s.y)), d.a);\n'
 SIGNS = '  float sx = uv.x >= 0.0 ? 1.0 : -1.0, sy = uv.y >= 0.0 ? 1.0 : -1.0;\n'
 BOX = '  float qx = H(abs(uv.x) - u.f0.x), qy = H(abs(uv.y) - u.f0.y), out_ = max(qx, qy);\n' + SIGNS + '  vec2 n = (qx > qy ? vec2(1.0, 0.0) : vec2(0.0, 1.0)) * vec2(sx, sy);\n'
@@ -108,10 +114,54 @@ def shaders():
     return L
 
 
+def shaders2():
+    L = []; one = 'if (u.lim.x > 0.0) {\n    vec3 y = p.rgb / max(p.a, TINY);\n    y = clamp(y, -0.75, float(u.lim.x));\n    p.rgb = y * p.a;\n  }\n'; strength = '  float s = (r3 + r1) * float(u.a.a) + (r4 + r2) * float(u.b.a);\n'
+    # the width 1 out of its register: written as 1.0 the vendor multiplies (1 - x) r out (caprims b_k)
+    wide = lambda n, w, a, sign: soft(n, None, a, sign).replace('(1.0 - X)', '(float(%s) - X)' % w)
+    rims = FEW + EDGE + wide(1, 'u.h0.x', 'u.h0.y', '') + wide(2, 'u.h4.y', 'u.h4.z', '-') + hard(3, 'u.h12.x', 'u.h12.y', '') + hard(4, 'u.h12.w', 'u.h16.x', '-') + press(3, 'u.h12.z') + press(4, 'u.h16.y')
+    a, b = '  n = G(v.x + v.y) > 0.0 ? v : q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);\n', '  vec2 side = q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);\n  n = mix(side, v, bvec2(G(v.x + v.y) > 0.0));\n'; assert CORNER.count(a) == 1; whole = paint(True); only = paint(False); i = only.index('  {\n    vec3 y ='); j = only.index('  float g_ =')
+    way = {'if': ('n', strength + only[:i] + '  ' + one + only[j:]), 'two': ('n', strength + whole), 'pre': ('n', strength + (only[:i] + '  precise vec3 ov = clamp(p.rgb / max(p.a, TINY), -0.75, float(u.lim.x)) * p.a;\n  precise float g_ = 1.0 - p.a;\n  precise vec3 f = g_ * e.rgb + ov;\n  precise float fa = g_ * e.a + p.a;\n  o = vec4(vec3(f16vec3(float(u.s.x) * f)), clamp(fa, 0.0, 1.0));\n')), 'alt': ('n', strength + whole)}
+    alt = b[:b.index('  n = mix')] + '  bool k_ = v.x + v.y > 0.0;\n  n = vec2(k_ ? v.x : side.x, k_ ? v.y : side.y);\n'
+    for n, box in (('b', BOX), ('c', CORNER.replace(a, b))):
+        for w, (st, end) in way.items():
+            if w == 'alt':
+                if n == 'b': continue
+                box = CORNER.replace(a, alt)
+            L.append(dict(name='%s_%s' % (n, w), masks='f00', frag=HEAD % (STYLE[st], PIC + box + UNIT + rims + end), vert3=cc.VERT, why={'b': 'b20a27', 'c': '80d4bb'}[n]))
+    return L
+
+
+def shaders3():
+    L = []; a = '  float s = (r3 + r1) * float(u.a.a) + (r4 + r2) * float(u.b.a);\n'
+    for x in shaders2():
+        if x['name'][2:] == 'if': assert x['frag'].count(a) == 1; f = x['frag'].replace(a, '  float sa = r3 + r1, sb = r4 + r2;\n  float s = sa * float(u.a.a) + sb * float(u.b.a);\n'); L += [dict(x, name=x['name'][:2] + e, frag=f, marks=k) for e, k in (('m', ('r1', 'r2')), ('s', ('sa', 'sb')))]
+    return L
+
+
+def mark_these(b, names):
+    """the module with NoContraction on the products or sums that are stored first into these variables, and nowhere else"""
+    w = list(struct.unpack('<%dI' % (len(b) // 4), b)); i = 5; I = []
+    while i < len(w): n = w[i] >> 16; I.append(w[i:i + n]); i += n
+    op = lambda x: x[0] & 0xffff; name = lambda x: struct.pack('<%dI' % (len(x) - 2), *x[2:]).split(b'\0')[0].decode(); var = {name(x): x[1] for x in I if op(x) == 5}; ids = []
+    made = {x[2]: op(x) for x in I if op(x) in (129, 131, 133, 136, 12, 61)}                     # FAdd, FSub, FMul, FDiv, a function of GLSL, a load
+    for n in names:
+        v = next(x[2] for x in I if op(x) == 62 and x[1] == var[n])
+        if made.get(v) not in (129, 133): raise SystemExit('%s is neither a sum nor a product: %s' % (n, made.get(v)))
+        ids.append(v)
+    if any(op(x) == 71 and x[2] == 42 for x in I): raise SystemExit('marks are there already')
+    at = next(k for k, x in enumerate(I) if 19 <= op(x) <= 39 or op(x) in (41, 42, 43, 44)); I[at:at] = [[3 << 16 | 71, v, 42] for v in ids]
+    return struct.pack('<%dI' % (5 + sum(map(len, I))), *w[:5], *(y for x in I for y in x))
+
+
 # ---- the reader: symrun with what the two live programs need besides. Readings from these two, unless said otherwise; the two hold together only if all of them are so (test 1)
 _dec = m.dec
 def dec(g):
     """a value goes to the next group AND an operand is handed on beside it (bit 54 clear, one of bits 5, 8, 18 set); a sum with a test for > 0 (operation bits 13, 49, with 45), as the move has it"""
+    # bit 64 is the 128 of a shared register in operand A: nine groups of caprims2, registers 128 and 130, where the block has the number; it stands in no other capture of ours [reading; fdec takes it for a wait]
+    if len(g) == 3 and g[2] & 1:
+        d = dec((g[0], g[1], g[2] & ~1))
+        if d.get('A', ' ')[0] != 'S': raise m.No('bit 64 without a shared register in A')
+        d['A'] = ('S', d['A'][1] + 128, *d['A'][2:]); return d
     try: return _dec(g)
     except m.No as e: why = e
     w = list(g)
@@ -128,11 +178,21 @@ def dec(g):
 
 PATCH = [('{1: 0, 2: 1, 4: 2, 8: 4, 16: 8}', '{1: 0, 2: 1, 4: 2, 8: 4, 12: 6, 16: 8}'),                                     # a load of three numbers: 80d4bb's f8, f9, f10
          ("d.get('test') and op != 'mov'", "d.get('test') and op not in ('mov', 'add')"),
-         ("        if op == 'cmp':\n", "        if op == 'cmp' and 'ifp' in d: raise No('a compare under a condition')\n        if op == 'cmp':\n"),
+         # behind caprims, after its captures were seen: a compare under a condition leaves the old answer where the condition does not hold (`a && b`, `a || b`: learn9's p9_*); a product of two pairs sums both products
+         ("        if op == 'cmp':\n", "        if op == 'cmp' and 'ifp' in d: before = pred\n        if op == 'cmp':\n"),
+         ("(('cmp', q, a, c), True)\n", "(('cmp', q, a, c), True)\n            if 'ifp' in d: pred = (('both', before[0], d['ifp'] == before[1], *pred, *before), True)\n"),
+         ("    def ite(p, a, b): return a if", "    def ite(p, a, b):\n        if p[0] == 'both':                                      # (.., the condition, how it must be, then this compare, else the old one)\n            new, old = (ite(p[3], *((a, b) if p[4] else (b, a))), ite(p[5], *((a, b) if p[6] else (b, a)))); return ite(p[1], *((new, old) if p[2] else (old, new)))\n        return a if"),
+         ("                    elif op == 'add' and pair(a) and not pair(c):", "                    elif op == 'mul' and pair(a) and pair(b): x = terms(half, [(a[0], b[0]), (a[1], b[1])])\n                    elif op == 'add' and pair(a) and not pair(c):"),
          # X is a place of its own: a result without bit 18 goes there, an operand of the third bank reads it. A unary group: bits 27 and 29 its operand comes from X, 23 and 26 its result goes there, 30 the result register's 16
          ("            if d.get('fwd') == (5, 8): X.pop(n, None)                                         # what X held is not to be trusted then, see matrun\n", ''), ("to = {} if d.get('fwd') == (5, 8) else I if", "to = X if d.get('fwd') == (5, 8) else I if"),
          ("to, of, held, name = d; x = ('u', name, value(reg(R, 'R', of), 'f32'))", "to, of, held, name = d; q = set(name); name = tuple(b for b in name if b not in (23, 26, 27, 29, 30))\n            if len(q & {23, 26}) == 1 or len(q & {27, 29}) == 1 or 30 in q and 23 in q: raise No('a unary group of another kind')\n            to += 16 * (30 in q); x = ('u', name, value(reg(X if 27 in q else R, 'X' if 27 in q else 'R', of), 'f32'))"),
          ("            R[to] = ('f', x); continue\n        op =", "            (X if 23 in q else R)[to] = ('f', x); continue\n        if kind == 'flag': pred = (('flag',), True); continue\n        op =")]
+
+
+_blocks = m.blocks
+def blocks(P):
+    """behind caprims2, after its captures were seen: one more order of the marks, if .. join: a test that fails goes on at the join (caprims2 *_if: one way of the limit alone)"""
+    F = [(k, n) for n, (k, _, _) in enumerate(P) if k in ('if', 'else', 'end', 'skip', 'back', 'join')]; return {F[0][1]: F[1][1]} if [k for k, _ in F] == ['if', 'join'] else _blocks(P)
 
 
 def reader():
@@ -140,7 +200,7 @@ def reader():
     for a, b in PATCH:
         if src.count(a) != 1: raise SystemExit('symrun.py is another: ' + a[:60])
         src = src.replace(a, b)
-    s = types.ModuleType('symrims'); s.__file__ = os.path.join(HERE, '../tools/learn/symrun.py'); exec(compile(src, 'symrims', 'exec'), s.__dict__); s.m.dec = dec; return s
+    s = types.ModuleType('symrims'); s.__file__ = os.path.join(HERE, '../tools/learn/symrun.py'); exec(compile(src, 'symrims', 'exec'), s.__dict__); s.m.dec = dec; s.m.blocks = blocks; return s
 
 
 def items(s, words):
@@ -262,7 +322,7 @@ def flat(x):
 LEAF = ('v', 'n', 'in', 's')
 
 
-def match(A, B, limit=400000):
+def match(A, B, limit=400000, where=None):
     """one map of places that makes our expressions B iOS's A: {place of ours: iOS's name or number}, or None. The rules are symrun's `same`; here a pair that was shown once is not shown again, and two that differ in
     shape are told apart at once.
     What the draw's constants alone make, the vendor makes once a draw, and ours has one shared register for it (capnext: h(c a)). So a shared register may stand for such an expression of iOS's, and the map says which:
@@ -303,10 +363,13 @@ def match(A, B, limit=400000):
             k, a, b = trail.pop()
             if k: del M[b]; N[a] -= 1
             else: shown.discard((a, b))
-    def go(todo):
-        """todo: a linked list of pairs still to be shown"""
-        while todo:
-            (x, y), todo = todo; left[0] -= 1
+    def go(todo, later=None):
+        """todo: a linked list of pairs still to be shown; later: those with more than one order, taken up when nothing else is left"""
+        while todo or later:
+            now = todo is not None
+            if now: (x, y), todo = todo
+            else: (x, y), later = later
+            left[0] -= 1
             if left[0] < 0: raise m.No('too many orders to try')
             if (id(x), id(y)) in shown: continue
             if y[0] in LEAF or x[0] in LEAF:
@@ -318,21 +381,34 @@ def match(A, B, limit=400000):
                 if x[0] not in ('n', 'k') and N.get(x, 0): return False
                 M[y] = x; N[x] = N.get(x, 0) + 1; trail.append((1, x, y)); continue
             if shape(x) != shape(y) or x[0] != y[0] or len(x) != len(y): return False
-            shown.add((id(x), id(y))); trail.append((0, id(x), id(y)))
             if free(x):
                 ways = orders(x, y)
+                if len(ways) > 1 and now: later = ((x, y), later); continue
+                shown.add((id(x), id(y))); trail.append((0, id(x), id(y)))
                 for k, w in enumerate(ways):
                     n = len(trail); rest = todo
                     for z in reversed(w): rest = (z, rest)
                     if k == len(ways) - 1: todo = rest; break
-                    if go(rest): return True
+                    if go(rest, later): return True
                     undo(n)
                 if not ways: return False
             else:
+                shown.add((id(x), id(y))); trail.append((0, id(x), id(y)))
                 for a, b in reversed(list(zip(x[1:], y[1:]))):
                     if isinstance(a, tuple) and a and isinstance(a[0], str): todo = ((a, b), todo)
                     elif a != b: return False
         return True
+    def apart(x, y, out, seen):
+        """the smallest pairs that do not fit"""
+        if fit(x, y) or (id(x), id(y)) in seen: return
+        seen.add((id(x), id(y))); p, q = parts(x) if x[0] not in LEAF else [], parts(y) if y[0] not in LEAF else []
+        if x[0] == y[0] and len(p) == len(q) and p:
+            best = min(itertools.permutations(range(len(q))), key=lambda o: (sum(not fit(p[i], q[j]) for i, j in enumerate(o)), sum(p[i][0] != q[j][0] for i, j in enumerate(o)))) if free(x) else range(len(q))
+            if any(not fit(p[i], q[j]) for i, j in enumerate(best)):
+                for i, j in enumerate(best): apart(p[i], q[j], out, seen)
+                return
+        out.append((x, y))
+    if where is not None: seen = set(); [apart(a, b, where, seen) for a, b in zip(A, B)]
     if len(A) != len(B) or not all(fit(a, b) for a, b in zip(A, B)): return None
     todo = None
     for z in reversed(list(zip(A, B))): todo = (z, todo)
@@ -509,6 +585,39 @@ WHAT IS ASKED:
 A form that is not good is reported, not repaired; a second reader, if one is written, is named so. A good form is not proven: that takes a picture beside iOS's program.
 EXPECTED: b_k and c_k good, or off by how a sum of three is rounded; b_v and c_v lose a rounding somewhere; press has R1; rim has R3.
 """
+PRED2 = """Frozen before the run. It follows caprims, which ran on 2026-12-24 at 15:05: by its frozen reader (commit a504168) NO form of the two programs was good; `press` alone was. That stands.
+WHAT CAPRIMS TAUGHT, read by the reader below, which was written after its captures were seen (compares under a condition, products of two pairs; what differs is named by the smallest places):
+  b_all, b20a27 whole: with the overlay's strength (r3 + r1) A + (r4 + r2) B taken as one place, all four channels are iOS's expressions, the branch on the limit and the matrix among them. The strength is not: the v form asks for
+  halves of the unit normal, of the two sums and of itself that iOS's program leaves out.   b_k: its strength is iOS's but for (w - x) / fw + .5 of the first two rims: the width written as 1.0 was multiplied out. Its matrix is
+  grouped otherwise, and without the branch the vendor joins y a + (1 - a) e into (y - e) a + e.   c_k: the distance, the corner's polynomial in it, is iOS's expression; the normal, chosen in a nest of `?`, came as whole-number
+  groups that are not read.   So here: roundings of k, the matrix of v, the width out of its register, the branch or `precise`, and the normal chosen between finished vectors (c_alt: by two `?` of numbers).
+CONTROL: ctl_all has, word for word, the program capmat's `all` has. If not, nothing is said.
+THE READER and what it stands on:
+%(reader)s
+Its tests on iOS's two live programs, before this run:
+%(tests)s
+WHAT IS ASKED: is one form of b20a27 (b_*), one of 80d4bb (c_*), iOS's calculation for draws with the common constants? GOOD: all four halves are iOS's expressions with these constants put in, every rounding, one place of ours
+  for each of iOS's constants (a shared register of ours may stand for what iOS's program makes of the draw's constants alone: the reader says what it must hold), iOS's numbers in the shared registers that stand for numbers.
+  Conditions of each draw: w1 = w2 = 1, c1 = c2 = 0, light (0, -1), inset 0, flag 0, f3 = 0, limits (> 0, 0), scales 1.0859375 and 0.92138671875 (for the discard that is left out). A draw that differs gets the vendor's program.
+A form that is not good is reported with the smallest places where it differs, not repaired. A good form is not proven: that takes a picture beside iOS's program.
+EXPECTED: b_two and b_if good; b_pre perhaps. c_* likewise, if the corner's choice now comes as iOS's.
+"""
+PRED3 = """Frozen before the run. It follows caprims2, which ran on 2026-12-24 at 15:13: by its frozen reader (commit 0f832ab) NO form was good. That stands.
+WHAT CAPRIMS2 TAUGHT, by the reader below, which now knows one more order of the jumps' marks (if .. join; for want of it _if was not read at first) and the bit that is the 128 of a
+  shared register's number (bit 64, seen for 128 and 130): b_if, b_two and c_if are iOS's expression in all four channels but for ONE kind of
+  place, twice in each: in (r3' + r1) and (r4' + r2), where r3' = rcp r3, iOS's program rounds the last product of r1 (r2)
+  before the sum, for there it is multiplied by a reciprocal that is 1; ours makes that product and the sum in one step. With just these two products rounded in the captured expressions, the same reader says: %(again)s.
+  The corner's choice is iOS's now, both ways of writing it. _if is the shortest: 315 and 447 words.
+CONTROL: ctl_all has, word for word, the program capmat's `all` has. If not, nothing is said.
+THE READER and what it stands on:
+%(reader)s
+Its tests on iOS's two live programs, before this run:
+%(tests)s
+WHAT IS ASKED: does b_m or b_s give iOS's b20a27, c_m or c_s iOS's 80d4bb, for draws with the common constants? GOOD: as in caprims2: all four halves iOS's expressions, every rounding, one place for each constant, iOS's numbers in
+  the shared registers that stand for numbers; what other registers must hold is said. The conditions of each draw are caprims2's.
+IF NONE IS GOOD no fourth package follows: the two steps are parted by hand in _if (a product and a sum for each), as blurfrag's eight groups were; this is said here so that it is no afterthought. A good form is not proven: that takes a picture.
+EXPECTED: one of the two ways works, for both programs alike.
+"""
 README = """caprims (written by pvr/sh/gencaprims.py, NOT run). Own GLSL, %%(n)d fragment programs with a small vertex program, one job.
 COMPILE ONLY, nothing is submitted: pipelines are compiled and one draw is recorded, then the process ends. vkQueueSubmit is in neither push/captri nor push/captri_fstop (checked at build).
 What for: iOS's four rims (fixed_frag b20a27 and 80d4bb), 1.46 and 1.47 %%%% of run1's binds, and five readings of the live programs that no capture of ours has shown.
@@ -523,10 +632,15 @@ After the run:  grep -l "OWN masks" out/*.out | wc -l  must print %%(n)d
 """
 
 
-def main(d):
+def main(d, second=0):
     d = os.path.abspath(d); t = open(os.environ['RIMS_TESTS']).read()
     if not t.strip().endswith('TESTS PASSED'): raise SystemExit('RIMS_TESTS: a file with the output of `tests`, passed')
-    cc.keep(); L = [dict(cc.S[0])] + shaders(); cc.shaders = lambda: L; cc.README = README % {'d': os.path.basename(d)}; cc.PRED = PRED % {'reader': '\n'.join('  %s  %s' % (sha(p), os.path.basename(p)) for p in READER), 'tests': '\n'.join('  ' + l for l in t.rstrip().split('\n'))}; cc.main(d); print(open(d + '/pred.sha256').read().strip())
+    cc.keep(); L = [dict(cc.S[0])] + [shaders, shaders2, shaders3][second](); marks = {x['name']: x.pop('marks') for x in L if 'marks' in x}; cc.shaders = lambda: L; cc.README = README.replace(', and five readings of the live programs that no capture of ours has shown', '; package %d, after caprims' % (second + 1)) % {'d': os.path.basename(d)} if second else README % {'d': os.path.basename(d)}; cc.PRED = [PRED, PRED2, PRED3][second] % {'again': os.environ.get('RIMS_AGAIN', ''), 'reader': '\n'.join('  %s  %s' % (sha(p), os.path.basename(p)) for p in READER), 'tests': '\n'.join('  ' + l for l in t.rstrip().split('\n'))}; cc.main(d); note = []
+    for n, k in marks.items():
+        q = '%s/push/tex/%s/tri.frag.spv' % (d, n); b = mark_these(open(q, 'rb').read(), k); open(q, 'wb').write(b); import glob, subprocess
+        subprocess.run([glob.glob(os.path.expanduser('~/Android/sdk/ndk/29.0.14206865/shader-tools/*/spirv-val'))[0], '--target-env', 'vulkan1.1', q], check=True); note.append('MODULE %s %s, marks on %s' % (n, sha(q), ', '.join(k)))
+    if note: open(d + '/pred.txt', 'a').write('\n'.join(note) + '\n'); open(d + '/pred.sha256', 'w').write('%s  pred.txt\n' % sha(d + '/pred.txt'))
+    print(open(d + '/pred.sha256').read().strip())
 
 
 def new(words):
@@ -547,6 +661,22 @@ def new(words):
     return {k: dict(v) for k, v in C.items()}
 
 
+def parted(E):
+    """ours of caprims2 with the last step made iOS's: in each sum of rim 1 or 2 and a pressed rim, the rim's last product is rounded before it is added"""
+    memo = {}; n = [0]; keep = []
+    def rcp(z): return z[0] == '*' and any(q[0] == 'u' for q in z[1])
+    def f(x):
+        if not isinstance(x, tuple) or not x: return x
+        if id(x) not in memo:
+            y = tuple(f(q) for q in x)
+            if y[0] == 'f' and y[1][0] == '+' and len(y[1][1]) == 2:
+                (p, i), (q, j) = y[1][1]; p, i, q, j = (p, i, q, j) if p[0] == '*' else (q, j, p, i)
+                if p[0] == '*' and q[0] == 'f' and rcp(q[1]) and not rcp(p) and any(z[0] == 'sat' for z in p[1]): y = ('f', ('+', ((q, j), (('f', p), i)))); n[0] += 1
+            memo[id(x)] = y; keep.append(x)
+        return memo[id(x)]
+    return [f(x) for x in E], n[0]
+
+
 def judge(name, words, s, path=None):
     """-> (good, what is said)"""
     import itertools
@@ -563,9 +693,9 @@ def judge(name, words, s, path=None):
         elif name == 'press': A = pressed(s)
         elif name == 'b_all': A = named('b20a27', s=s)[0]
         else: A = few(s, named({'b': 'b20a27', 'c': '80d4bb'}[name[0]], s=s)[0])
-        M = match(A, E)
+        W = []; M = match(A, E, where=W)
         if M is None:
-            one = [match([a], [b]) is not None for a, b in zip(A, E)]; return False, 'another expression; by itself each channel is iOS\'s: %s; calculations %d, iOS\'s %d%s\n      ours %s\n      iOS\'s %s' % (one, size(E), size(A), tail, s.show(E[0], 9)[:400], s.show(A[0], 9)[:400])
+            one = [match([a], [b]) is not None for a, b in zip(A, E)]; return False, 'another expression; by itself each channel is iOS\'s: %s; calculations %d, iOS\'s %d%s\n      ours %s\n      iOS\'s %s' % (one, size(E), size(A), tail, s.show(E[0], 9)[:400], s.show(A[0], 9)[:400]) + ''.join('\n      differs: iOS\'s %s   ours %s' % (s.show(a, 5)[:150], s.show(b, 5)[:150]) for a, b in W[:12])
         h, a, b = hold(path, M) if path else (True, 0, 0); return h, "%s; %d places, %d numbers, %d of them looked at in the block: %s%s" % ('the same expressions', len(M), b, a, h, tail) + ''.join('\n      %s%d%s must hold %s' % ({'s': 'S', 'in': 'L'}[q[0]], q[1], {'lo': 'l', 'hi': 'h'}.get(q[2], ''), put(x)) for q, x in sorted(M.items(), key=str) if x[0] not in LEAF)
     except (m.No, s.Fork, ValueError, KeyError, IndexError, StopIteration) as q: return False, 'not read: %s' % str(q)[:300]
 
@@ -578,7 +708,7 @@ def read(d):
     ctl = dump(out % 'ctl_all') == [x for g in learn.program(P + '/capmat/out/all.va.ta3d') for x in g]; print('CONTROL word for word: %s' % ctl)
     if not ctl: print('NOTHING IS SAID'); return 1
     s = reader()
-    for x in shaders():
+    for x in shaders3() if 'It follows caprims2,' in t else shaders2() if 'It follows caprims,' in t else shaders():
         try: w = dump(out % x['name'])
         except (OSError, StopIteration, KeyError) as e: print('%s: no program: %r' % (x['name'], e)); continue
         g, say = judge(x['name'], w, s, out % x['name']); print('%-6s %3d words: %s: %s\n      readings that stand in it: %s' % (x['name'], len(w), 'GOOD' if g else 'NOT GOOD', say, new(w)))
@@ -589,5 +719,7 @@ if __name__ == '__main__':
     A = sys.argv[1:]
     if A == ['tests']: sys.exit(tests())
     if len(A) == 2 and A[0] == 'read': sys.exit(read(os.path.abspath(A[1])))
+    if len(A) == 2 and A[0] == 'second': sys.exit(main(A[1], 1))
+    if len(A) == 2 and A[0] == 'third': sys.exit(main(A[1], 2))
     if len(A) != 1 or A[0] == 'read': raise SystemExit(__doc__)
     sys.exit(main(A[0]))

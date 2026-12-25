@@ -445,6 +445,23 @@ ours, which is then never used again. iOS shows Vulkan's picture either way. The
 
 **Run (land2 [phone], 2026-12-24 16:01): it says nothing, for reason 1 of its bar.** 147,535 passes were set aside for a landing and none got a buffer: "a landing buffer whose memory is not as long as asked". Asked 0x52e000, the driver made 0x530000; asked 0xa5b000, 0xa60000. Five sizes over all logs (0x400000, 0x410000, 0x530000 come as asked) fit a multiple of 64 KiB, or of 32. vk_land never met it, for it takes the length from the memory itself. The rest of the run is clean: 63 of 63 compared pictures EQUAL (12 with depth, 2 with ASTC), 101 turns beside, nothing different, no hang. Cure: iDroid asks for a multiple of 64 KiB (`landing/diff-b3`), and our job's target gets that length before its own memory is placed behind it (uishared.rs).
 
+**Run (land3 [phone], 2026-12-25 01:44): again no landing, now for reason 4.** The length is right: "not as long as asked" 0 times, 181,725 passes set aside for a landing. Smelt never asked for one. The proof by copies came (submit 38, 126x126, EQUAL, all 15,876 pixels written), and from there on each pass of that size was refused as `turn-undefined`, 9,128 times: its load action is DontCare, always (455 of 455 recorded in all logs), and `wanted_landing` and `land` refuse a pass that neither loads nor clears. **So this size could never land, and the choice was mine:** the line above says "not loaded", and I took that for "cleared". The rest of the run is clean: 78 of 78 compared pictures EQUAL, 17 of them with depth; no fault.
+
+*What Metal's rule allows:* a pixel such a pass does not draw is undefined, so any value is right there. What it does not make right is a picture of another app's, left in the buffer from the landing before. So: a landing of such a pass only where a picture by copies has shown that it writes every pixel, or into a buffer cleared first. Sizes that iOS clears (all logs): 178x208 689 times, 68x72 567, 34x36 373, 224x336 249; most of them read a level or an RGBA16F picture that is not shared and was drawn just before, so they need `SMELT_SHARED_FRESH=1` too.
+
+**The next sizes, by counting** (`pvr/sh/landsizes.py fresh2`; the runs with landings leave the passes they set aside out of that list, so fresh2, the same way without landings, is the count; 24 of 412 kinds are named, 89 % of the passes). Of 132,821 passes that load nothing, into BGRA8 images that are neither shared nor drawables: 84 % cleared, 10 % DontCare, 6 % of a size we never submitted (16x7).
+| size | passes | load | reads (by our dumps; for the levels of 512x224 and 104x32 inferred from the 68x72 chain) |
+|---|---|---|---|
+| 178x208 | 9,686 | cleared | the chain of 68x72, drawn just before |
+| 126x126 | 9,629 | DontCare | the 780x1740 screen alone, which is shared |
+| the levels of 512x224, 6 of them | 7,806 each | cleared | the level before, or an RGBA16F picture |
+| the levels of 68x72, 4 of them | about 9,100 each | cleared | the same; level 0 a 42x46 of RGBA16F or BGRA8 |
+| the levels of 104x32, 3 of them | about 8,800 each | cleared | the same |
+| 164x164 | 3,494 | DontCare | not dumped; its neighbour 174x174, with the same programs, the screen alone |
+**So the two that read nothing but the shared screen are the two that say DontCare.** Every cleared one reads something Vulkan drew just before it and needs a copy ahead (`SMELT_SHARED_FRESH=1`). Order: 126x126, 164x164, then 68x72 with fresh copies.
+
+*The coordinator's form for DontCare:* for a landing the target is drawn as one that clears to zero. iDroid's half needs nothing for it, by reading: `lands` asks for "not loaded", the record tells Smelt the load action, a landing takes the level from undefined and covers all of it, and passes that render a part are refused. One thing for the compare: a pixel the pass leaves out is anything in Vulkan's picture and zero in ours.
+
 ### 8. What step3k says (2026-12-24 [phone]: home, then Settings; 312,644 passes)
 **All of it is in heaps, as the recording had it:** of 234,149 passes into targets that are not shared 218,677 (93 %) lie in heaps, 154,135 of them (66 %) in bytes that other textures have too. The display's own (15,452) are the rest.
 | Settings, from its first chain of 6 levels on (13,468 frames, 21.6 passes each) | Passes a frame | Of all passes |
@@ -625,7 +642,40 @@ The copies are asked for by the small passes, and those wait as long without any
 
 **Rows are longer than the recording's:** it had 21 passes at most; here 24 passes 982 times, 26 377 times, 31 280 times: both chains, the one of 512x224 and the one of 68x72, in one command buffer (996 times the same order).
 
-### 13. The whole row in one turn: our side, on paper (2026-12-25, nothing of it is built)
+### 13. The landing's rows: 780 pixels or the pass's own, on paper (2026-12-25)
+**What it costs today.** Our job for a landing is the one of a shadow run: a target of 780x1740 in rows of 780, with the pass in its corner. It clears and stores all 1,375 tiles, whatever the pass's size.
+
+| pass (BGRA8) | tiles: today, own | bytes our end-of-tile program writes: today | own rows (width x 4 up to 128) | own bytes | memory asked in steps of 64 KiB |
+|---|---|---|---|---|---|
+| 512x224 | 1,375, 112 | 5,428,800 | 2,048 | 458,752 | 448 KiB |
+| 178x208 | 1,375, 42 | the same | 768 | 159,744 | 192 |
+| 164x164 | 1,375, 36 | the same | 768 | 125,952 | 128 |
+| 256x112 | 1,375, 32 | the same | 1,024 | 114,688 | 128 |
+| 126x126 | 1,375, 16 | the same | 512 | 64,512 | 64 |
+| 68x72 | 1,375, 9 | the same | 384 | 27,648 | 64 |
+| 104x32 | 1,375, 4 | the same | 512 | 16,384 | 64 |
+| 8x9 | 1,375, 1 | the same | 128 | 1,152 | 64 |
+
+**A picture of Settings** (step3k's rates, section 8: 14.5 such landings): 78.7 MB written today, 0.89 MB with own rows; 19,900 tiles against 235. RGBA16F is twice the bytes.
+**The GPU's time** [phone, `sizes`, 396 MHz]: 8x9 into the full target 395 us, into its own 185. So 210 us a landing are the size alone: 3.0 ms a picture of Settings at 396 MHz, 1.1 at 1,094 if it scales with the clock (not measured). What is left, 185 for 8x9
+and 324 for 224x112, is still more than the vendor's 60 to 80: own rows take the waste away, not the floor.
+**Vulkan's copy:** the same 0.86 MB of texels either way, for it copies the pass's pixels alone. With rows of 3,120 bytes they lie spread: 126x126 over 96 pages of 4 KiB, with its own over 16. What that is in time no run says (land1: 107 us for 126x126, 42 of them the measuring).
+**The CPU, in dry runs only:** each landing is filled before the job and read after it, whole: 5.4 MB twice, against 64 KB twice.
+
+**What my half needs** (behind the feature, `uishared.rs`):
+1. `Buffer::target` takes two kinds of rows and tells them apart by `bytes_per_row`: the full target's, as now, or the pass's own, width times bytes a pixel rounded up to 128, where these are shorter (not for widths of 769 to 780: 3,200 bytes against 3,120, and 1,740 of them do not fit into the full target's memory). The target is then as large as the pass (`Desc::with_rows`). These are the jobs `into` makes for iOS's own images, and
+   `sizes` drew two of them (8x9, 224x112) right on the phone. Any other length stays refused by name.
+2. The list of captured sizes does not hold for landings: a landing is dry until it was equal, so a new size is asked of the phone and not claimed. In iOS's own images the list stays.
+3. **A session's slot belongs to a target's length, and a new slot costs 12.5 ms of the CPU at the median** (191 slots of land3, land4 and kinds1). So lengths must be few. The other thing that moves with the size is one buffer the vendor allocates for sides over 128 and no command names
+   (`size::extra_size`): for sides up to 128 there is none.
+**What iDroid's half needs:** `bytes_per_row` by the rule above for the size of the pass's level, `rows` its height, and **lengths of few classes**: 64 KiB holds 12 of the 16 sizes of Settings, 512 KiB the other four, and today's two for anything larger. `memory.size` may be longer than the rows need; my half takes
+the memory's own length. Its copy into the texture goes by `bytes_per_row` already. `LANDINGS_MOST` (3) would have to hold for each class.
+**What the reading side needs: nothing** (a7648c1598bf253e4): `Picture::row` and `Span::row` bear any row, so a later pass of a row can sample such a buffer.
+
+**Expected, before any run:** a landing of 126x126 with its own rows is equal in every pixel, and its 3D ends some 200 us earlier at 396 MHz than with full rows. **It is not worth it if** the difference is under 60 us in a row of landings, for the slots then cost more care than they save.
+**Order:** first land5 (full rows) must be right. Then the same 126x126 with own rows, dry, as a run of its own. Then the sizes of the chains.
+
+### 14. The whole row in one turn: our side (2026-12-25; of all this only the first step is written: `uishared/row.rs`, `uilive/row.rs`, off, not on the phone)
 **Decided by the run `row`** [phone, iOS off, 2026-12-25 01:55]: 198 of 198 pictures right, eleven connections taken; a job costs 749 us (661 to 1,173) when each waits for the one before on the CPU, 355 (345 to 388) when all are kicked together: 0.47, the bar was 0.50. So it is built. iDroid's half (one word for a run of passes, `encode_landing_before`) is there for landings alone.
 
 **What the row's time is made of** (the same log, `$PVRSP/hybrid/sources/rowlog.py`, medians of eight rows): some 3.9 ms from the return of the first call to the last 3D's end; 3.0 of it 3Ds, 0.6 the first job's TA, and **0.39 in which no 3D ran because the next TA was not over.** Calls after the first take 25 us; the first takes 2.3 to 4.0 ms with the GPU asleep and is not in the row's time.

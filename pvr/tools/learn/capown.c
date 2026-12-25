@@ -2,7 +2,7 @@
 // the buffers, the process ends. No vkQueueSubmit in the binary. Runs in captri_fstop's place, from a learncap list (`f NAME masks=.. dir=..`).
 //   captri_fstop masks=ABC dir=D [any other option is ignored]      ABC: the write masks of the three colours in hex, e.g. f00, 0f0
 // As iOS's runtime makes its passes: vkCmdBeginRendering, colours BGRA8, RGBA16F, R32F, all three readable in place (VK_KHR_dynamic_rendering_local_read), no blending.
-// Set 0: 0 a texture with its sampler, 2, 5, 6 the colours 0, 1, 2 as input attachments, 3 and 4 uniform buffers, 7 a storage buffer of 128 KiB (with table=1 alone). A shader uses what it needs. D: tri.vert.spv (its push block as captri's), tri.frag.spv.
+// Set 0: 0 a texture with its sampler, 2, 5, 6 the colours 0, 1, 2 as input attachments, 3 and 4 uniform buffers, 7 a storage buffer of 128 KiB (with table=1 alone). addr=1: a shader may load through an address that it is given as numbers (bufferDeviceAddress), halves too. A shader uses what it needs. D: tri.vert.spv (its push block as captri's), tri.frag.spv.
 #include <vulkan/vulkan.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,9 +28,10 @@ static VkBuffer buffer(VkDeviceSize size, VkBufferUsageFlags use) {
   CK(vkAllocateMemory(d, &ma, 0, &m)); CK(vkBindBufferMemory(d, b, m, 0)); CK(vkMapMemory(d, m, 0, VK_WHOLE_SIZE, 0, &p)); memset(p, 0, size); return b; }
 
 int main(int argc, char **argv) {
-  setvbuf(stdout, 0, _IONBF, 0); uint32_t masks[3] = {15, 0, 0}, nb = 6; int have = 0;
+  setvbuf(stdout, 0, _IONBF, 0); uint32_t masks[3] = {15, 0, 0}, nb = 6; int have = 0, addr = 0;
   for (int i = 1; i < argc; i++) { if (!strncmp(argv[i], "dir=", 4)) DIR = argv[i] + 4;
     if (!strcmp(argv[i], "table=1")) nb = 7;
+    if (!strcmp(argv[i], "addr=1")) addr = 1;
     if (!strncmp(argv[i], "masks=", 6)) { char h[2] = {0}; if (strlen(argv[i] + 6) != 3) no("masks", -8); for (int k = 0; k < 3; k++) { h[0] = argv[i][6 + k]; masks[k] = strtoul(h, 0, 16); } have = 1; } }
   if (!have) no("no masks", -8);
   static uint32_t code[2][65536]; size_t len[2] = {load("tri.vert.spv", code[0], sizeof code[0]), load("tri.frag.spv", code[1], sizeof code[1])};
@@ -38,11 +39,12 @@ int main(int argc, char **argv) {
   uint32_t n = 1; vkEnumeratePhysicalDevices(in, &n, &pd); if (!n) no("no device", -8);
   // The local read's structure is newer than the NDK's header.
   static struct { VkStructureType sType; void *pNext; VkBool32 localRead; } lr = {(VkStructureType)1000232000, 0, 0};
+  VkPhysicalDeviceBufferDeviceAddressFeatures bda = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES}; if (addr) lr.pNext = &bda;
   VkPhysicalDeviceDynamicRenderingFeatures dr = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .pNext = &lr}; VkPhysicalDeviceShaderFloat16Int8Features f16 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, .pNext = &dr};
   VkPhysicalDevice16BitStorageFeatures s16 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, .pNext = &f16}; VkPhysicalDeviceFeatures2 fe = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &s16}; vkGetPhysicalDeviceFeatures2(pd, &fe);
-  if (!lr.localRead || !dr.dynamicRendering || !f16.shaderFloat16 || !s16.uniformAndStorageBuffer16BitAccess || !fe.features.independentBlend || (nb == 7 && !s16.storageBuffer16BitAccess)) no("a feature is missing", -8);
-  VkPhysicalDeviceFeatures only = {.independentBlend = VK_TRUE, .shaderInt16 = fe.features.shaderInt16}; f16.shaderInt8 = 0; if (nb == 6) s16.storageBuffer16BitAccess = 0;
-  s16.storagePushConstant16 = 0; s16.storageInputOutput16 = 0; const char *ext[1] = {"VK_KHR_dynamic_rendering_local_read"}; float pr = 1;
+  if (!lr.localRead || !dr.dynamicRendering || !f16.shaderFloat16 || !s16.uniformAndStorageBuffer16BitAccess || !fe.features.independentBlend || ((nb == 7 || addr) && !s16.storageBuffer16BitAccess) || (addr && !bda.bufferDeviceAddress)) no("a feature is missing", -8);
+  VkPhysicalDeviceFeatures only = {.independentBlend = VK_TRUE, .shaderInt16 = fe.features.shaderInt16}; f16.shaderInt8 = 0; if (nb == 6 && !addr) s16.storageBuffer16BitAccess = 0;
+  bda.bufferDeviceAddressCaptureReplay = 0; bda.bufferDeviceAddressMultiDevice = 0; s16.storagePushConstant16 = 0; s16.storageInputOutput16 = 0; const char *ext[1] = {"VK_KHR_dynamic_rendering_local_read"}; float pr = 1;
   VkDeviceQueueCreateInfo qc = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &pr};
   VkDeviceCreateInfo dc = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &s16, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qc, .enabledExtensionCount = 1, .ppEnabledExtensionNames = ext, .pEnabledFeatures = &only}; CK(vkCreateDevice(pd, &dc, 0, &d));
 

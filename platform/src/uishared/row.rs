@@ -66,7 +66,7 @@ pub fn land(m: &Maker, passes: &[Pass], make: &mut dyn FnMut(usize) -> Result<Ui
         if !passes.iter().all(|p| cpu.fill(p.at.fd, p.at.size, crate::iosgpu::UNWRITTEN)) { return Err(No("landing-look".into(), "the CPU cannot write a buffer".into()).into()) }
         turn.wait(TURN_WAIT).map_err(|e| No("shared-fence".into(), e))?;
         for (k, p) in passes.iter().enumerate() {
-            let kicker = m.kicker.beside(p.at.target(&m.kicker.desc)?);
+            let kicker = m.kicker.beside(p.at.target(&m.kicker.desc, (p.plan.width, p.plan.height))?);
             let m = &Maker { kicker: &kicker, base: m.base, pipes: m.pipes, reload: m.reload, rings: false };
             let mut pics = pictures_but(p.rec, p.plan, &p.drawn)?;
             let mut ui = make(k)?;
