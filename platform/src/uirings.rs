@@ -219,11 +219,11 @@ mod tests {
         let wraps: usize = blocks.iter().map(|b| w.lock().unwrap().wraps(b.ptr() as usize)).sum();
         assert_eq!(wraps, 4);
         // iOS's blocks are mapped for the GPU to read alone, by the mapping itself; what is ours it may write.
-        let w0 = w.lock().unwrap();
-        for b in &blocks { assert_eq!(w0.mapped_with(b.ptr() as usize), [0x1831; 2], "the GPU may write iOS's buffers") }
-        let ours: Vec<_> = w0.seen.iter().copied().filter(|s| blocks.iter().all(|b| b.ptr() as usize != s.0)).collect();
+        // (Looked at once the lock is free, or a failure here would take the whole process with it.)
+        let (theirs, all) = { let w = w.lock().unwrap(); (blocks.iter().map(|b| w.mapped_with(b.ptr() as usize)).collect::<Vec<_>>(), w.seen.clone()) };
+        assert!(theirs.iter().all(|f| *f == [0x1831; 2]), "the GPU may write iOS's buffers: {theirs:x?}");
+        let ours: Vec<_> = all.into_iter().filter(|s| blocks.iter().all(|b| b.ptr() as usize != s.0)).collect();
         assert!(!ours.is_empty() && ours.iter().all(|s| s.1 == 0x1833), "{ours:x?}");
-        drop(w0);
         drop((blocks, few));
         k.exec.ui_idle();
         assert!(held.iter().all(|h| h.strong_count() == 1), "let go while a job had just named it");

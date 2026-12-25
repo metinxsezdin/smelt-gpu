@@ -104,13 +104,14 @@ fn costs(open: &dyn Fn() -> Result<Box<dyn Transport>, String>, ring: *mut u8) -
     // Every page is there before anything is timed, as iOS's are.
     // SAFETY: the ring's own bytes.
     unsafe { std::ptr::write_bytes(ring, 1, RING) };
+    println!("MAPPED for the GPU to read alone, here and for the jobs: flags {:#x} where the memory was made with {:#x}", smelt_kmd::import::WRAP_FLAGS & !2, smelt_kmd::import::WRAP_FLAGS);
     println!("COST in us, median and 90 %");
     for kb in [4usize, 64, 256, 1024, 4096, 16384] {
         let (mut on, mut off) = (vec![], vec![]);
         for _ in 0..20 {
             let t = Instant::now();
             // SAFETY: memory of `shared`, there for good; no GPU job uses it.
-            let b = unsafe { mem.wrap_host(at, ring.add(FROM), (kb << 10) as u64, smelt_kmd::import::WRAP_FLAGS) }.map_err(e)?;
+            let b = unsafe { mem.wrap_host_to_read(at, ring.add(FROM), (kb << 10) as u64, smelt_kmd::import::WRAP_FLAGS) }.map_err(e)?;
             on.push(ns(t));
             let t = Instant::now();
             drop(b);
@@ -121,7 +122,7 @@ fn costs(open: &dyn Fn() -> Result<Box<dyn Transport>, String>, ring: *mut u8) -
     }
     let len = 1 << 20;
     // SAFETY: as above; and memory of the GPU's as a session's slots have it.
-    let wrap = unsafe { mem.wrap_host(at, ring.add(FROM), len as u64, smelt_kmd::import::WRAP_FLAGS) }.map_err(e)?;
+    let wrap = unsafe { mem.wrap_host_to_read(at, ring.add(FROM), len as u64, smelt_kmd::import::WRAP_FLAGS) }.map_err(e)?;
     let own = mem.alloc(Place::At(smelt_kmd::import::GUEST_WINDOW.0 + 0x1000_0000), len as u64, 0x333, "PMR sub-allocated").map_err(e)?;
     let from: Vec<Vec<u8>> = (0..2u8).map(|k| (0..len).map(|i| (i as u8).wrapping_mul(7) ^ k).collect()).collect();
     for kb in [4usize, 16, 64, 128, 1024] {
@@ -166,9 +167,11 @@ impl Side<'_> {
 
 fn run() -> End<i32> {
     let u = |e: String| (2, e);
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // Without the jobs whose bytes are not cleaned: what they show is known since 2026-12-24.
+    let cleaned = args.iter().position(|a| a == "--cleaned").map(|i| args.remove(i)).is_some();
     let is_dry = args.first().is_some_and(|a| a == "--dry");
-    let [pm4, job] = &args[is_dry as usize..] else { return Err(u("ui_inplace [--dry] PM4DIR JOBDIR".into())) };
+    let [pm4, job] = &args[is_dry as usize..] else { return Err(u("ui_inplace [--dry] [--cleaned] PM4DIR JOBDIR".into())) };
     let (pm4, job) = (Path::new(pm4), Path::new(job));
     let mut base = IosBase::load_pm4(pm4).map_err(u)?;
     base.size = TARGET;
@@ -230,7 +233,7 @@ fn run() -> End<i32> {
         }
     }
     let mut stale = None;
-    for round in 0..ROUNDS {
+    for round in 0..if cleaned { 0 } else { ROUNDS } {
         let p = zero(t.entry("zeros").or_default())?;
         if !judge("zeros", &before, &p) { println!("RESULT: zeros drew something, or the GPU saw older bytes"); return Ok(5) }
         let p = b.draw(host(false), &|| { lay(place, &bytes); Ok(()) }, t.entry("NOT").or_default())?;
@@ -241,7 +244,7 @@ fn run() -> End<i32> {
         println!("TIME {arm:9} {} jobs: from the kick's return to the end {:?} us, 3D behind the TA {:?} (median, 90 %); all {gpu:?}", v.len(), mid(&gpu), mid(&d3));
     }
     println!("RESULT: read right where it lies: KERNEL {ROUNDS} of {ROUNDS}, BYHAND {ROUNDS} of {ROUNDS}; NOT cleaned: {}; {n} submits",
-        stale.map_or(format!("right {ROUNDS} times, which is no proof that it may be left out"), |r| format!("wrong at the {r}. time: it must be cleaned")));
+        if cleaned { "not sent".into() } else { stale.map_or(format!("right {ROUNDS} times, which is no proof that it may be left out"), |r| format!("wrong at the {r}. time: it must be cleaned")) });
     Ok(0)
 }
 
