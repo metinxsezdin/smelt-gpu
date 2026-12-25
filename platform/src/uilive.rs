@@ -737,6 +737,9 @@ enum Turn {
     Idle,
     /// The pass of this number was told to copy; it has not reached `try_pass` yet.
     Given(u64, Instant),
+    /// A row whose last pass has this number was promised to be ours. Its passes reach `try_pass` one by one, as those of any row, and none of them is what we wait for: the row is ([`Ui::row_given`]).
+    #[cfg(feature = "rows")]
+    Row(u64, Instant),
     Taken,
 }
 
@@ -941,7 +944,13 @@ impl Ui {
     /// Our state. A turn that was given and that nobody took within [`GIVEN_FOR`] is taken back here, where whoever wants to know anything comes by.
     fn state(&self) -> MutexGuard<'_, State> {
         let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Turn::Given(seq, at) = s.turn && at.elapsed() > GIVEN_FOR {
+        let given = match s.turn {
+            Turn::Given(seq, at) => Some((seq, at)),
+            #[cfg(feature = "rows")]
+            Turn::Row(seq, at) => Some((seq, at)),
+            _ => None,
+        };
+        if let Some((seq, at)) = given && at.elapsed() > GIVEN_FOR {
             (s.turn, s.vulkan_waits) = (Turn::Idle, false);
             s.taken_back += 1;
             say!("the turn of pass {seq} is taken back: nothing of it came to our thread for {:.1} s ({} times)", at.elapsed().as_secs_f32(), s.taken_back);
@@ -3725,6 +3734,11 @@ pub(crate) mod tests {
             let r = row(seq - 2, asked, &after, before());
             assert!(ui.row_asked(&r), "{n}: {:?}", ui.state().counts.refused);
             assert!(!ui.row_asked(&r), "{n}: the next one so soon");
+            // iDroid's thread for us comes to the row's passes after the row was asked for: none of them is taken for the row, the last neither.
+            for p in &r.passes {
+                exec.try_pass(&PassView { record: Some(p.record.clone()), seq: p.seq, width: 40, height: 120, format: BGRA8, bytes_per_pixel: 4 }).unwrap();
+                assert!(matches!(ui.state().turn, Turn::Row(n, _) if n == seq));
+            }
             let (turns, id) = (offload::Turns::new(Duration::from_secs(60), true), Arc::new(0u8) as offload::TurnBufferId);
             let turn = turns.give(seq, &r.passes[2].record, (false, true), &id, &|| Ok(events.clone() as _), &|_, _, _| Some(offload::TurnKind::Instead)).expect("a turn");
             turn.cell().encoded();

@@ -78,7 +78,7 @@ impl Ui {
             Ok(true) => {
                 let Some(last) = row.passes.last() else { return false };
                 s.rows.last = Some(Instant::now());
-                (s.turn, s.vulkan_waits) = (Turn::Given(last.seq, Instant::now()), true);
+                (s.turn, s.vulkan_waits) = (Turn::Row(last.seq, Instant::now()), true);
                 true
             }
             Err(why) => {
@@ -92,7 +92,7 @@ impl Ui {
     pub(super) fn row_given(&self, row: RowRecord, turn: Arc<SharedTurn>) {
         let taken = {
             let mut s = self.state();
-            if !row.passes.last().is_some_and(|p| matches!(s.turn, Turn::Given(n, _) if n == p.seq)) { return }
+            if !row.passes.last().is_some_and(|p| matches!(s.turn, Turn::Row(n, _) if n == p.seq)) { return }
             s.turn = Turn::Taken;
             row.passes.into_iter().enumerate().map(|(k, p)| {
                 let plan = plan(&p.record, self.sampled)?;
