@@ -357,7 +357,10 @@ pub(crate) fn lay(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -
         Ok(p) => Some(p.target()?),
         Err(_) => None,
     };
-    let mut outside = Outside { own_size: desc.is_some(), textures: BTreeMap::new(), tight: false };
+    // iOS's own image, or a landing buffer in rows of the pass's own.
+    let (at, pass) = ((m.kicker.desc.target.width, m.kicker.desc.target.height), (ui.width, ui.height));
+    let own_size = desc.is_some() || at == pass && at != uipass::target_for(ui.width, ui.height);
+    let mut outside = Outside { own_size, textures: BTreeMap::new(), tight: false };
     let mut places = Places::take();
     let mut mapped: BTreeMap<u64, (u64, Picture)> = BTreeMap::new();
     for (&i, p) in &pics.textures {
@@ -753,15 +756,27 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    /// `desc` with the buffer as its target. Nothing in the job's words says otherwise than its own target would: the length alone is the buffer's, and what else the job has is held clear of it.
+    /// The buffer as the target of a pass of `size`, where one drawn by copies has `desc`. Two kinds of rows are taken, and `bytes_per_row` says which: `desc`'s, with the pass in the corner of a full
+    /// target; or the pass's own, its width rounded up to 128 bytes as an AHardwareBuffer has it, where these are shorter, and then the target is as large as the pass and the job the one of [`into`] for an image of that
+    /// size (SHARED-TARGETS.md, 13). That such a size was captured is not asked: a landing is dry until it was equal.
+    /// Nothing in the job's words says otherwise than its own target would: the length alone is the buffer's, and what else the job has is held clear of it.
     /// (Android's Vulkan makes exported memory longer than asked, in steps of 64 KiB as far as seen: land2, 0x530000 for 0x52e000.)
-    fn target(&self, desc: &Desc) -> Result<Desc, No> {
-        let (row, h) = (desc.target.bytes_per_pixel() * desc.row_pixels() as u64, desc.target.height);
+    fn target(&self, desc: &Desc, size: (u32, u32)) -> Result<Desc, No> {
+        let (bpp, full) = (desc.target.bytes_per_pixel(), desc.target.bytes_per_pixel() * desc.row_pixels() as u64);
+        let own = (size.0 as u64 * bpp).next_multiple_of(128);
+        let mut d = if self.bytes_per_row == own && own < full {
+            let mut d = Desc::with_rows(Target { width: size.0, height: size.1, ..desc.target }, (own / bpp) as u32);
+            (d.layout.image, d.force) = (desc.layout.image, true);
+            d
+        } else {
+            desc.clone()
+        };
+        let (row, h) = (bpp * d.row_pixels() as u64, d.target.height);
         if self.offset != 0 {
             return no("landing-offset", format!("a buffer {:#x} bytes into its memory", self.offset));
         }
         if self.bytes_per_row != row {
-            return no("landing-row", format!("rows of {} bytes, our target's have {row}", self.bytes_per_row));
+            return no("landing-row", format!("rows of {} bytes, our target's have {full}, the pass's own {own}", self.bytes_per_row));
         }
         // The kernel maps a dma-buf whole or not at all, and an import of another length than the memory has ends every submit: `size` is what the memory has. At most what is mapped there
         // for our own largest target.
@@ -771,7 +786,6 @@ impl Buffer {
         if self.fd < 0 {
             return no("shared-fd", format!("descriptor {}", self.fd));
         }
-        let mut d = desc.clone();
         d.layout.image_size = self.size;
         Ok(d)
     }
@@ -803,13 +817,10 @@ pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut dyn FnMut(
         if plan.load != at.loaded {
             return no("landing-load", if plan.load { "the pass loads, and nothing of it is in the buffer" } else { "the buffer holds something, and the pass clears" });
         }
-        if plan.undefined {
-            return no("turn-undefined", "colour 0 is neither loaded nor cleared");
-        }
         if let Some((w, h)) = plan.part {
             return no("turn-part", format!("renders {w}x{h} of its target"));
         }
-        let kicker = m.kicker.beside(at.target(&m.kicker.desc)?);
+        let kicker = m.kicker.beside(at.target(&m.kicker.desc, (plan.width, plan.height))?);
         let m = &Maker { kicker: &kicker, base: m.base, pipes: m.pipes, reload: m.reload };
         let pics = pictures(rec, plan)?;
         // Before Vulkan waits: the buffer is nobody else's.
@@ -817,7 +828,10 @@ pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut dyn FnMut(
             return no("landing-look", "the CPU cannot write the buffer");
         }
         turn.wait(TURN_WAIT).map_err(|e| No("shared-fence".into(), e))?;
-        let ui = make()?;
+        let mut ui = make()?;
+        // Contents nobody defined may be anything, so they are cleared to zero, with the words of any pass that clears. Then nothing of what the buffer held shows through, whatever the
+        // draws leave out. (By copies such a pass is cleared to a mark instead, which must not come into a picture that is to be used.)
+        if ui.undefined { (ui.undefined, ui.clear) = (false, [0; 2]) }
         if ui.pipes.iter().any(|p| p.vert.is_some()) {
             return no("shared-vert", "a vertex program of ours draws beside Vulkan's picture only");
         }
@@ -1641,6 +1655,107 @@ pub(crate) mod tests {
             }
             let (short, long) = jobs.split_at(2);
             assert!(long.len() == 2 && short == long, "{format}: a longer buffer makes another job");
+        }
+    }
+
+    /// A pass that neither loads nor clears (iOS's 126x126, in every run) lands as one that clears to zero: the same job word for word. And of what the buffer held before nothing is left, here
+    /// on a GPU that draws nothing at all.
+    #[test]
+    fn a_landing_of_undefined_contents_is_a_clear() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::tests::a_landing_of_undefined_contents_is_a_clear") { return }
+        struct Memory(RefCell<Vec<u8>>);
+        impl Cpu for Memory {
+            fn look(&self, _: i32, size: u64) -> Option<Vec<u8>> { Some(self.0.borrow()[..size as usize].to_vec()) }
+            fn mark(&self, _: i32, _: u64, _: &[u64]) -> bool { panic!() }
+            fn fill(&self, _: i32, size: u64, byte: u8) -> bool { self.0.borrow_mut()[..size as usize].fill(byte); true }
+            fn words(&self, _: i32, _: u64, _: &[u64]) -> Option<Vec<[u8; 4]>> { panic!() }
+        }
+        const OLD: u8 = 0x77;
+        for (format, bpp, w, h) in [(BGRA8, 4u64, 126, 126), (BGRA8, 4, 164, 164), (uipass::RGBA16F, 8, 98, 98)] {
+            let size = (780 * bpp * 1740).next_multiple_of(0x10000);
+            let mut jobs = Vec::new();
+            for load in [0, 2] {
+                let Some(mut c) = case(w, h, w.next_multiple_of(32)) else { return };
+                c.rec.textures.get_mut(&1).unwrap().shared = None;
+                c.rec.textures.get_mut(&1).unwrap().pixel_format = format;
+                c.rec.pipelines.values_mut().for_each(|p| Arc::make_mut(p).colors[0].1 = format);
+                c.rec.colors[0].load = load;
+                let source = c.rec.textures[&3].shared.unwrap();
+                let (rec, plan, mut ui) = c.made();
+                ui.format = format;
+                assert_eq!((plan.undefined, plan.load, plan.clear), (load == 0, false, [0; 2]));
+                let (k, seen) = kicker(&c.dir, &c.base, &[(source.fd, source.size), (70, size)], false);
+                let k = k.on((780, 1740), uipass::target_format(format).unwrap());
+                let mut buffer = crate::uisession::LandingBuffer::made(70, Arc::new(()));
+                let landing = buffer.next().unwrap();
+                let at = Buffer { fd: 70, offset: 0, size, bytes_per_row: 780 * bpp, rows: 1740, loaded: false };
+                let memory = Memory(vec![OLD; size as usize].into());
+                let t = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+                let end = land(&c.maker(&k), &rec, &plan, &mut || Ok(ui.clone()), &at, &landing, &t, &memory, &mut |p| { jobs.push((p.snap.bufs.clone(), p.snap.parts.clone(), p.ta.clone())); Ok(()) });
+                let Landed::Drawn { ours, before: None } = end else { panic!("{format} {w}x{h} load {load}: {end:?}") };
+                assert!(ours.len() as u64 == w as u64 * h as u64 * bpp && ours.iter().all(|&b| b == crate::iosgpu::UNWRITTEN) && !memory.0.borrow().contains(&OLD), "{format} {w}x{h}: something old is left");
+            }
+            assert!(jobs.len() == 2 && jobs[0] == jobs[1], "{format} {w}x{h}: not the job of a clear");
+            println!("KIND landing format {format} {w}x{h}, undefined contents: the job of a clear");
+        }
+    }
+
+    /// Into a landing buffer in rows of the pass's own width the job is, word for word, the one into an image of iOS's of that size and those rows, for every size that was captured. Other
+    /// sizes go through the same check, and the picture is read by the buffer's rows. Any other length of a row is refused by name.
+    #[test]
+    fn a_landing_in_rows_of_its_own_is_the_job_into_an_image_of_that_size() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::tests::a_landing_in_rows_of_its_own_is_the_job_into_an_image_of_that_size") { return }
+        /// Every byte says which row of the buffer it lies in.
+        struct Rows(u64);
+        impl Cpu for Rows {
+            fn look(&self, _: i32, size: u64) -> Option<Vec<u8>> { Some((0..size).map(|i| (i / self.0 % 251) as u8).collect()) }
+            fn mark(&self, _: i32, _: u64, _: &[u64]) -> bool { panic!() }
+            fn fill(&self, _: i32, _: u64, _: u8) -> bool { true }
+            fn words(&self, _: i32, _: u64, _: &[u64]) -> Option<Vec<[u8; 4]>> { panic!() }
+        }
+        let own = |w: u32, bpp: u64| (w as u64 * bpp).next_multiple_of(128);
+        // 780 pixels rounded up are longer than the full rows, and those are taken for them.
+        let sizes = TARGET_SIZES.iter().filter(|s| s.0 != 32 && s.0 < 769).map(|&(w, h)| (BGRA8, 4u64, w, h));
+        let full = Desc::new(Target { width: 780, height: 1740, tiling: Tiling::Linear, format: Format::Bgra8 });
+        let wide = |bytes_per_row| Buffer { fd: 70, offset: 0, size: 0x530000, bytes_per_row, rows: 1740, loaded: false }.target(&full, (780, 1740)).map(|d| d.row_pixels()).map_err(|n| n.0);
+        assert_eq!((wide(3200), wide(3120)), (Err("landing-row".into()), Ok(780)));
+        for (format, bpp, w, h) in sizes.chain([(BGRA8, 4, 126, 126), (BGRA8, 4, 512, 224), (BGRA8, 4, 178, 208), (BGRA8, 4, 104, 32), (uipass::RGBA16F, 8, 98, 98), (uipass::RGBA16F, 8, 300, 300)]) {
+            let Some(mut c) = case(w, h, (own(w, bpp) / bpp) as u32) else { return };
+            c.rec.textures.get_mut(&1).unwrap().shared = None;
+            c.rec.textures.get_mut(&1).unwrap().pixel_format = format;
+            c.rec.pipelines.values_mut().for_each(|p| Arc::make_mut(p).colors[0].1 = format);
+            let source = c.rec.textures[&3].shared.unwrap();
+            let (rec, plan, mut ui) = c.made();
+            ui.format = format;
+            let size = (own(w, bpp) * h as u64).next_multiple_of(0x10000);
+            let (k, seen) = kicker(&c.dir, &c.base, &[(source.fd, source.size), (70, size)], false);
+            let k = k.on(uipass::target_for(w, h), uipass::target_format(format).unwrap());
+            let good = Buffer { fd: 70, offset: 0, size, bytes_per_row: own(w, bpp), rows: h, loaded: false };
+            let mut laid = None;
+            let mut go = |at: Buffer| {
+                let mut buffer = crate::uisession::LandingBuffer::made(70, Arc::new(()));
+                let landing = buffer.next().unwrap();
+                let t = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+                land(&c.maker(&k), &rec, &plan, &mut || Ok(ui.clone()), &at, &landing, &t, &Rows(at.bytes_per_row), &mut |p| { laid = Some((p.snap.bufs.clone(), p.snap.parts.clone(), p.ta.clone(), format!("{:?}", p.desc))); Ok(()) })
+            };
+            let Landed::Drawn { ours, before: None } = go(good) else { panic!("{format} {w}x{h}: {:?}", go(good)) };
+            let row = (w as u64 * bpp) as usize;
+            assert!(ours.len() == row * h as usize && ours.chunks(row).enumerate().all(|(y, r)| r.iter().all(|&b| b == (y % 251) as u8)), "{format} {w}x{h}: not read by its rows");
+            let class = |e: Landed| match e { Landed::NotDrawn(n) => n.0, e => format!("{e:?}") };
+            for bytes_per_row in [good.bytes_per_row + 128, good.bytes_per_row - 32] { assert_eq!(class(go(Buffer { bytes_per_row, ..good })), "landing-row", "{format} {w}x{h}") }
+            assert_eq!([class(go(Buffer { rows: h - 1, ..good })), class(go(Buffer { size: (own(w, bpp) * h as u64 - 1) / 0x1000 * 0x1000, ..good }))], ["landing-length"; 2], "{format} {w}x{h}");
+            let same = if format == BGRA8 && TARGET_SIZES.contains(&(w, h)) {
+                let Landed::Drawn { .. } = go(good) else { panic!() };
+                let mut pics = pictures(&rec, &plan).unwrap();
+                pics.target = Ok(Picture { id: 100, fd: 70, size, row: (own(w, bpp) / bpp) as u32, width: w, height: h, format: BGRA8, offset: 0 });
+                let p = prepare(&c.maker(&k), &ui, &pics, &rec).unwrap();
+                let (bufs, parts, ta, desc) = laid.take().unwrap();
+                assert!(bufs == p.snap.bufs && parts == p.snap.parts && ta == p.ta, "{w}x{h}: not the job into an image");
+                // `force` alone is another: the image's size was captured, a landing's need not be.
+                assert_eq!(desc.replace("force: true", "force: false"), format!("{:?}", p.desc).replace("force: true", "force: false"), "{w}x{h}");
+                "the job into an image"
+            } else { "checked" };
+            println!("KIND landing format {format} {w}x{h} in rows of {} bytes, {size:#x} in all: {same}", good.bytes_per_row);
         }
     }
 
