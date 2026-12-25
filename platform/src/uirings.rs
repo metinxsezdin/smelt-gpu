@@ -101,7 +101,7 @@ thread_local!(pub(crate) static ON: std::cell::Cell<bool> = const { std::cell::C
 pub fn on() -> bool { ON.get() }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::uipass::keep::tests::{Dice, like, outside, roomy};
     use crate::uipass::{self, Outside, Ui};
@@ -110,7 +110,7 @@ mod tests {
     use crate::uisession::{Beside, Job, Settings, TestMaker};
 
     /// Memory of iOS's: whole pages, and who holds it.
-    fn block(number: u64, len: usize) -> (Arc<HostRegion>, std::sync::Weak<()>) {
+    pub(crate) fn block(number: u64, len: usize) -> (Arc<HostRegion>, std::sync::Weak<()>) {
         let keep = Arc::new(());
         let held = Arc::downgrade(&keep);
         let p = Box::leak(vec![0u64; len / 8 + 2048].into_boxed_slice()).as_mut_ptr() as usize;
@@ -118,7 +118,7 @@ mod tests {
         (Arc::new(unsafe { HostRegion::of_block(p.next_multiple_of(0x4000) as *mut u8, len, number, keep) }), held)
     }
 
-    fn write(b: &HostRegion, at: usize, bytes: &[u8]) {
+    pub(crate) fn write(b: &HostRegion, at: usize, bytes: &[u8]) {
         assert!(at + bytes.len() <= b.len());
         // SAFETY: within the block, and no job runs.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), b.ptr().add(at), bytes.len()) }
@@ -232,6 +232,177 @@ mod tests {
         assert!(held.iter().all(|h| h.strong_count() == 0), "iOS's memory is still held");
         crate::uikeep::ON.set(false);
         w.lock().unwrap().kicks.clear();
+    }
+
+    /// The CPU's hands on memory that the fake GPU draws into, by descriptor.
+    #[cfg(feature = "rings")]
+    pub(crate) struct Mem(std::collections::BTreeMap<i32, (usize, usize)>);
+    #[cfg(feature = "rings")]
+    impl Mem {
+        pub(crate) fn of(sizes: &[(i32, u64)], w: &std::sync::Mutex<crate::uisession::tests::World>) -> Mem {
+            let m = Mem(sizes.iter().map(|&(fd, n)| {
+                let p = Box::leak(vec![0u8; n as usize + 0x4000].into_boxed_slice()).as_mut_ptr() as usize;
+                (fd, (p.next_multiple_of(0x4000), n as usize))
+            }).collect());
+            w.lock().unwrap().dmabufs.extend(m.0.iter().map(|(a, b)| (*a, *b)));
+            m
+        }
+        #[allow(clippy::mut_from_ref)]
+        pub(crate) fn at(&self, fd: i32) -> &mut [u8] {
+            let (p, n) = self.0[&fd];
+            // SAFETY: leaked above; one thread at a time, and the GPU is that thread's.
+            unsafe { std::slice::from_raw_parts_mut(p as *mut u8, n) }
+        }
+    }
+    #[cfg(feature = "rings")]
+    impl crate::uishared::Cpu for Mem {
+        fn look(&self, fd: i32, _: u64) -> Option<Vec<u8>> { Some(self.at(fd).to_vec()) }
+        fn mark(&self, fd: i32, _: u64, at: &[u64]) -> bool { at.iter().for_each(|&a| self.at(fd)[a as usize..][..4].copy_from_slice(&crate::uishared::MARK)); true }
+        fn fill(&self, fd: i32, _: u64, byte: u8) -> bool { self.at(fd).fill(byte); true }
+        fn words(&self, fd: i32, _: u64, at: &[u64]) -> Option<Vec<[u8; 4]>> { Some(at.iter().map(|&a| self.at(fd)[a as usize..][..4].try_into().unwrap()).collect()) }
+    }
+
+    /// The fake GPU draws a byte made of all that the job reads as vertices. The answer: whether it finds something else in place than the CPU does.
+    #[cfg(feature = "rings")]
+    pub(crate) fn gpu(w: &std::sync::Mutex<crate::uisession::tests::World>) -> Arc<std::sync::atomic::AtomicBool> {
+        let stale = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = stale.clone();
+        w.lock().unwrap().draws = Some(Box::new(move |m| crate::uishared::READS.with_borrow(|r| {
+            assert!(!r.is_empty());
+            // FNV-1a: with a sum alone four equal changes cancelled each other out.
+            let mut v = 0x811c_9dc5u32;
+            for &(va, n) in r {
+                let there = at(m, va, n as usize).unwrap_or_else(|| panic!("{va:#x} is not mapped"));
+                let wrong = (s.load(std::sync::atomic::Ordering::Relaxed) && va >= smelt_kmd::import::GUEST_WINDOW.0) as u8;
+                for b in there.iter().chain([&wrong]) { v = (v ^ *b as u32).wrapping_mul(0x0100_0193) }
+            }
+            (v ^ v >> 8 ^ v >> 16 ^ v >> 24) as u8
+        })));
+        stale
+    }
+
+    /// The buffers of a recorded pass (20: vertices, read from its byte 0x1000 on; 21: indices), in one block of iOS's; what they held is what iDroid's copy holds from now on.
+    #[cfg(feature = "rings")]
+    pub(crate) fn in_block(rec: &mut reims_vgpu_vulkan::offload::PassRecord, b: &Arc<HostRegion>) {
+        use reims_vgpu_vulkan::offload::{RecBuffer, RecPages};
+        for (id, x) in &mut rec.buffers {
+            let (offset, bytes) = (if *id == 20 { UNUSED as u64 } else { 0x8020 }, x.bytes().unwrap());
+            write(b, offset as usize, &bytes);
+            let pages = RecPages { block: 11, address: b.ptr() as usize, length: b.len() as u64, offset, keep: Arc::new(()) };
+            *x = RecBuffer::new(x.len, move || Some(bytes.clone())).with_pages(Some(pages)).said_over_a_surface(Some(false));
+        }
+    }
+    /// A byte of the vertices that no draw reads, and one that is read.
+    #[cfg(feature = "rings")]
+    pub(crate) const UNUSED: usize = 0x4010;
+    #[cfg(feature = "rings")]
+    pub(crate) const USED: usize = UNUSED + 0x1000;
+
+    /// A dry turn whose job reads iOS's buffers in place. The fake GPU draws what it finds at the addresses the job names, into memory of ours and into iOS's image; the CPU's hands are on that memory. A job held
+    /// against itself is EQUAL whatever lies there, which is why the first turns of each shape are held against copies: there wrong bytes, stale ones and ones that iOS writes meanwhile all come out as another
+    /// picture, and what the CPU found in place says which of them can be ours.
+    #[cfg(feature = "rings")]
+    #[test]
+    fn a_dry_turn_in_place_is_held_against_copies() {
+        use crate::uishared::tests::case;
+        use crate::uishared::{into, into_against, Bytes, End, Maker, Turn, TurnEnd};
+        use std::cell::{Cell, RefCell};
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+
+        if !crate::uisession::tests::as_on_the_phone_with("uirings::tests::a_dry_turn_in_place_is_held_against_copies", &[]) { return }
+        /// Does `then` at the `n`th question whether the turn is still ours.
+        struct Asked<'a>(Cell<u32>, u32, &'a dyn Fn(), RefCell<Vec<TurnEnd>>);
+        impl Turn for Asked<'_> {
+            fn vulkan_drew(&self) -> bool { false }
+            fn wait(&self, _: Duration) -> Result<(), String> { self.0.set(self.0.get() + 1); if self.0.get() == self.1 { (self.2)() } Ok(()) }
+            fn done(&self, end: TurnEnd) { self.3.borrow_mut().push(end) }
+        }
+
+        let Some(mut c) = case(100, 36, 128) else { return };
+        let (k, w) = kicker(&c.dir, &c.base);
+        let mem = Mem::of(&c.sizes(), &w);
+        let stale = gpu(&w);
+        let (b, _held) = block(11, 0x1_0000);
+        in_block(&mut c.rec, &b);
+        let kinds = |load: bool, c: &crate::uishared::tests::Case| {
+            let (rec, plan, whole) = c.made();
+            let ui = Ui { buffers: crate::turn::buffers(&rec, &plan, true).unwrap(), textures: crate::turn::textures(&rec, &plan).unwrap(), ..whole };
+            assert!(ui.buffers.iter().all(|b| b.is_empty()), "both lie in the block");
+            let m = Maker { rings: true, ..c.maker(&k) };
+            let copies = || crate::turn::buffers(&rec, &plan, false);
+            // A vertex that is read; one that is not: its buffer goes on in front of where the draws begin.
+            let (used, unused) = (USED, UNUSED);
+            let (right, wrong) = ([1u8; 4], [9u8; 4]);
+            let set = |at: usize, v: &[u8]| write(&b, at, v);
+            let dry = |new: bool, asked: u32, then: &dyn Fn()| -> (End, usize) {
+                mem.at(30).fill(0x33);
+                let t = Asked(Cell::new(0), asked, then, Default::default());
+                let before = w.lock().unwrap().kicks.len();
+                let end = match new {
+                    true => into_against(&m, &rec, &plan, &ui, true, Some(&t), &mem, true, &mut |_| Ok(()), Some(&copies)),
+                    false => into(&m, &rec, &plan, &ui, true, Some(&t), &mem, true, &mut |_| Ok(())),
+                };
+                assert_eq!(*t.3.borrow(), [TurnEnd::Untouched]);
+                w.lock().unwrap().kicks[before..].iter_mut().for_each(|k| k.memory.clear());
+                let kicks = w.lock().unwrap().kicks.len() - before;
+                (end, kicks)
+            };
+            let none = || ();
+            let of = |e: &End| match e { End::Dry(d, _) => (d.pixels, None), End::Against(d, _, b) => (d.pixels, Some(*b)), e => panic!("{e:?}") };
+            let clean = |b: Option<Bytes>| b.is_some_and(|b| b.held() && !b.flat);
+
+            // As it should be: equal both ways, two jobs each.
+            let (old, new) = (dry(false, 0, &none), dry(true, 0, &none));
+            assert_eq!((of(&old.0), of(&new.0).0, old.1, new.1), ((0, None), 0, 2, 2), "load {load}: {old:?} {new:?}");
+            assert!(clean(of(&new.0).1));
+
+            // Other bytes in place than iDroid's copy has: held against itself the job is EQUAL, against the copies every pixel differs, and the CPU sees the bytes too.
+            set(used, &wrong);
+            let (old, new) = (dry(false, 0, &none), dry(true, 0, &none));
+            assert_eq!(of(&old.0), (0, None), "load {load}: this is what made the test needed");
+            let (pixels, bytes) = of(&new.0);
+            let bytes = bytes.unwrap();
+            assert!(pixels == 3600 && !bytes.held() && bytes.before == bytes.after && bytes.before.bytes == 4 && bytes.before.first == Some((bytes.before.first.unwrap().0, 0x1000)) && bytes.copy.bytes == 0, "load {load}: {new:?}");
+            set(used, &right);
+
+            // The CPU finds the right bytes and the GPU does not (a cache nobody wrote back): only this is surely ours.
+            stale.store(true, Relaxed);
+            let (old, new) = (dry(false, 0, &none), dry(true, 0, &none));
+            stale.store(false, Relaxed);
+            assert_eq!(of(&old.0), (0, None));
+            assert!(of(&new.0).0 == 3600 && clean(of(&new.0).1), "load {load}: {new:?}");
+
+            // iOS writes after the CPU looked and before the GPU reads: the last question comes right before the kick (the first is asked before any job is sent, the second for ours).
+            let last = 4;
+            let new = dry(true, last, &|| set(used, &wrong));
+            let bytes = of(&new.0).1.unwrap();
+            assert!(of(&new.0).0 == 3600 && bytes.before.bytes == 0 && bytes.after.bytes == 4 && !bytes.held(), "load {load}: {new:?}");
+            set(used, &right);
+
+            // What no draw reads may change: the pictures are equal, and the bytes are said all the same.
+            let new = dry(true, last, &|| set(unused, &wrong));
+            let bytes = of(&new.0).1.unwrap();
+            assert!(of(&new.0).0 == 0 && bytes.after.bytes == 4, "load {load}: {new:?}");
+            set(unused, &right);
+
+            // The copies cannot be read: nothing is sent, and the turn goes back.
+            let t = Asked(Cell::new(0), 0, &none, Default::default());
+            let end = into_against(&m, &rec, &plan, &ui, true, Some(&t), &mem, true, &mut |_| panic!("submitted"), Some(&|| Err(crate::uilive::No("ui-buffer".into(), "x".into()))));
+            assert!(matches!(&end, End::NotDrawn(n) if n.0 == "ui-buffer") && *t.3.borrow() == [TurnEnd::Untouched], "{end:?}");
+            // Not dry, or with nothing in place: nothing is held against anything.
+            mem.at(30).fill(0x33);
+            let t = Asked(Cell::new(0), 0, &none, Default::default());
+            assert_eq!(into_against(&m, &rec, &plan, &ui, true, Some(&t), &mem, false, &mut |_| Ok(()), Some(&copies)), End::Drawn);
+            let (off, whole) = (Maker { rings: false, ..c.maker(&k) }, Ui { buffers: copies().unwrap(), ..ui.clone() });
+            let t = Asked(Cell::new(0), 0, &none, Default::default());
+            assert!(matches!(into_against(&off, &rec, &plan, &whole, true, Some(&t), &mem, true, &mut |_| Ok(()), Some(&copies)), End::Dry(d, _) if d.pixels == 0));
+        };
+        for load in [false, true] {
+            if load { c.load() }
+            kinds(load, &c);
+        }
+        println!("KIND in place against copies: right, wrong from the start, stale for the GPU alone, written meanwhile, written where nobody reads");
     }
 
     /// An index past its vertex buffer is refused as ever, wherever the indices lie.

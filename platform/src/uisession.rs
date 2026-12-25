@@ -1409,7 +1409,7 @@ fn pages(len: usize) -> Result<HostRegion, ExecError> {
 // ---- Jobs without what never changes ----
 
 #[cfg(feature = "hybrid")]
-pub use maker::{burst, bursts, chain, done, fences, make, make_beside, whole, Drawn, Link, Made};
+pub use maker::{burst, bursts, chain, done, fences, make, make_anew, make_beside, whole, Drawn, Link, Made};
 
 /// `uipass::build`, `ReplayKicker::finish` and `uipass::check` for the session. The first two copy 3.4 MB for each job that are the same in all of them: pm4's own
 /// memory, and the program areas, mostly empty. Here a job is built on the part of pm4 that a job's words lie in; the rest goes into a slot when that is
@@ -1550,8 +1550,10 @@ mod maker {
                 Ok(job)
             };
             self.stamp = pipes.programs.stamp;
+            crate::uipool::data_us();
             let mut job = build()?;
             lap("build");
+            say("build-data-us", crate::uipool::data_us());
             if crate::uipool::due() {
                 let other = crate::uipool::copied(build)?;
                 if !crate::uipool::holds(&job.snap, &other.snap) {
@@ -1587,6 +1589,15 @@ mod maker {
             // Every executor, not the first alone: a job without the rest has memory missing.
             kicker.exec.ui_rest(m.rest.clone());
             m.make(base, kicker, pipes, ui, reload, outside)
+        })
+    }
+
+    /// [`make_beside`] past the kept jobs: made anew, and none is kept of it. For what a job is held against, which may itself be a kept one on its way.
+    pub fn make_anew(base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, outside: &Outside) -> Result<Made, String> {
+        MAKER.with_borrow_mut(|m| {
+            let m = m.get_or_insert_with(|| Maker::new(base));
+            kicker.exec.ui_rest(m.rest.clone());
+            m.anew(base, kicker, pipes, ui, reload, outside)
         })
     }
 
@@ -2016,6 +2027,8 @@ pub(crate) mod tests {
         /// Every job adds one to its target's first byte, as a pass that loads would draw over what is there.
         adds: bool,
         log: Vec<(&'static str, usize)>,
+        /// The byte a job fills its target with, out of what it found in its memory; the first pixel gets another, so that the picture has two colours.
+        pub(crate) draws: Option<Box<dyn Fn(&BTreeMap<u64, Vec<u8>>) -> u8 + Send>>,
         /// CPU memory given back while a job of its connection was running.
         freed_early: usize,
         /// Every range of CPU memory a connection had, by connection.
@@ -2026,7 +2039,7 @@ pub(crate) mod tests {
         /// Pages the GPU writes at the end of a job.
         writes: Vec<u64>,
         /// Other drivers' memory by its descriptor: address, bytes. An import without one here is refused.
-        dmabufs: BTreeMap<i32, (usize, usize)>,
+        pub(crate) dmabufs: BTreeMap<i32, (usize, usize)>,
         /// CPU memory of the kernel's: address, bytes. What a session leaves for good, a test gives back ([`World::clear`]).
         memory: BTreeMap<usize, usize>,
     }
@@ -2249,6 +2262,14 @@ pub(crate) mod tests {
                 if let (true, Some(t)) = (w.adds, w.kicks[n].maps.get(&crate::iosgpu::RELOCATED_TARGET_VA)) {
                     // SAFETY: as above.
                     unsafe { (t.0 as *mut u8).write((t.0 as *const u8).read().wrapping_add(1)) };
+                }
+                if let (Some(f), Some(t)) = (&w.draws, w.kicks[n].maps.get(&crate::iosgpu::RELOCATED_TARGET_VA)) {
+                    let v = f(&w.kicks[n].memory);
+                    // SAFETY: as above, of its whole length.
+                    unsafe {
+                        std::ptr::write_bytes(t.0 as *mut u8, v, t.1);
+                        std::ptr::write_bytes(t.0 as *mut u8, !v, 4);
+                    }
                 }
                 let own = w.writes.clone();
                 for va in own {

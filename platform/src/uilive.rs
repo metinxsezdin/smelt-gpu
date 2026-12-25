@@ -774,6 +774,12 @@ struct Counts {
 /// How long Vulkan waited in the turns, in microseconds, and what the ones into iOS's image did.
 #[derive(Default)]
 struct TurnSums {
+    /// Of the passes whose buffers are read where iOS wrote them, by size and shape: what came of the first ones, which are held against copies.
+    #[cfg(feature = "turn")]
+    against: BTreeMap<String, against::Against>,
+    /// One of them differed and nobody knows why: no buffer is read in place any more in this process.
+    #[cfg(feature = "turn")]
+    rings_off: bool,
     /// "real": left out of Vulkan's work, or meant to be; "dry": into iOS's image, and Vulkan drew; "beside".
     waits: BTreeMap<&'static str, Vec<u64>>,
     drawn: BTreeMap<String, u32>,
@@ -936,6 +942,8 @@ macro_rules! say { ($($t:tt)*) => { eprintln!("smelt-hybrid: ui: {}", format_arg
 
 #[cfg(feature = "rows")]
 mod row;
+#[cfg(feature = "turn")]
+mod against;
 
 impl Ui {
     fn new(settings: Settings, sampled: Sampled, worker: Sender<Message>) -> Ui {
@@ -1485,6 +1493,8 @@ impl State {
         say!("{}; {} passes waited since the last submit, {} passes ago; turns taken back {}", self.requests(), c.waiting - self.since.2.min(c.waiting), c.seen - self.since.1.min(c.seen), self.taken_back);
         if !self.kinds.is_empty() { say!("{}", self.by_kind()) }
         if let Some(l) = self.turns.line() { say!("{l}") }
+        #[cfg(feature = "turn")]
+        if !self.turns.against.is_empty() { say!("in place against copies, by shape: {:?}{}", self.turns.against, if self.turns.rings_off { "; off since one differed and nobody knows why" } else { "" }) }
         if self.landings.sent > 0 { say!("landings: {:?}", self.landings) }
         #[cfg(feature = "rows")]
         if self.rows.sent > 0 { say!("rows: {:?}", self.rows) }
@@ -2235,7 +2245,7 @@ impl Worker {
         // And only where iDroid said at the commit that nothing under way writes a buffer: what the GPU writes reaches iOS's own pages late, and `buffers` reads iDroid's copy.
         // Why not, by name: said once the job's line has begun.
         #[cfg(feature = "rings")]
-        let not = if !instead || !crate::uirings::on() { Some("") } else if !crate::turn::apart(&t.record, p) { Some("rings-maybe-picture") } else {
+        let not = if !instead || !crate::uirings::on() { Some("") } else if ui.state().turns.rings_off { Some("rings-off") } else if !crate::turn::apart(&t.record, p) { Some("rings-maybe-picture") } else {
             match crate::turn::commits::wait(turn.seq(), Duration::from_millis(100)) { Some(true) => None, Some(false) => Some("rings-not-final"), None => Some("rings-no-word") }
         };
         #[cfg(not(feature = "rings"))]
@@ -2284,6 +2294,7 @@ impl Worker {
             return self.landed(t, n, end, waited);
         }
         let mut kind = "beside";
+        let of = format!("{}x{} {}", p.width, p.height, p.shape);
         let end = if instead {
             // In Vulkan's stead only what was right in iOS's image while Vulkan drew behind it.
             let dry = ui.settings.dry || self.drawn.get() >= ui.settings.into || !ui.state().equal_dry.contains(&key);
@@ -2293,7 +2304,10 @@ impl Worker {
             kind = if dry { "dry" } else { "real" };
             let what = format!("into iOS's own image, {:?} Vulkan's pass{}", turn.kind(), if dry { ", dry" } else { "" });
             let intos = &self.intos;
-            crate::turn::into(&m, &t.record, p, &mut || describe(), equal, turn, self.cpu, dry, &mut |job: &Prepared| {
+            // The first dry ones of each shape whose buffers are read in place are held against copies: else such a job is held against itself (`against`).
+            let copies: crate::uishared::Copies<'_> = &|| crate::turn::buffers(&t.record, p, false);
+            let first = rings && dry && against::Against::due(ui.state().turns.against.get(&of));
+            crate::turn::into_against(&m, &t.record, p, &mut || describe(), equal, turn, self.cpu, dry, &mut |job: &Prepared| {
                 count(&what)?;
                 if !dry {
                     self.drawn.set(self.drawn.get() + 1);
@@ -2305,7 +2319,7 @@ impl Worker {
                     self.dump(&format!("into-{}", intos.get()), t, Some(&job.whole()), &[]);
                 }
                 Ok(())
-            })
+            }, first.then_some(copies))
         } else {
             crate::turn::beside(&m, &t.record, p, &mut || describe(), &self.look, turn, &mut |_: &Prepared, pics: &Pictures| count(&format!("beside, {} textures in place", pics.textures.len())))
         };
@@ -2360,6 +2374,28 @@ impl Worker {
                 }
                 let changed = loaded.map_or("a clearing pass".into(), |l| format!("the job changed {} pixels of what it loaded", l.changed));
                 say!("submit {n}: turn: DRY: iOS's image held what our own memory did, EQUAL, {} pixels; {changed}; Vulkan draws the pass", p.width * p.height);
+            }
+            End::Against(d, loaded, bytes) => {
+                let said = against::judged(&d, loaded, &bytes);
+                let line = s.turns.against.entry(of.clone()).or_default().add(&said, &d, &bytes, &of);
+                say!("submit {n}: turn: {line}");
+                match said {
+                    against::Said::Equal | against::Said::Nothing(_) => {
+                        s.counts.equal += 1;
+                        if said == against::Said::Equal && proves(s.barred(p), loaded.map(|l| l.changed), vert) { s.equal_dry.insert(key); }
+                    }
+                    // Not surely ours, and not harmless either: nothing is read in place any more.
+                    against::Said::Undecided(_) => {
+                        s.turns.rings_off = true;
+                        if bytes.ahead { crate::turn::no_more_early() }
+                        say!("rings: off for the rest of this process{}: a picture read in place was another than out of copies, and why is not known", if bytes.ahead { ", and no job is made at the commit any more" } else { "" });
+                    }
+                    against::Said::Different => {
+                        s.counts.different += 1;
+                        s.bar(&p.shape, &t.pipes);
+                        s.end(format!("submit {n} (pass {}, turn), dry: DIFFERENT: read in place the pass is another than out of copies: {d:?}", t.seq), true);
+                    }
+                }
             }
             End::Dry(d, Some(l)) if l.dropped => {
                 s.counts.different += 1;
@@ -2472,7 +2508,7 @@ impl Worker {
                 Sources::Moved => "a texture's memory holds something else now, so this says nothing",
                 Sources::Unknown => "the CPU cannot read the textures: perhaps written since",
             }),
-            End::Drawn | End::Dry(..) => {}
+            End::Drawn | End::Dry(..) | End::Against(..) => {}
             End::Over(why) => s.end(format!("submit {n} (pass {}, shared): {why}", t.seq), true),
         }
     }
@@ -2880,6 +2916,109 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         r
+    }
+
+    /// The worker itself, with turns as iDroid gives them: of a shape whose buffers are read in place the first 20 dry turns are held against copies, and no more; a picture that differs while other bytes lay in
+    /// place ends the reading in place and nothing else; one that differs although the CPU found the right bytes ends our submits.
+    #[cfg(feature = "rings")]
+    #[test]
+    fn the_first_turns_in_place_go_against_copies() {
+        use crate::uirings::tests::{block, gpu, in_block, write, Mem, USED};
+        use std::sync::atomic::Ordering;
+        if !uisession::tests::as_on_the_phone("uilive::tests::the_first_turns_in_place_go_against_copies") { return }
+        /// Vulkan draws once it may go on.
+        struct Events;
+        impl offload::TurnEvents for Events {
+            fn wait_done(&self, _: Duration) -> Result<bool, String> { Ok(true) }
+            fn leave_out(&self) { panic!("dry: Vulkan's pass is never left out") }
+            fn go_on(&self) {}
+            fn as_any(&self) -> &dyn std::any::Any { self }
+        }
+        let of = |a: &BTreeMap<String, against::Against>| { assert!(a.len() <= 1); a.values().next().copied().unwrap_or_default() };
+        let mut seq = 70_000;
+        for case_of in ["right", "wrong bytes in place", "wrong bytes, made at the commit", "stale for the GPU alone"] {
+            let early = case_of.ends_with("commit");
+            let (Some(mut c), Some((_, found))) = (crate::uishared::tests::case(100, 36, 128), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+            let (k, w) = uisession::tests::kicker(&c.dir, &c.base);
+            let mem: &'static Mem = Box::leak(Box::new(Mem::of(&c.sizes(), &w)));
+            let (b, _held) = block(11, 0x1_0000);
+            in_block(&mut c.rec, &b);
+            let settings = Settings { most: 99, each: 99, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false };
+            let (mut worker, ui, from) = worker(k, base().unwrap().1, settings, Pipes::default(), None, Box::new(move |_| Ok(found.clone())));
+            worker.cpu = mem;
+            std::thread::spawn(move || { crate::uirings::ON.set(true); crate::turn::APART.set(true); crate::turn::EARLY.set(early); worker.run(from) });
+            let mut exec = UiExec(ui.clone());
+            offer(&mut exec, &mut seq, &c.rec).unwrap();
+            // Proved by copies and from iOS's own memory, as after its first turn beside Vulkan's picture.
+            let p = plan(&c.rec, sampled).unwrap();
+            {
+                let mut s = ui.state();
+                s.equal(&p.shape, &[0], &[SHOWN]);
+                let prints = s.prints_of(&p).unwrap();
+                s.equal_in_place.insert(in_place(&p, &c.rec, &prints));
+            }
+            let stale = gpu(&w);
+            let mut rec = c.rec.clone();
+            (rec.after, rec.before) = (None, None);
+            rec.textures.values_mut().for_each(|t| t.late = None);
+            let mut turn = || {
+                seq += 1;
+                let (turns, id) = (offload::Turns::new(Duration::from_secs(60), true), Arc::new(0u8) as offload::TurnBufferId);
+                let turn = turns.give(seq, &rec, (true, true), &id, &|| Ok(Arc::new(Events) as _), &|n, r, a| ui.turned(n, r, a));
+                let Some(turn) = turn else { return false };
+                assert_eq!(turn.kind(), offload::TurnKind::Instead);
+                crate::turn::commits::told(&[seq], true);
+                turn.cell().encoded();
+                let rec = PassRecord { turn: Some(turn), ..rec.clone() };
+                exec.try_pass(&PassView { record: Some(Arc::new(rec)), seq, width: 100, height: 36, format: BGRA8, bytes_per_pixel: 4 }).unwrap();
+                let until = Instant::now() + Duration::from_secs(60);
+                while ui.state().turn != Turn::Idle { assert!(Instant::now() < until, "{case_of}: our thread"); std::thread::sleep(Duration::from_millis(2)) }
+                true
+            };
+            match case_of {
+                "right" => {
+                    let before = ui.state().counts.equal;
+                    for n in 1..=23 {
+                        assert!(turn(), "{n}: {:?}", ui.state().counts);
+                        let s = ui.state();
+                        let a = of(&s.turns.against);
+                        assert_eq!((a.sent, a.equal, a.undecided + a.different + a.nothing), (n.min(against::FIRST), n.min(against::FIRST), 0), "{n}: {:?}", s.counts);
+                        assert!(s.counts.equal == before + n && s.over.is_none() && !s.turns.rings_off, "{n}");
+                    }
+                    // After them a job is held against itself again, and wrong bytes are not seen: what the count is there for.
+                    write(&b, USED, &[9; 4]);
+                    assert!(turn());
+                    assert!(ui.state().counts.different == 0 && ui.state().over.is_none());
+                }
+                "wrong bytes in place" => {
+                    write(&b, USED, &[9; 4]);
+                    assert!(turn());
+                    { let s = ui.state(); assert!(s.turns.rings_off && of(&s.turns.against).undecided == 1 && s.counts.different == 0 && s.over.is_none(), "{:?}", s.turns.against) }
+                    // From now on out of copies: right, whatever lies in place.
+                    for _ in 0..2 { assert!(turn()) }
+                    let s = ui.state();
+                    assert!(of(&s.turns.against).sent == 1 && s.over.is_none() && s.counts.different == 0);
+                }
+                // Nobody knows whether the early reading or the reading in place is at fault: neither goes on.
+                "wrong bytes, made at the commit" => {
+                    assert!(turn());
+                    { let s = ui.state(); let a = of(&s.turns.against); assert!((a.equal, a.equal_ahead) == (1, 1) && !s.turns.rings_off, "{a:?}") }
+                    write(&b, USED, &[9; 4]);
+                    assert!(turn());
+                    { let s = ui.state(); assert!(s.turns.rings_off && of(&s.turns.against).undecided == 1 && s.over.is_none(), "{:?}", s.turns.against) }
+                    let before = crate::turn::EARLY_STOPS.load(Ordering::Relaxed);
+                    assert!(turn());
+                    assert_eq!(crate::turn::EARLY_STOPS.load(Ordering::Relaxed), before + 1, "the next job is not made at the commit");
+                }
+                _ => {
+                    stale.store(true, Ordering::Relaxed);
+                    assert!(turn());
+                    { let s = ui.state(); assert!(of(&s.turns.against).different == 1 && s.counts.different == 1 && s.over.is_some() && !s.turns.rings_off, "{:?}", s.turns.against) }
+                    assert!(!turn(), "nothing is asked for after that");
+                }
+            }
+            println!("KIND the worker, {case_of}: {:?}", ui.state().turns.against);
+        }
     }
 
     /// Record to compare and dump, on a GPU that draws nothing: its picture is the fill (0x5a), so a Vulkan picture of that is equal.
