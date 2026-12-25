@@ -238,6 +238,9 @@ fn cpu_us() -> u64 {
 fn free_mb() -> Option<u64> { free_of(&std::fs::read_to_string("/proc/meminfo").ok()?) }
 fn free_of(t: &str) -> Option<u64> { Some(t.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse::<u64>().ok()? / 1024) }
 
+/// What is free, if that is known and less than `least`.
+fn short(free: Option<u64>, least: u64) -> Option<u64> { free.filter(|f| *f < least) }
+
 /// The target of a pass at its own size, as a landing buffer with rows of its own has it (`uishared::Buffer::target`), and whether that is another than the usual one.
 fn own_target(d: &Desc, (w, h): (u32, u32)) -> (Desc, bool) {
     let (bpp, full) = (d.target.bytes_per_pixel(), d.target.bytes_per_pixel() * d.row_pixels() as u64);
@@ -247,6 +250,13 @@ fn own_target(d: &Desc, (w, h): (u32, u32)) -> (Desc, bool) {
     (n.layout.image, n.force) = (d.layout.image, true);
     n.layout.image_size = (own * h.next_multiple_of(32) as u64).next_multiple_of(0x1_0000);
     (n, true)
+}
+
+/// What the vendor's layout puts beside a target of this size and every job of ours brings along itself, both at one address: the kernel refuses the second, and that ends the session (136x48; none of
+/// the sizes of Settings in the logs up to landrows).
+fn clashes(d: &Desc, base: &IosBase) -> bool {
+    let l = &d.layout;
+    [(l.ta_buf, l.ta_buf_size), (l.extra, l.extra_size)].iter().filter(|x| x.1 > 0).any(|&(va, n)| base.snap.bufs.iter().any(|b| b.va < va + n && va < b.va + 4 * b.words.len() as u64))
 }
 
 /// Where the textures of a pass lie: each at an address of its own for as long as the slot lives, as iOS's in shared memory do. ASTC and two planes stay in the job.
@@ -298,6 +308,8 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
         let lay = |k: usize, tickets: &[u64], t: &mut Times| -> Result<u64, Ended> {
             let j = &jobs[k];
             let (s, out, texels) = &j.shots[n % j.shots.len()];
+            // The first round makes the slots, one a job: Android must not run short on the way.
+            if look && let Some(f) = short(free_mb(), FREE.1) { return Err((format!("SAYS NOTHING: {f} MB free before job {k}, at least {} are kept", FREE.1), false)) }
             let c = cpu_us();
             // As `turn::buffers` does out of iDroid's copy, every time: whole, into memory of its own.
             let ui = Pass { buffers: s.ui.buffers.iter().map(|b| Arc::new(b.to_vec())).collect(), ..s.ui.clone() };
@@ -365,7 +377,7 @@ fn own(jobs: &[Laid]) -> (usize, usize) {
 }
 
 /// The jobs of a picture out of what was kept for each step: a step without any gets the nearest of the others.
-fn jobs(kicker: &ReplayKicker, steps: &[Step], kept: Vec<Vec<Shot>>) -> Result<Vec<Laid>, String> {
+fn jobs(kicker: &ReplayKicker, base: &IosBase, steps: &[Step], kept: Vec<Vec<Shot>>) -> Result<Vec<Laid>, String> {
     let near = |k: usize| (0..steps.len()).filter(|&j| !kept[j].is_empty() && steps[j].kind.format == steps[k].kind.format)
         .min_by_key(|&j| (steps[j].area().abs_diff(steps[k].area()), steps[j].draws.abs_diff(steps[k].draws)));
     steps.iter().enumerate().map(|(k, step)| {
@@ -375,6 +387,10 @@ fn jobs(kicker: &ReplayKicker, steps: &[Step], kept: Vec<Vec<Shot>>) -> Result<V
         let format = uipass::target_format(kept[from][0].ui.format).ok_or("no such target")?;
         let usual = kicker.on(uipass::target_for(size.0, size.1), format);
         let (desc, own) = own_target(&usual.desc, size);
+        let (desc, own) = if own && clashes(&desc, base) {
+            say!("picture: pass {k}: {}x{} goes into the usual target: one of its own would lie over what every job has", size.0, size.1);
+            (usual.desc.clone(), false)
+        } else { (desc, own) };
         let mut at = smelt_kmd::import::GUEST_WINDOW.0;
         // A second one of another size would want another target.
         let shots = kept[from].iter().filter(|s| (s.ui.width, s.ui.height) == size).map(|s| { let (o, t) = outside(&s.ui, own, &mut at)?; Ok((s.clone(), o, t)) }).collect::<Result<Vec<_>, String>>()?;
@@ -436,7 +452,7 @@ fn timed(w: &mut Worker, steps: &[Step], kept: Vec<Vec<Shot>>, pipes: &std::coll
         let placed = w.ui.state().prints.get(i).copied().flatten();
         if w.used[i].is_none() || !placed.is_some_and(|p| w.pipes.print(&w.made[i]) == Some(p)) { return Err(nothing(format!("pipeline {i} is not where it was placed"))) }
     }
-    let jobs = jobs(&w.kicker, steps, kept).map_err(nothing)?;
+    let jobs = jobs(&w.kicker, &w.base, steps, kept).map_err(nothing)?;
     let (own, bytes) = (own(&jobs), jobs.iter().flat_map(|j| &j.shots).map(|(s, _, t)| s.picture.len() + t.iter().map(|t| t.bytes.len()).sum::<usize>()).sum::<usize>());
     say!("picture: {} jobs, their own passes {} % and draws {} %, {} with two frames, {} MB of pictures; free {:?} MB", jobs.len(), own.0, own.1, jobs.iter().filter(|j| j.shots.len() > 1).count(), bytes >> 20, free_mb());
     if own.0 < OWN || own.1 < OWN { return Err(nothing(format!("only {} % of the passes and {} % of the draws are the picture's own (at least {OWN})", own.0, own.1))) }
@@ -446,7 +462,6 @@ fn timed(w: &mut Worker, steps: &[Step], kept: Vec<Vec<Shot>>, pipes: &std::coll
     w.kicker.exec.ui_room(jobs.len());
     for n in 0..2 { round(&b, &jobs, n, Way::Laid, true)?; }
     say!("picture: laid out: {} slots, all pictures of two rounds EQUAL to the ones that were Vulkan's; free {:?} MB", jobs.len(), free_mb());
-    if free_mb().is_some_and(|f| f < FREE.1) { return Err(nothing("too little memory is left".into())) }
     let (still, moving) = rounds(&b, &jobs, Instant::now() + LONG, &quiet, &|| PASSES.load(Relaxed))?;
     // They still draw what they drew.
     round(&b, &jobs, 0, Way::Laid, true)?;
@@ -550,6 +565,7 @@ mod tests {
     fn small_things() {
         assert_eq!(free_of("MemTotal: 1 kB\nMemAvailable:    2097152 kB\n"), Some(2048));
         assert_eq!(free_of("nothing"), None);
+        assert_eq!([short(Some(699), 700), short(Some(700), 700), short(None, 700)], [Some(699), None, None]);
         // Each way twice in six, once in each half.
         let six: Vec<_> = (0..6).map(way).collect();
         for w in [Way::Row, Way::Laid, Way::Three] { assert!(six[..3].contains(&w) && six[3..].contains(&w)) }
@@ -586,7 +602,7 @@ mod tests {
         k.exec.ui_with(Slots { slots: 2, tails: true, look: false, append: false, timelines: false, fences: false });
         crate::uikeep::ON.set(true);
         let b = Bench { base: &base, pipes: &pipes, reload: None };
-        let laid = jobs(&k, &steps, kept).unwrap();
+        let laid = jobs(&k, &base, &steps, kept).unwrap();
         assert_eq!(own(&laid), (100, 100));
         assert_eq!(laid.iter().map(|j| (j.kicker.desc.target.width, j.kicker.desc.target.height)).filter(|s| *s != TARGET).collect::<Vec<_>>(), [(68, 72), (224, 112)]);
         warm(&b, &laid).unwrap();
@@ -615,8 +631,21 @@ mod tests {
         // One byte of one picture.
         let mut wrong = wrong;
         wrong[4][0].picture[7] ^= 1;
-        let (why, fault) = round(&b, &jobs(&k, &steps, wrong).unwrap(), 0, Way::Laid, true).unwrap_err();
+        let (why, fault) = round(&b, &jobs(&k, &base, &steps, wrong).unwrap(), 0, Way::Laid, true).unwrap_err();
         assert!(fault && why.starts_with("DIFFERENT: job 4 ") && why.contains(": 1 of "), "{why}");
+    }
+
+    /// Where a target of the pass's own size does not fit beside what every job has, it is the usual one; every size of Settings fits.
+    #[test]
+    fn no_target_lies_over_what_every_job_has() {
+        let Some((dir, base, ..)) = passes(1) else { return };
+        let (k, _) = kicker(&dir, &base);
+        let own = |size, format| own_target(&k.on(uipass::target_for(size.0, size.1), format).desc, size);
+        use smelt_cmd::desc::Format::{Bgra8, Rgba16f};
+        let (d, small) = own((136, 48), Bgra8);
+        assert!(small && clashes(&d, &base));
+        for size in [(512, 224), (256, 112), (128, 56), (64, 28), (32, 14), (16, 7), (104, 32), (52, 16), (26, 8), (68, 72), (34, 36), (17, 18), (8, 9), (178, 208), (126, 126), (164, 164)] { assert!(!clashes(&own(size, Bgra8).0, &base), "{size:?}") }
+        for size in [(390, 102), (390, 48), (390, 614), (92, 20), (42, 46), (280, 12)] { assert!(!clashes(&own(size, Rgba16f).0, &base), "{size:?}") }
     }
 
     /// A step nobody drew gets the nearest of its format, and is not called the picture's own.
@@ -626,12 +655,12 @@ mod tests {
         let (k, _) = kicker(&dir, &base);
         let draws: usize = steps.iter().map(|s| s.draws).sum();
         kept[1].clear();
-        let laid = jobs(&k, &steps, kept).unwrap();
+        let laid = jobs(&k, &base, &steps, kept).unwrap();
         assert!(laid[1].stands && laid[1].shots[0].0.ui.width == 224 && laid.iter().filter(|j| j.stands).count() == 1);
         assert_eq!(own(&laid), (75, 100 * (draws - steps[1].draws) / draws));
         let mut other = steps.clone();
         other[0].kind.format = RGBA16F;
-        assert!(jobs(&k, &other, vec![vec![]; 4]).err().unwrap().contains("nothing of its format"));
+        assert!(jobs(&k, &base, &other, vec![vec![]; 4]).err().unwrap().contains("nothing of its format"));
     }
 
     /// Bursts only while no pass goes by; a round into which one came does not count and ends its burst; while they do go by, single ones; and it ends when there are enough.
@@ -642,7 +671,7 @@ mod tests {
         let (k, w) = kicker(&dir, &base);
         crate::uikeep::ON.set(true);
         let b = Bench { base: &base, pipes: &pipes, reload: None };
-        let laid = jobs(&k, &steps, kept).unwrap();
+        let laid = jobs(&k, &base, &steps, kept).unwrap();
         warm(&b, &laid).unwrap();
         k.exec.ui_room(3);
         let kicks = || w.lock().unwrap().kicks.len();

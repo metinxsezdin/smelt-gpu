@@ -68,7 +68,7 @@ Prices: section 10 (medians of the phone by draws, mostly on a cold thread), for
 **Left out:** the look after the job and the end of a turn (1.3 ms a turn, cold), copies of what a row loads, the wait for a slot, two threads slowing each other down.
 
 **Too low as it stands, by a7648c1598bf253e4's reading (2026-12-25):**
-- *A kept pass is cheap only in the slot that had it last.* Today the first free slot that fits is taken, so in a row the jobs move on and everything that differs is written: `write` is 128 to 131 us (land3, land4) or 448 (fresh2) at the median, against the 36 to 76 reckoned with. For 23 passes that is **2 to 9 ms more, so "all, one row" is 11 to 18 until a slot is chosen by its last job.** That choice is built with the row.
+- *A kept pass is cheap only in the slot that had it last.* Today the first free slot that fits is taken, so in a row the jobs move on and everything that differs is written: `write` is 128 to 131 us (land3, land4) or 448 (fresh2) at the median, against the 36 to 76 reckoned with. For 23 passes that is **2 to 9 ms more, so "all, one row" is 11 to 18 until a slot is chosen by its last job.** That choice is in main since 77da70d, for kept jobs alone (`SMELT_UI_KEEP=1`), and has not run on the phone yet.
 - *The counting and the log's line of every job* (`counted`) are not in the table: 68 to 99 us at the median, 149 to 271 at 90 %, so 1.7 to 2.4 ms a picture if every pass had one.
 - *A new slot* costs 7 to 10 ms and comes with new programs: nothing in steady scrolling, a stutter where something new appears.
 - `target` and `invalidate` (1.2 to 1.6 and 0.3 to 0.5 ms) belong to the test. They are not in the 60 either.
@@ -121,6 +121,13 @@ Settings scrolling, 20.5 s, 1,933 pictures, 94 a second: **one pair of readings.
 **The second opinion, landrows** (the same bar, two valid pairs, 87 and 85 pictures a second): the app's thread 5.11 and 5.16, `rvg-lane` 2.93 and 3.74 (8.1 and 8.0 the three together), backboardd 3.47 and 3.55, `m2v-submit` 3.35 and 3.23, `m2v-complete` 2.33 and 2.09, gpu-host 19.5 and 18.9, ours 0.8.
 **By the bar that is "beside ours", where land5 said "ours first".** Within landrows the two pairs differ by a hundredth, between the runs the app's thread differs by a third, at like clocks of the cores (2.2 GHz on the middle ones in both). Why is not known. The higher one is to be reckoned with.
 *Expected:* backboardd as the longest, 4 to 6: **wrong**, it is the app, and lower. The window's thread 1 to 2: wrong, 0.47. Right: the lane, `m2v-submit`, `m2v-complete`, gpu-host as a whole (13 to 18), SpringBoard under 1, the waits, ours.
+
+### The run for the whole picture: `picture1` (written 2026-12-25, not run)
+What a picture's passes really cost our thread and the GPU, beside iOS: `platform/src/uilive/picture.rs` (feature `timing`, `SMELT_UI_PICTURE=1`, off), bar, reader and script in `$PVRSP/hybrid/picture`.
+- *No turn.* A turn for a whole picture would hold Vulkan for 5 to 16 ms [R], over the limit of 5 agreed with the user for shadow mode. So the passes of one real picture are first drawn by copies, as ever, and then go behind each other into memory of our own: for the GPU's time while Settings stands still
+  and Vulkan has nothing to do, for our thread's time also while it moves.
+- *Three ways:* all in one row; the same in three, as iDroid's cut by time leaves them; and each job made, laid and kicked before the next one, which also says how long a turn would have held Vulkan.
+- *What stays open even then:* a turn's own price, the hand-over between the drivers, jobs that read what the job before drew.
 
 ## 5. Expected and come out
 | written before | came out |
