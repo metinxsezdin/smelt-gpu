@@ -109,6 +109,8 @@ impl Shelf {
             *self.counts.get_mut().not.entry(why.split(": ").take(2).collect::<Vec<_>>().join(": ")).or_default() += 1;
             return Ok(None);
         }
+        // Said by itself: a proof makes the same job anew right after, so its line has both times for one pass at one moment.
+        crate::uisession::lap("patched");
         t.patches += 1;
         t.used = self.now;
         if t.patches <= PROOFS || t.patches.is_power_of_two() {

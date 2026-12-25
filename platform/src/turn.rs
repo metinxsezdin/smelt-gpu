@@ -366,7 +366,10 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
             ahead.set(side.committed(COMES) == Some(true));
             lap("committed");
         }
-        if ahead.get() { return Ok(()) }
+        if ahead.get() {
+            crate::uisession::say("made-ahead", 1);
+            return Ok(());
+        }
         side.take(COMES).map_err(|e| No("shared-fence".into(), e))?;
         lap("comes");
         Ok(())
