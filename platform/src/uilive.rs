@@ -1743,7 +1743,7 @@ impl Worker {
         let mut held = Default::default();
         let exec = Arc::clone(&self.kicker.exec);
         let idle = || exec.ui_idle();
-        let idle = crate::uirings::on().then_some((Duration::from_secs(1), &idle as &dyn Fn()));
+        let idle = crate::uirings::ever().then_some((Duration::from_secs(1), &idle as &dyn Fn()));
         while let Some(m) = uiqueue::next_or(&from, &mut held, Message::urgent, idle) {
             let ui = Arc::clone(&self.ui);
             match m {
@@ -2197,6 +2197,8 @@ impl Worker {
     #[cfg(feature = "turn")]
     fn in_turn(&mut self, t: &Taken, turn: &offload::SharedTurn) -> Result<(), No> {
         use crate::uishared::{End, Maker, Pictures, Prepared};
+        // What is asked of a way below, before the job's line begins, is this job's.
+        crate::ways::ahead();
         let (p, ui, mut n) = (&t.plan, Arc::clone(&self.ui), 0);
         // Into a landing buffer it goes as by copies, with a kicker of the pass's own format (RGBA16F too), made below.
         #[cfg(feature = "landing")]
@@ -2569,7 +2571,7 @@ pub fn install() {
     #[cfg(feature = "turn")]
     offload::set_turns(|n, r, aside| UI.get().and_then(|u| u.turned(n, r, aside)));
     #[cfg(feature = "commit")]
-    if crate::turn::early() || crate::uirings::on() { crate::turn::commits::hear() }
+    if crate::ways::EARLY.ever() || crate::uirings::ever() { crate::turn::commits::hear() }
     #[cfg(feature = "rows")]
     if std::env::var("SMELT_UI_ROW").is_ok_and(|v| v == "1") {
         if !uichain::wanted() || !uisession::on() { say!("rows: off: SMELT_UI_ROW needs SMELT_UI_CHAIN=1 and SMELT_UI_SESSION=1") } else {

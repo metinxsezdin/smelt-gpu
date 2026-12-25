@@ -73,13 +73,10 @@ impl<'a> Held<'a> {
     }
 }
 
-/// `SMELT_UI_EARLY=1` (off by default): a job into iOS's own image is made when its command buffer was committed, not when Vulkan has come to the turn, so Vulkan does not wait for the making.
+/// `SMELT_UI_EARLY=1` (off by default; `2`: `ways`): a job into iOS's own image is made when its command buffer was committed, not when Vulkan has come to the turn, so Vulkan does not wait for the making.
 /// SHARED-TARGETS.md, "The making off the one thread, and at the commit".
 #[cfg(not(test))]
-pub fn early() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SMELT_UI_EARLY").is_ok_and(|v| v == "1"))
-}
+pub fn early() -> bool { crate::ways::EARLY.on() }
 #[cfg(test)]
 thread_local!(static EARLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 #[cfg(test)]

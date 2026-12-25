@@ -22,8 +22,14 @@ pub static KEEP: Way = Way { var: "SMELT_UI_KEEP", name: "with-keep", by: By::Jo
 /// `SMELT_UI_CPU` and `SMELT_UI_HINT` (`cpu`).
 pub static CPU: Way = Way { var: "SMELT_UI_CPU", name: "with-cpu", by: By::Time, says: OnceLock::new() };
 pub static HINT: Way = Way { var: "SMELT_UI_HINT", name: "with-hint", by: By::Time, says: OnceLock::new() };
+/// `SMELT_UI_EARLY` (`turn::early`) and `SMELT_UI_RINGS` (`uirings`). By time, so in step with each other: a kept job is one of buffers in place or of copied ones, and by job every shape would
+/// be kept twice. What each of them does shows in another figure: the first in how long Vulkan waits, the second in the thread's own time.
+pub static EARLY: Way = Way { var: "SMELT_UI_EARLY", name: "with-early", by: By::Time, says: OnceLock::new() };
+pub static RINGS: Way = Way { var: "SMELT_UI_RINGS", name: "with-rings", by: By::Time, says: OnceLock::new() };
 
 thread_local!(static JOB: Cell<u64> = const { Cell::new(0) });
+// The next job was picked already ([`ahead`]).
+thread_local!(static PICKED: Cell<bool> = const { Cell::new(false) });
 
 /// splitmix64's last step.
 fn mixed(n: u64) -> u64 {
@@ -38,6 +44,9 @@ fn by_time(since: Duration) -> bool {
 }
 
 impl Way {
+    /// Whether any job may have it: for what is set up once.
+    pub fn ever(&self) -> bool { self.says() > 0 }
+
     fn says(&self) -> u8 {
         *self.says.get_or_init(|| std::env::var(self.var).ok().and_then(|v| v.trim().parse().ok()).filter(|v| *v < 3).unwrap_or(0))
     }
@@ -55,12 +64,19 @@ impl Way {
 
 thread_local!(static TIMED: Cell<bool> = const { Cell::new(false) });
 
-/// A job of this thread's begins: which of the switches that are turned about it has.
-pub fn next_job() -> impl Iterator<Item = (&'static str, bool)> {
+/// The ways of the job that begins next, for who asks before its [`next_job`]: that one finds them as they are here.
+pub fn ahead() {
     static START: OnceLock<Instant> = OnceLock::new();
     JOB.set(JOB.get() + 1);
     TIMED.set(by_time(START.get_or_init(Instant::now).elapsed()));
-    [&FAST, &KEEP, &CPU, &HINT].into_iter().filter(|w| w.says() == 2).map(|w| (w.name, w.on()))
+    PICKED.set(true);
+}
+
+/// A job of this thread's begins: which of the switches that are turned about it has.
+pub fn next_job() -> impl Iterator<Item = (&'static str, bool)> {
+    if !PICKED.get() { ahead() }
+    PICKED.set(false);
+    [&FAST, &KEEP, &CPU, &HINT, &EARLY, &RINGS].into_iter().filter(|w| w.says() == 2).map(|w| (w.name, w.on()))
 }
 
 #[cfg(test)]
@@ -85,5 +101,11 @@ mod tests {
         // None is turned about here: nothing is said, and a job is counted all the same.
         let was = JOB.get();
         assert_eq!((next_job().count(), JOB.get()), (0, was + 1));
+        // Asked for ahead: the job that begins then is that one, and the next another.
+        ahead();
+        let picked = (JOB.get(), TIMED.get());
+        assert_eq!((next_job().count(), (JOB.get(), TIMED.get()), picked.0), (0, picked, was + 2));
+        assert_eq!((next_job().count(), JOB.get()), (0, was + 3));
+        assert!(way(2, By::Time).ever() && way(1, By::Time).ever() && !way(0, By::Time).ever());
     }
 }

@@ -1,4 +1,4 @@
-//! `SMELT_UI_RINGS=1` (off by default, in the session only): what a pass of iOS's reads as vertices, indices and constants stays where iOS wrote it, and the GPU reads it there, instead of three copies: out of
+//! `SMELT_UI_RINGS=1` (off by default, in the session only; `2`: `ways`): what a pass of iOS's reads as vertices, indices and constants stays where iOS wrote it, and the GPU reads it there, instead of three copies: out of
 //! iOS's memory, into the job, into the slot (SHARED-TARGETS.md, "Buffers in place"). iOS's buffers lie in a few blocks of memory of this process; each is mapped for the GPU once and stays mapped
 //! ([`crate::uisession`], `Brought`), and only the buffers of the pass are written back out of the CPU's caches before the kick: without that the GPU sees what was there before (hostbuf, 2026-12-24).
 //!
@@ -92,10 +92,9 @@ pub fn clean(p: *const u8, len: usize) {
 }
 
 #[cfg(not(test))]
-pub fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SMELT_UI_RINGS").is_ok_and(|v| v == "1")) && crate::uisession::on()
-}
+pub fn on() -> bool { crate::ways::RINGS.on() && crate::uisession::on() }
+/// Whether any job may read them there.
+pub fn ever() -> bool { crate::ways::RINGS.ever() && crate::uisession::on() }
 #[cfg(test)]
 thread_local!(pub(crate) static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 #[cfg(test)]

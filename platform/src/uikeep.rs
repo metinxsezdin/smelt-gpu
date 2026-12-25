@@ -85,6 +85,8 @@ fn shape(asked: &Desc, pipes: &Pipes, ui: &Ui, outside: &Outside) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     (asked.target.width, asked.target.height, asked.layout.image, ui.format, ui.load, ui.undefined, ui.depth.is_some(), outside.own_size, pipes.programs.stamp, crate::uipass::spill_on()).hash(&mut h);
     (ui.buffers.len(), ui.textures.len(), ui.samplers.len()).hash(&mut h);
+    // Which buffers are read in place: with such ones and with copied ones it is another layout.
+    outside.buffers.keys().for_each(|i| i.hash(&mut h));
     ui.pipes.iter().for_each(|p| p.compiled.places.hash(&mut h));
     for (i, d) in ui.draws.iter().enumerate() {
         let before = i.checked_sub(1).map(|i| &ui.draws[i]);
