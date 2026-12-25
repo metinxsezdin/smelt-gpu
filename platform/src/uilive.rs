@@ -983,6 +983,9 @@ impl Ui {
         let look = s.look.take() == Some(seq);
         #[cfg(not(feature = "landing"))]
         let look = false;
+        // A row lacked one, of a pass like this.
+        #[cfg(feature = "rows")]
+        let (row, look) = { let row = s.rows.look.is_some() && plan.as_ref().is_ok_and(|p| s.rows.look.as_ref() == Some(&outline(p))); (row, look || row) };
         let ours = match plan {
             Err(why) => {
                 s.refuse(why);
@@ -995,6 +998,9 @@ impl Ui {
             }
             Ok(p) => self.turn(&mut s, seq, &p, rec.before.is_some()),
         };
+        // Kept until one of them is copied.
+        #[cfg(feature = "rows")]
+        if row && ours { s.rows.look = None }
         if let Some(l) = s.stands() { say!("{l}") }
         s.summary(false);
         ours
@@ -2581,6 +2587,10 @@ pub fn install() {
     #[cfg(feature = "rows")]
     if std::env::var("SMELT_UI_ROW").is_ok_and(|v| v == "1") {
         if !uichain::wanted() || !uisession::on() { say!("rows: off: SMELT_UI_ROW needs SMELT_UI_CHAIN=1 and SMELT_UI_SESSION=1") } else {
+            if std::env::var("SMELT_UI_ROW_DONTCARE").is_ok_and(|v| v == "1") && let Some(u) = UI.get() {
+                u.state().rows.dontcare = true;
+                say!("rows: passes of undefined contents too, once an equal copy had every pixel written (SMELT_UI_ROW_DONTCARE=1)");
+            }
             offload::set_rows(|r| UI.get().is_some_and(|u| u.row_asked(r)), |r, t| if let Some(u) = UI.get() { u.row_given(r, t) });
         }
     }
@@ -3790,9 +3800,22 @@ pub(crate) mod tests {
     #[cfg(feature = "rows")]
     #[test]
     fn a_row_goes_the_whole_way() {
+        if uisession::tests::as_on_the_phone("uilive::tests::a_row_goes_the_whole_way") { a_row(None) }
+    }
+
+    /// The same with a level that neither loads nor clears, the first or a later one: refused by name without its switch, and with it until an equal copy of just these draws had every pixel written.
+    /// That copy is asked for of the next such pass, three times at most.
+    #[cfg(feature = "rows")]
+    #[test]
+    fn a_row_with_undefined_contents_goes_the_whole_way() {
+        if uisession::tests::as_on_the_phone("uilive::tests::a_row_with_undefined_contents_goes_the_whole_way") { [0, 1].into_iter().for_each(|k| a_row(Some(k))) }
+    }
+
+    /// `dontcare`: the level of undefined contents.
+    #[cfg(feature = "rows")]
+    fn a_row(dontcare: Option<u32>) {
         use crate::uishared::tests::kicker;
         use std::sync::atomic::{AtomicU32, Ordering};
-        if !uisession::tests::as_on_the_phone("uilive::tests::a_row_goes_the_whole_way") { return }
         /// Vulkan draws all levels once it may go on, and its one copy is ready then.
         struct Events { on: AtomicU32, after: Late, theirs: Vec<u8>, row: usize }
         impl offload::TurnEvents for Events {
@@ -3809,7 +3832,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed_which(true, |p| p.fields.iter().any(|f| f.stage == Stage::Fragment && matches!(f.kind, Kind::Buffer { slot: 1, .. })))) else { return println!("SKIP: no pm4 or grabs") };
         let (w, h, levels) = (40u64, 120u64, 3u32);
         let blur = Arc::new(RecPipeline { fragment: Some(Arc::new(RecFn { name: "variable_blur_downsample_frag_lph".into(), ..Default::default() })), ..(*p).clone() });
-        let pass = |n: u32, asked: f32, all: Vec<u8>| level_pass(&blur, (w, h, levels), n, asked, all);
+        let pass = |n: u32, asked: f32, all: Vec<u8>| { let mut r = level_pass(&blur, (w, h, levels), n, asked, all); if dontcare == Some(n) { r.colors[0].load = DONTCARE } r };
         // All levels, untouched by "the GPU" but for one pixel in the second row of each.
         let theirs = |v: u8| -> Vec<u8> { (0..levels).flat_map(|n| { let (w, h) = ((w >> n) as usize, (h >> n) as usize); let mut b = vec![crate::iosgpu::UNWRITTEN; w * h * 4]; b[4 * w + 9] = v; b }).collect() };
         let size = (780 * 4 * 1740u64).next_multiple_of(0x10000);
@@ -3840,16 +3863,51 @@ pub(crate) mod tests {
             ui.state().equal(&p.shape, &[0], &[SHOWN]);
         }
         let refused = |c: &str| ui.state().counts.refused.get(c).map_or(0, |x| x.0);
+        if dontcare.is_some() {
+            let was = refused("row-undefined");
+            assert!(!ui.row_asked(&row(9000, right, &Late::default(), before())) && refused("row-undefined") == was + 1 && ui.state().rows.look.is_none(), "off by default: {:?}", ui.state().counts.refused);
+            ui.state().rows.dontcare = true;
+        }
+        let was = refused("row-undefined");
         // By name, and nothing is given to us.
         assert!(!ui.row_asked(&row(9000, right, &Late::default(), [vec![], vec![None; 3], vec![Some(0), Some(1), None]])) && refused("row-level") == 1);
         assert!(!ui.row_asked(&{ let mut r = row(9000, right, &Late::default(), before()); r.passes[1].drawn.clear(); r }) && refused("row-level") == 2);
         assert!(!ui.row_asked(&{ let mut r = row(9000, right, &Late::default(), before()); Arc::make_mut(&mut r.passes[0].record).colors[0].load = 1; r }) && refused("row-load") == 1, "{:?}", ui.state().counts.refused);
+        if let Some(k) = dontcare {
+            let this = pass(k, right[k as usize], whole.clone());
+            let just = outline(&plan(&this, sampled).unwrap());
+            assert_eq!(ui.state().whole.get(&just), Some(&(true, 1)), "the copy above wrote every pixel");
+            // No copy yet, or one that left pixels out: the next such pass is copied although its shape is proved, no other one, and then none any more.
+            let idle = |s: &mut State| (s.turn, s.vulkan_waits) = (Turn::Idle, false);
+            let other = pass(2, right[2], whole.clone());
+            for known in [None, Some((false, 1)), Some((false, WHOLE_TRIES - 1))] {
+                { let mut s = ui.state(); s.whole.remove(&just); if let Some(x) = known { s.whole.insert(just.clone(), x); } }
+                assert!(!ui.row_asked(&row(9000, right, &Late::default(), before())) && ui.state().turn == Turn::Idle, "{known:?}");
+                assert!(!ui.after(9101, &other) && ui.state().rows.look.is_some(), "{known:?}: another pass is copied");
+                assert!(ui.after(9102, &this) && ui.state().rows.look.is_none(), "{known:?}: it is not copied");
+                idle(&mut ui.state());
+                assert!(!ui.after(9103, &this), "{known:?}: copied again, and nobody asked");
+            }
+            assert_eq!(refused("row-undefined"), was);
+            ui.state().whole.insert(just.clone(), (false, WHOLE_TRIES));
+            assert!(!ui.row_asked(&row(9000, right, &Late::default(), before())) && refused("row-undefined") == was + 1 && ui.state().rows.look.is_none() && !ui.after(9104, &this), "no more copies");
+            // Of other draws than those that were seen.
+            ui.state().whole.insert(just.clone(), (true, 1));
+            let mut r = row(9000, right, &Late::default(), before());
+            let Some(RecCmd::DrawIndexed { count, .. }) = Arc::make_mut(&mut r.passes[k as usize].record).cmds.last_mut() else { panic!() };
+            *count = 3;
+            assert!(!ui.row_asked(&r) && ui.state().turn == Turn::Idle, "fewer corners: another pass");
+            ui.state().rows.look = None;
+        }
         assert!(!ui.row_asked(&{ let mut r = row(9000, right, &Late::default(), before()); let one = offload::RowPass { seq: 9, record: r.passes[2].record.clone(), drawn: r.passes[2].drawn.clone() }; r.passes.push(one); r }) && refused("row-slots") == 1);
         assert_eq!(ui.state().turn, Turn::Idle);
 
         // What "the GPU" changed in each buffer; what the data say of the levels; good, nothing, different; jobs sent.
         let pixel = 780 * 4 + 9;
-        for (n, ours, asked, want, kicks) in [(1u32, vec![], right, [0, 1, 0], 3), (2, vec![(pixel, 9)], right, [1, 1, 0], 3), (3, vec![(pixel, 9)], [9.0, 0.0, 0.0], [1, 1, 0], 2), (4, vec![(pixel, 1)], right, [1, 1, 1], 3)] {
+        let mut runs = vec![(1u32, vec![], right, [0, 1, 0], 3), (2, vec![(pixel, 9)], right, [1, 1, 0], 3), (3, vec![(pixel, 9)], [9.0, 0.0, 0.0], [1, 1, 0], 2), (4, vec![(pixel, 1)], right, [1, 1, 1], 3)];
+        // Between the asking and the drawing a copy of these draws shows a pixel left out: nothing is sent.
+        if dontcare.is_some() { runs.insert(3, (5, vec![(pixel, 9)], right, [1, 1, 0], 0)) }
+        for (n, ours, asked, want, kicks) in runs {
             std::thread::sleep(Duration::from_millis(260));
             *LANDED.lock().unwrap() = ours;
             seen.lock().unwrap().order.clear();
@@ -3867,6 +3925,8 @@ pub(crate) mod tests {
             let (turns, id) = (offload::Turns::new(Duration::from_secs(60), true), Arc::new(0u8) as offload::TurnBufferId);
             let turn = turns.give(seq, &r.passes[2].record, (false, true), &id, &|| Ok(events.clone() as _), &|_, _, _| Some(offload::TurnKind::Instead)).expect("a turn");
             turn.cell().encoded();
+            let just = dontcare.map(|k| outline(&plan(&r.passes[k as usize].record, sampled).unwrap()));
+            if n == 5 { ui.state().whole.insert(just.clone().unwrap(), (false, 2)); }
             ui.row_given(r, turn);
             let until = Instant::now() + Duration::from_secs(60);
             while ui.state().turn != Turn::Idle || Arc::strong_count(&keep) > 1 {
@@ -3877,7 +3937,12 @@ pub(crate) mod tests {
             assert!(did.matches("kick").count() == kicks && events.on.load(Ordering::SeqCst) == 1, "{n}: {did}");
             let s = ui.state();
             assert_eq!(([s.rows.good, s.rows.nothing, s.rows.different], s.over.is_none()), (want, true), "{n}: {:?}", s.counts.refused);
-            println!("KIND a row the whole way, {n}: {did}");
+            drop(s);
+            if n == 5 {
+                assert_eq!(refused("row-undefined"), was + 2);
+                ui.state().whole.insert(just.unwrap(), (true, 3));
+            }
+            println!("KIND a row the whole way{}, {n}: {did}", dontcare.map_or(String::new(), |k| format!(", level {k} of undefined contents")));
         }
         assert_eq!(refused("ui-chain-level"), 1, "the third row's data named level 0 for the pass into level 2");
         std::thread::sleep(Duration::from_millis(260));
