@@ -1987,7 +1987,7 @@ pub(crate) mod tests {
 
     thread_local! {
         /// Whole slots read back on this thread: free ones, and those whose job just ended.
-        pub(super) static READ_BACK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+        pub(crate) static READ_BACK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     }
 
     /// The fake GPU's side of every connection: what is mapped, what was kicked, which fences are open.

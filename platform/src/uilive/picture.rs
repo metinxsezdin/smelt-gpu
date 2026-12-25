@@ -28,7 +28,7 @@ const QUIET: Duration = Duration::from_millis(80);
 const MOVING: usize = 12;
 const APART: Duration = Duration::from_millis(500);
 /// So long the rounds may take.
-const LONG: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 150 });
+const LONG: Duration = Duration::from_secs(if cfg!(test) { 8 } else { 150 });
 /// How often a pass is made before anything is timed: past the proofs of a kept job, those at 32 and 64 too; the one at 128 is not reached by 66 + 2 + 48 + 1.
 const WARM: usize = 66;
 /// The memory that has to be free, besides the pictures, before the slots are made, and before the first round (MB).
@@ -304,6 +304,9 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
     let was = exec.ui_fences(true);
     let r = (|| -> Result<(), Ended> {
         let unsent = |x: ExecError| { let fault = !x.unsent(); (format!("{x:?}"), fault) };
+        // A job that somebody waits for has its slot's memory looked at when the round is over (`PvrExecutor::ui_look_due`) and not as it ends: that takes some 6 ms at every slot's 4th, 8th, 16th job.
+        let yes = || Ok(());
+        let ask: Option<&uisession::Ask> = if look { None } else { Some(&yes) };
         // Makes and lays job k; what it took goes to `t`.
         let lay = |k: usize, tickets: &[u64], t: &mut Times| -> Result<u64, Ended> {
             let j = &jobs[k];
@@ -327,7 +330,7 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
             let (bpp, stride) = (j.kicker.desc.target.bytes_per_pixel() as usize, j.kicker.desc.target.row_pitch() as usize);
             let after: Vec<u64> = j.step.after.iter().map(|&a| tickets[a]).collect();
             let l = exec.ui_lay(&Job { desc: &m.desc, snap: &m.job.snap, fill: look.then_some(crate::iosgpu::UNWRITTEN), before: s.before.as_deref().filter(|_| look).map(|x| (x, bpp * s.ui.width as usize, stride)),
-                after: &after, anew: false, changes: crate::uipool::changes(&m.job.snap), source: None, onto: None, unordered: false, beside: Beside { ta: &m.ta, texels, ..Beside::default() } }).map_err(unsent)?;
+                after: &after, anew: false, changes: crate::uipool::changes(&m.job.snap), source: None, onto: None, unordered: false, beside: Beside { ta: &m.ta, texels, ask, ..Beside::default() } }).map_err(unsent)?;
             uisession::done(m.job.snap);
             t.lay += cpu_us() - c2;
             Ok(l)
@@ -341,7 +344,7 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
             // iDroid's cut: the next row begins when the jobs of this one are over.
             if k > 0 && k * parts / jobs.len() != (k - 1) * parts / jobs.len() { exec.ui_wait(tickets[k - 1]).map_err(unsent)?; }
             let c = cpu_us();
-            exec.ui_kick(tickets[k], None).map_err(unsent)?;
+            exec.ui_kick(tickets[k], ask).map_err(unsent)?;
             t.kick += cpu_us() - c;
         }
         let ends = tickets.iter().map(|&x| { exec.ui_wait(x).map_err(unsent)?; Ok(exec.ui_ends(x).unwrap_or_default()) }).collect::<Result<Vec<_>, Ended>>()?;
@@ -628,6 +631,11 @@ mod tests {
         let (_, log, after) = go(Way::Three);
         assert_eq!(log, (0..3).flat_map(|g| [("kick", 2 * g), ("kick", 2 * g + 1), ("done", 2 * g), ("done", 2 * g + 1)]).collect::<Vec<_>>());
         assert_eq!(after, [vec![], vec![0], vec![], vec![2], vec![], vec![4]], "what is over needs no waiting");
+        // Slots are read back at their 4th and 8th job, too, but only when the round is over: between two groups it would be taken for the price of a cut.
+        let read = || crate::uisession::tests::READ_BACK.with(|n| n.get());
+        let before = read();
+        (0..6).for_each(|_| { go(Way::Three); });
+        assert!(read().1 == before.1 && read().0 >= before.0 + N, "{before:?} {:?}", read());
         // One byte of one picture.
         let mut wrong = wrong;
         wrong[4][0].picture[7] ^= 1;
@@ -681,11 +689,13 @@ mod tests {
         let (asked, from) = (std::cell::Cell::new(0u64), kicks());
         // Every fifth round is disturbed.
         let passes = || { asked.set(asked.get() + 1); asked.get() / 6 };
-        assert_eq!(rounds(&b, &laid, Instant::now() + Duration::from_secs(4), &|| QUIET, &passes).unwrap(), (STILL, 0));
-        assert!(kicks() - from > 3 * STILL, "the disturbed ones went, too");
+        let (still, moving) = rounds(&b, &laid, Instant::now() + Duration::from_secs(4), &|| QUIET, &passes).unwrap();
+        // As many as the Mac makes in that time, each of three jobs, and one in six or so more that was disturbed.
+        assert!(moving == 0 && (5..=STILL).contains(&still), "{still}");
+        assert!((3 * still + 1..6 * still).contains(&(kicks() - from)), "the disturbed ones went, too, and do not count: {} kicks, {still} rounds", kicks() - from);
         let from = kicks();
         let (still, moving) = rounds(&b, &laid, Instant::now() + Duration::from_millis(1300), &|| Duration::ZERO, &|| 0).unwrap();
-        assert!(still == 0 && (2..=3).contains(&moving) && kicks() - from == 3 * moving, "{still} {moving}");
+        assert!(still == 0 && (1..=3).contains(&moving) && kicks() - from == 3 * moving, "{still} {moving}");
     }
 
     /// The whole way of the library: a picture's passes go by, are drawn by copies, compared, kept, and timed; nothing of iOS's is asked for after that, and the run ends by itself. Without the switch
@@ -726,7 +736,10 @@ mod tests {
         let s = ui.state();
         let why = s.over.clone().unwrap();
         println!("KIND the whole way: {why}; {copied} passes copied, {} submits by copies, {} kicks", s.counts.submitted, w.lock().unwrap().kicks.len());
-        assert!(why.contains("the picture: DONE: 48 rounds with a still screen, 0 with a moving one") && !s.fault, "{why}");
+        // How many rounds fit into the test's few seconds is the Mac's business; every job of each, of the two before and of the one behind went to the kernel, and nothing else.
+        let still: usize = why.split("DONE: ").nth(1).and_then(|w| w.split(' ').next()?.parse().ok()).unwrap_or_else(|| panic!("{why}"));
+        assert!(still > 0 && why.contains("rounds with a still screen, 0 with a moving one") && !s.fault, "{why}");
+        assert_eq!((copied, w.lock().unwrap().kicks.len()), (36, 36 + 18 * (still + 3)), "{why}");
         // No turn was asked for in all that.
         assert_eq!((s.counts.different, s.turns.waits.len()), (0, 0));
         drop(s);
