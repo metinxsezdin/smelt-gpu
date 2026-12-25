@@ -457,7 +457,7 @@ The blended programs match captures; none of them has run on the GPU yet (pm2 to
 
 ### Honest drawable share: 40,639 of 135,490 binds = 30.0 % (28,661 blended, 11,978 not; 23 states)
 Round 4 had 10,955. three_targets.blended (with rgba8) brings 28,628, moved_sample with it 30, repeat 1,026; three_targets confirms the 10,955 themselves.
-1,974 of the binds are pipelines with two targets; captured are one and three.
+1,974 of the binds are pipelines with two targets; captured are one and three. (Then. learn7 captured two and three later: `f_t2_*`, `f_t3_*`.)
 Still refused for the missing rule: 239 binds (h * s.r x3, s.r and s.rrrr). So for the shapes known today it is worth 0.2 %. Its use is later: 25,700 other
 binds blend and still lack their unblended program (dither, rounded shapes, paths).
 
@@ -1109,3 +1109,37 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
 - *Not decoded:* the group that takes the noise's amount (15203390 819008xx: one bit, seen with registers 2 and 6), and the 64-bit sums that make the place.
 - `edrfrag.rs`: capaddr `e_k`, 147 words, with the two scales and the noise's pair in other registers; the amount, the least alpha and both addresses stay where they were captured. Block: 8 words from register 2. By the readers the values that go into either
   table and the end have iOS's roundings; the look-ups are whole numbers, which they do not see. SMELT_UI_OWN_EDR, off by default. **No picture yet.**
+
+## 2026-12-25: what is left of iOS's fragment binds, and the next program (571d28)
+Counted anew with learn4work's `share.py` (joint1 and joint3c; a program counts by EQUAL passes that say something): 92,315 of run1's 135,490 binds, 68.1 %. With the blur (8b2161, **5,675** binds; 5,708 further up was another count) 97,990 = **72.3 %**.
+*Not in that count, and shown:* `displayPresentFragment`, 1,877 binds (1.39 %). The recording has neither a library nor a colour state for it, so the table gives it no weight; our program of it was EQUAL in 40 of 40 passes of joint1 and 39 of 39 of joint3c.
+| Program | Binds | Share | Where it stands |
+|---|---|---|---|
+| 8b2161 `variable_blur_downsample` | 5,675 | 4.19 % | ours, one picture (blurpic2); shadow run ready (`blurbar.py`) |
+| 80d4bb, b20a27: the rims | 1,986 + 1,979 | 2.93 % | ours, no picture yet (rimpic3) |
+| 4848f9 `luma_boost` | 1,876 | 1.38 % | ours, picture right (lumapic); shadow run next |
+| e450fc `edr_scale` | 1,876 | 1.38 % | ours, no picture yet (edrpic) |
+| eb24da `fixed_frag`, 28 = 0x44 | 1,383 | 1.02 % | nothing: a discard, and its function was not read |
+| 571d28 `fixed_frag`, two colours, 49 = 5 | 1,381 | 1.02 % | **ours since today, behind SMELT_UI_OWN_CLAMP; no picture** |
+| db1053 `glass_background_cr` | 1,343 | 0.99 % | nothing: 2,124 words, samples inside of branches |
+| 35d78b `fixed_frag`, 47 = 1 | 1,338 | 0.99 % | ours is compiled, not on the list: see below |
+| b01dab `fixed_frag`, blended | 1,338 | 0.99 % | ours is compiled and leaves out roundings; the reader refuses the vendor's ("a half before the tail") |
+| 8fa8be `fixed_frag`, into RGBA16F | 1,192 | 0.88 % | nothing: no program of the vendor's in the cache |
+| 4f5466, 49bc57, b6b4fb, d837fe `fixed_frag`; 9e45f9 glass; b71655, 9c28e6 | 1,163 to 766 | 4.6 % | each by itself under 0.9 % |
+With all of ours that are built, and shown: blur, luma_boost, rims, edr_scale 78.0 %; 571d28 79.0 %; 35d78b 80.0 %.
+- *571d28:* a coordinate kept inside of the rectangle at bytes 192 to 207 of buffer 1, one sample with the bias at byte 0 of buffer 2, handed on as it is. Our compiler made its sixteen words already; the run refused them as own-unseen, for one thing cannot be read in
+  iOS's live program: out of which bytes it has its constants. No field is open: the sixteen words are the vendor's own for the same function in a pass of two colours (learn7 `f_t2_cl_id`, and `f_t3_cl_id` with three), with the same transfers.
+  Its passes are one draw into a cleared target, 30 to 40 a run, so a shadow run by itself can show it (`clampbar.py`).
+- *35d78b costs no program at all:* the vendor's 94 words and our 15 are, word for word, those of e711c31e, which is on the list of uiown-seen.txt; what the two are described to read is the same too. The judge refuses only because iOS's module has a choice between a half
+  and the same half times 1.0. **Not added:** that list also says what may be drawn in a turn, into iOS's own image. e711c31e itself was not drawn by us in own9, own10, joint1 or joint3c.
+- *eb24da needs* a reading of its function first, and what the group 800041dc and bit 26 of the state's item 1 do, or another way to do without the discard, as the rims have. The bit is not decoded. What would show it: compile-only captures of one shader with a discard
+  in the eight forms of three things: OpKill or a demotion, depth state set per draw or not, a render pass with ordered reads or dynamic rendering.
+
+## 2026-12-25: the rims, edr_scale and luma_boost are iOS's (rimpic3, edrpic, ownluma1), each read by its frozen bar
+- *rimpic3:* the two rims of a pass that iOS had (step4c, the job as recorded): 12,398 pixels changed, ours the same in every bit; then 16 draws of the table: 81,535 changed, 0 of 1,357,200 pixels differ. So leaving the discard out is right for these draws, in the
+  state 022e0f00, with reciprocals made by the CPU. The model, for the first time against a picture, was at most 1 step off.
+- *edrpic:* 16 draws with iOS's tables, random ones and tables of the halves themselves: 0 of 1,357,200 pixels differ. The first program of ours that loads from memory by itself.
+- *ownluma1* (beside iOS, home and Settings): 56 passes with luma_boost, all by our program, 55 EQUAL with changed pixels in 11 kinds, 1 EQUAL that says nothing, none different: PASSED. The bar also asks for the kept dumps with a boost of 0; none of the run's dumps
+  has a pass with luma_boost, so that could not be looked at.
+- *Share of run1's fragment binds shown by EQUAL passes in iOS:* 92,315 + 1,876 (luma_boost) = 94,191 = 69.5 %. The rims (2.93 %) and edr_scale (1.38 %) have their pictures and no run beside iOS yet; for the rims that run needs the reader's fix (a push block
+  lies in memory), which library run-1f4871b does not have: a pass that begins with a corner would be refused there.

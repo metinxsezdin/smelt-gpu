@@ -105,13 +105,13 @@ const INPLACE: [(&str, &str, &str); 2] = [
 /// an XR texel, which iOS's program does by a word of each draw: [`FORMATS`] has no such format, and that is asked of every draw ([`Data::misfit`]).
 const BLUR: (&str, &str, &str) = ("66842937", "3541f89d2cfeac554530efc26bab191d2454f302e669b8837fc5eb1f4325c234", "6327bb34b7c6f7fd0aa67e2eaa2e3ee295aa8651f54ed60dae7e258e58d91b56");
 /// iOS's four rims of light, along a box and along its rounded corner (`rimfrag`, 1.46 and 1.47 % of the fragment binds): by a switch of their own, `SMELT_UI_OWN_RIMS=1`. Right only under conditions of each draw, which
-/// come with them ([`Placed::conditions`]). **They leave out the discard that iOS's have**, and no picture has shown them yet (rimpic and rimpic2, 2026-12-25, had their quads wrong and say nothing).
+/// come with them ([`Placed::conditions`]). **They leave out the discard that iOS's have**, and still drew iOS's picture bit for bit: a recorded pass of iOS's and 16 draws over noise (rimpic3, 2026-12-25), in the state [`PLAIN`].
 const RIMS: [(&str, &str, &str); 2] = [
     ("a36a4177", "953003421f184d4a4dfdce7bd5995be64aa9af136374d57b62079f1026a90c42", "806e7426a8e26f564d2a58421550761ba09097d737870d781d58ff29ca080c96"),
     ("7ce1a09a", "d7ebecb31becf8f2fde5dd275fd1f29534fb6992720e17b8421309ec68beeb28", "d5ce73e65ea60cafb6b7ebb14a1c31f147d5a7a81857cd47af3d082451b90174"),
 ];
 /// The group by which a program says which of its pixels stay, and the bit of the state's item 1 that goes with it: of the 822 pipelines in the phone's cache 115 have the bit, and just those programs the group, once each.
-/// (Two captures of ours with a discard have the group and not the bit, so what the bit alone does is **not decoded**, and no picture has shown it.) So a program of ours without the group gets
+/// (Two captures of ours with a discard have the group and not the bit, so what the bit alone does is **not decoded**; our rims without group and bit draw as iOS's do.) So a program of ours without the group gets
 /// the state the vendor gives programs without it: [`PLAIN`].
 const FEEDBACK: (u32, u32) = (0x8000_41dc, 1 << 26);
 /// Item 1 of the state of every such program that works in place: 693 pipelines of the cache, and the captures of our two rims themselves (caprims3 `b_s`, `c_s`). Item 1 of iOS's rims is [`HELD`], the rest of the state is the same.
@@ -136,8 +136,13 @@ const LUMA: (&str, &str, &str) = ("ee0ec3ac", "5e9727b03e68a4e8ec1b03bfe5004a491
 const CURVE_FORMAT: u32 = 10;
 
 /// iOS's edr_scale (`edrfrag`, 1.38 % of the fragment binds), which looks every colour up in two tables in memory and writes every pixel again: by a switch of its own, `SMELT_UI_OWN_EDR=1`. Our compiler does not lower
-/// the function, so it is known by its pipeline, as the rims are. **No picture has shown it yet.**
+/// the function, so it is known by its pipeline, as the rims are. It drew iOS's picture bit for bit in 16 draws with three pairs of tables (edrpic, 2026-12-25).
 const EDR: (&str, &str, &str) = ("e24709f7", "8e048bce1cb95508115a2739f6fb7cd1ca321f498ead5eda44cced1c238d234e", "7f3e23b2c2f3bfc6f97b2137db0803682f93fe6eaa3174229d69b2607d347ea1");
+
+/// A texel at a coordinate that is kept inside of a rectangle, handed on as it is, in a pass of two colours (`fixed_frag` 571d28, 1.02 % of the fragment binds): by a switch of its own, `SMELT_UI_OWN_CLAMP=1`. The words are the
+/// ones our compiler makes, and all sixteen are the vendor's own for the same function in a pass of two colours (learn7 `f_t2_cl_id`). In iOS's live program one thing is not to be seen: out of which bytes it has the rectangle and
+/// the bias. So a picture must show that, and until one has it is not on the list of [`SEEN`].
+const CLAMP: (&str, &str, &str) = ("1bbbfbe2", "fbe554393cd072975f9c032fa66799ee8d4e2373a6ec3de36d8e16b824446f31", "145dead06207956c0945a45d4d1cdf0fb2f90af359d6fe67b4c36a4b4225e153");
 
 /// What colour 0 holds before a pass whose first draw must cover all of it (BGRA8, no colour of iOS's boot).
 pub const MARK: u32 = 0xff35_c2e7;
@@ -160,6 +165,8 @@ pub struct Own {
     luma: bool,
     /// `SMELT_UI_OWN_EDR`, see [`EDR`].
     edr: bool,
+    /// `SMELT_UI_OWN_CLAMP`, see [`CLAMP`].
+    clamp: bool,
     dir: PathBuf,
     libraries: BTreeMap<[u8; 32], Result<Arc<Vec<u8>>, String>>,
 }
@@ -416,7 +423,8 @@ pub fn from_env() -> Option<Own> {
                 ("SMELT_UI_OWN_BLUR", "the blur step with a program of our own", &mut o.blur),
                 ("SMELT_UI_OWN_RIMS", "iOS's four rims with programs of our own", &mut o.rims),
                 ("SMELT_UI_OWN_LUMA", "iOS's luma_boost with a program of our own", &mut o.luma),
-                ("SMELT_UI_OWN_EDR", "iOS's edr_scale with a program of our own", &mut o.edr)] {
+                ("SMELT_UI_OWN_EDR", "iOS's edr_scale with a program of our own", &mut o.edr),
+                ("SMELT_UI_OWN_CLAMP", "the texel out of a rectangle with a program of our own", &mut o.clamp)] {
                 match switch(key, var(key).as_deref(), turns) {
                     Ok(yes) => {
                         *on = yes;
@@ -469,7 +477,7 @@ pub(crate) fn read(own: Option<&str>, air: Option<&str>) -> Result<Option<Own>, 
         Some(x) => x.parse().ok().filter(|l| (1..=5).contains(l)).ok_or_else(|| format!("SMELT_UI_OWN={x} is not known (1 to 5)"))?,
     };
     match air {
-        Some(d) if !d.is_empty() => Ok(Some(Own { level, paths: 0, matrix: false, inplace: false, blur: false, rims: false, luma: false, edr: false, dir: d.into(), libraries: BTreeMap::new() })),
+        Some(d) if !d.is_empty() => Ok(Some(Own { level, paths: 0, matrix: false, inplace: false, blur: false, rims: false, luma: false, edr: false, clamp: false, dir: d.into(), libraries: BTreeMap::new() })),
         _ => Err("SMELT_UI_AIR is not set".into()),
     }
 }
@@ -520,6 +528,8 @@ impl Own {
             let pixel = edrfrag::select(&three.ok_or("own-edr: other colours")?).map_err(|e| format!("own-edr: {e}"))?;
             return Ok(Program { pixel, slots: Some((edrfrag::NOISE, None)), noise: None, near: false, other: None, conditions: vec![], returns: false, format: Some(edrfrag::NOISE_FORMAT), path: true });
         }
+        // Without its switch it goes the way of any program that was not read (own-unseen).
+        let clamp = self.clamp && side(p).starts_with(CLAMP.0);
         // A fault of the compiler must not end the thread that owns the GPU's work, nor a deep shader overrun its stack: one of its own.
         let job = || -> Result<Program, smelt_shaderc::Error> {
             let e = lower::specialize_with(&b, &f.name, &f.constants)?;
@@ -552,7 +562,7 @@ impl Own {
                 Err(e) if e.to_string().contains("half-rounding") => (varying::select_pixel_near(&g, &c)?, true),
                 r => (r?, false),
             };
-            Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, noise: None, near, other: None, conditions: vec![], returns: false, format: None, path: false })
+            Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, noise: None, near, other: None, conditions: vec![], returns: false, format: None, path: clamp })
         };
         on_a_thread(job)
     }
@@ -812,7 +822,7 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
     }
     if o.path {
         let (id, theirs, ours) = (side(p), sha(until_end(theirs)), sha(&program));
-        if !PATHS.iter().map(|x| (x.1, x.2, x.3)).chain([MATRIX, BLUR]).chain(INPLACE).chain(RIMS).chain([LUMA, EDR]).any(|x| id.starts_with(x.0) && x.1 == theirs && x.2 == ours) {
+        if !PATHS.iter().map(|x| (x.1, x.2, x.3)).chain([MATRIX, BLUR]).chain(INPLACE).chain(RIMS).chain([LUMA, EDR, CLAMP]).any(|x| id.starts_with(x.0) && x.1 == theirs && x.2 == ours) {
             return Err(format!("own-path: pipeline {}, the vendor's program {} and ours {} are not the three that were read", &id[..ID], theirs, ours));
         }
     } else if data.is_none() {
@@ -1508,7 +1518,7 @@ pub(crate) mod tests {
         assert_eq!([(None, true), (Some("0"), true), (Some("1"), false)].map(|(v, t)| switch("K", v, t)), [Ok(false), Ok(false), Ok(true)]);
         assert!(switch("K", Some("1"), true).is_err() && switch("K", Some("2"), false).is_err_and(|e| e.contains("K=2")));
         assert!(["1", "2", "3"].iter().all(|v| paths(Some(v), true).is_err()) && ["3", "x", "-1"].iter().all(|v| paths(Some(v), false).is_err()));
-        assert!(read(Some("5"), Some("/x")).unwrap().is_some_and(|o| o.paths == 0 && !o.matrix && !o.inplace && !o.blur && !o.rims && !o.luma && !o.edr), "no other level turns them on");
+        assert!(read(Some("5"), Some("/x")).unwrap().is_some_and(|o| o.paths == 0 && !o.matrix && !o.inplace && !o.blur && !o.rims && !o.luma && !o.edr && !o.clamp), "no other level turns them on");
         let hex = |x: &str, n: usize| x.len() == n && x.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
         assert!(PATHS.iter().all(|x| hex(x.1, ID) && hex(x.2, 64) && hex(x.3, 64) && x.2 != x.3));
         // Each line is one pipeline of the cache, with the vendor's live program and what our compiler gives; at the level below there is none.
@@ -2240,6 +2250,53 @@ pub(crate) mod tests {
         assert!(n > 0 || dumped("own10/smelt-ui/last").is_none());
     }
 
+    /// The texel out of a rectangle (571d28) in recorded passes: with its switch the pipeline has our program, without it the vendor's, as one that was not read; its block is the draw's own rectangle and bias; the finished job is right
+    /// by every check, and wrong with any word of the block another. No other pipeline is touched by the switch.
+    #[cfg(feature = "ui")] // the cache is, which passes recorded with our vertex programs need
+    #[test]
+    fn the_texel_out_of_a_rectangle_is_ours() {
+        let Ok(d) = std::env::var("PVRSP") else { return println!("SKIP: no PVRSP") };
+        let Some(reload) = Reload::read(&PathBuf::from(&d).join("hybrid/ui-refusals")) else { return println!("SKIP: no reload2.bin") };
+        let (mut passes, mut jobs) = (0, 0);
+        for name in ["own5/smelt-ui/equal-3", "sess2/smelt-ui/last", "sess12/smelt-ui/last", "sess15/smelt-ui/equal-4", "planes2/smelt-ui/equal-4", "step3k/smelt-ui/equal-4", "vtimes1/smelt-ui/equal-3", "turn5/smelt-ui/equal-3"] {
+            let Some(p) = dumped(name) else { println!("SKIP: no {name}"); continue };
+            let order: Vec<usize> = (0..p.recs.len()).collect();
+            let made = |on: bool| { let mut own = library("4").unwrap(); own.clamp = on; again(&p, Some(own), &order) };
+            let ((_, off), (pipes, mut ui)) = (made(false), made(true));
+            let k = (0..p.recs.len()).find(|&k| side(&p.recs[k]).starts_with(CLAMP.0)).unwrap();
+            assert_eq!((off.pipes[k].told.clone(), ui.pipes[k].told.clone()), (Some(format!("{} vendor's:own-unseen", CLAMP.0)), Some(format!("{} ours", CLAMP.0))), "{name}");
+            assert!(off.pipes.iter().zip(&ui.pipes).enumerate().all(|(i, (a, b))| i == k || a.told == b.told && a.own == b.own), "{name}: another pipeline changed");
+            let o = ui.pipes[k].own.clone().unwrap();
+            let data = &o.data.as_ref().unwrap().0;
+            assert_eq!((data.block.len(), data.reg, data.pair, data.noise, data.derives, o.opaque, tile_word(&o.program.1)), (5, CLAMP_BLOCK_REG, Some((3, Some(0))), None, false, false, Some(2)), "{name}");
+            assert!(settle(&mut ui).is_empty(), "{name}: the recorded draw fits");
+            passes += 1;
+            let i = ui.draws.iter().position(|x| x.pipe == k).unwrap();
+            let b = |slot: u32| ui.draws[i].buffers[&(Stage::Fragment, slot)];
+            let word = |slot: u32, at: usize| u32::from_le_bytes(*ui.buffers[b(slot).buffer][b(slot).offset as usize + at..].first_chunk().unwrap());
+            let want = [word(1, 192), word(1, 196), word(1, 200), word(1, 204), word(2, 0)];
+            println!("CLAMP {name}: the rectangle {:?}, the bias {}, of a {}x{} texture, format {}", want[..4].iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>(), f32::from_bits(want[4]),
+                ui.textures[ui.draws[i].textures[&(Stage::Fragment, 3)]].width, ui.textures[ui.draws[i].textures[&(Stage::Fragment, 3)]].height, ui.textures[ui.draws[i].textures[&(Stage::Fragment, 3)]].format);
+            let job = match build(&p.base, &pipes, &ui, Some(&reload)) { Ok(j) => j, Err(e) => { println!("CLAMP {name}: no job here: {}", e.chars().take(120).collect::<String>()); continue } };
+            let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+            let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+            let right = |s: &Snapshot| pass_check(&p.base, s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc));
+            right(&s).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let back = multi::read(&|a, n| rd(&s, a, n), STREAM).unwrap().pass;
+            let words = back.draws[i].push.as_ref().unwrap()[data.at..data.end()].to_vec();
+            assert_eq!(words[..5], want, "{name}: the draw's own rectangle and bias");
+            for k in 0..words.len() {
+                let mut t = s.clone();
+                let mut n = 0;
+                for b in &mut t.bufs { for i in 0..(b.words.len() + 1).saturating_sub(words.len()) { if b.words[i..i + words.len()] == words[..] { b.words[i + k] ^= 4; n += 1 } } }
+                assert!(n > 0 && right(&t).is_err(), "{name}: word {k} another, {n} places");
+            }
+            jobs += 1;
+        }
+        println!("CLAMP: {passes} recorded passes, {jobs} jobs right");
+        assert!(passes == 0 || jobs > 0, "no pass with it can be made here");
+    }
+
     /// iOS's edr_scale in recorded passes: with its switch the pipeline has our program, without it not; its block has the draw's three numbers and where the two tables lie; the finished job is right by every check, and wrong
     /// with another address or number. A noise of another format, or a buffer that ends before the second table does, has the vendor's program back.
     #[cfg(feature = "ui")] // the cache is, which passes recorded with our vertex programs need
@@ -2481,6 +2538,108 @@ pub(crate) mod tests {
             std::fs::write(dir.join("before.bgra"), file("before.bgra")).unwrap();
             assert_eq!(crate::uireplay::only(&s, 0..many).unwrap().1, many, "{name}: what ui_replay asks of a job");
             println!("EDRPIC {name}: {} draws, {} buffers", back.draws.len(), s.bufs.len());
+        }
+    }
+
+    /// Six jobs for the phone, iOS off, out of a83ae635496fe01cf's tables (`pvr/sh/gentwopic.py`): 571d28 (`a`) and 35d78b (`b`), each 16 draws over noise with iOS's own program, the first of them alone with ours, and all with ours.
+    /// The pipelines are the phone's (its cache), the vertex program the vendor's; the sampler that goes between a texture's levels is iOS's own, out of a recorded job's arrays. `SMELT_TWOPIC` names the folder.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn jobs_of_two_textures_for_the_phone() {
+        let Ok(to) = std::env::var("SMELT_TWOPIC") else { return println!("SKIP: no SMELT_TWOPIC") };
+        let to = PathBuf::from(to);
+        let file = |n: &str| std::fs::read(to.join(n)).unwrap_or_else(|e| panic!("{n}: {e}"));
+        let d = PathBuf::from(std::env::var("PVRSP").unwrap());
+        // own10's pass lends its base and size; two recorded passes of 571d28 the textures' words and the sampler without levels.
+        let p = dumped("own10/smelt-ui/last").unwrap();
+        let (_, from) = again(&p, None, &(0..p.recs.len()).collect::<Vec<_>>());
+        let like = from.draws.iter().find(|d| d.scissor == Rect { x: 0, y: 0, w: 780, h: 1740 } && d.index.is_some() && d.count == 6).unwrap().clone();
+        let lent = |name: &str, format: u32| {
+            let q = dumped(name).unwrap();
+            let (_, u) = again(&q, None, &(0..q.recs.len()).collect::<Vec<_>>());
+            let t = u.textures[u.draws[0].textures[&(Stage::Fragment, 3)]].clone();
+            assert_eq!((t.format, t.word >> 16, t.width, t.height, t.levels), (format, format, 42, 46, 1), "{name}");
+            (t, u.samplers[u.draws[0].samplers[&(Stage::Fragment, 0)]].clone())
+        };
+        let ((bgra, plain), (half, _)) = (lent("own5/smelt-ui/equal-3", 80), lent("planes2/smelt-ui/equal-4", 115));
+        let arrays = Snapshot::load_tri(&d.join("hybrid/shadow1/out/all1/smelt-ui/last")).unwrap();
+        let entries = SAMPLER_ARRAYS.map(|a| <[u32; 4]>::try_from(rd(&arrays, a + 0x10 * 0xf16, 4).unwrap()).unwrap());
+        assert_eq!(entries[0], [0xfe00_0fff, 0x0012_551f, 0, 0]);
+        println!("TWOPIC samplers: with levels {entries:08x?}, without {:08x?}", plain.entries);
+        let samplers = vec![crate::uipass::Sampler { entries, word: 6 }, plain];
+        let reload = Reload::read(&d.join("hybrid/ui-refusals")).expect("reload2.bin");
+        let kept = crate::uicache::kept_compiles(&d.join("uicache3"));
+        // The textures, all levels' rows one behind the other: `gentwopic.py`'s TEX.
+        let (bytes, mut at) = (file("textures.bin"), 0);
+        let textures: Vec<crate::uipass::Texture> = [(&bgra, 224, 112, 4, 4), (&bgra, 42, 46, 1, 4), (&half, 42, 46, 1, 8)].into_iter().map(|(t, width, height, levels, bpp)| {
+            let n = crate::uimips::rows_bytes(width, height, levels, bpp) as usize;
+            at += n;
+            crate::uipass::Texture { width, height, levels, bytes: Arc::new(bytes[at - n..at].to_vec()), ..t.clone() }
+        }).collect();
+        assert_eq!((at, file("before.bgra").len()), (bytes.len(), 4 * 780 * 1740));
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+        // 35d78b is on no list and leaves a rounding out as iOS's live program does: level 5 alone takes it.
+        for (table, id, theirs, colours, level) in [("a", CLAMP.0, CLAMP.1, 2, "4"), ("b", "f9a369e3", "", 3, "5")] {
+            let blocks = file(&format!("{table}.bin"));
+            let lines: Vec<Vec<String>> = String::from_utf8(file(&format!("{table}.txt"))).unwrap().lines().map(|l| l.split_whitespace().map(String::from).collect()).collect();
+            assert_eq!((blocks.len(), lines.len()), (16 * 512, 16));
+            let mut ran = vec![];
+            for (name, ours, many) in [("1-live", false, 16), ("2-ours-one", true, 1), ("3-ours", true, 16)] {
+                let name = format!("{table}{name}");
+                let mut pipes = Pipes::default();
+                if ours { let mut o = library(level).unwrap(); o.clamp = true; pipes.own = Some(o) }
+                let (rec, push, f) = kept.iter().find_map(|(key, f)| { let (r, p) = pipelines(&format!("pipelines {key}\ntextures ")).pop()?; side(&r).starts_with(id).then_some((r, p, f)) }).expect("not in the cache");
+                assert_eq!((rec.colors.len(), rec.colors[0], rec.blends.len(), rec.depth_pixel_format, rec.stencil_pixel_format), (colours, (0, 80), 0, 0, 0), "{name}");
+                assert!(rec.write_masks.iter().all(|m| m.1 == if m.0 == 0 { 15 } else { 0 }), "{name}: {:?}", rec.write_masks);
+                let mut pipe = pipes.add(f, push).unwrap();
+                if ours { replace(&mut pipes, &mut pipe, &rec) }
+                assert_eq!((pipe.colour0, pipe.own.is_some(), pipe.told.as_deref()), (Some(2), ours, ours.then_some(&*format!("{id} ours"))), "{name}");
+                assert!(pipe.push.fields.iter().all(|f| match f.kind { Kind::Buffer { slot, .. } => f.stage != Stage::Fragment || [1, 2].contains(&slot), Kind::Texture { slot } => slot == 3, Kind::Sampler { slot } => slot == 0, Kind::ConstexprSampler => false, _ => true }), "{name}: it wants more");
+                let mut buffers: Vec<Arc<Vec<u8>>> = vec![];
+                let mut bind = |v: Vec<u8>| { buffers.push(Arc::new(v)); crate::uipass::Bind { buffer: buffers.len() - 1, offset: 0 } };
+                let floats = |x: &[f32], n: usize| { let mut v: Vec<u8> = x.iter().flat_map(|x| x.to_le_bytes()).collect(); v.resize(n.max(v.len()), 0); v };
+                let (one, straight) = (bind(floats(&[2. / 780., 0., 0., 0., 0., -2. / 1740., 0., 0., 0., 0., 0., 0., -1., 1., 0., 1.], 0x100)), bind(floats(&[1., 1., 0., 0.], 0x40)));
+                let index = bind([0u16, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect());
+                let list: Vec<Draw> = lines[..many].iter().map(|l| {
+                    let n = |i: usize| l[i].parse::<u32>().unwrap();
+                    let uv: Vec<f32> = l[4..8].iter().map(|w| f32::from_bits(u32::from_str_radix(w, 16).unwrap())).collect();
+                    let mut corners = vec![];
+                    for c in 0..4usize {
+                        let (x, y) = (c & 1, c >> 1);
+                        // The quad ends where its cell does, and so do its coordinates.
+                        corners.extend(floats(&[(n(0) + x as u32 * n(2)) as f32, (n(1) + y as u32 * n(3)) as f32, 1., 1., uv[2 * x], uv[1 + 2 * y]], 48));
+                    }
+                    let b = 512 * n(10) as usize;
+                    let mut d = like.clone();
+                    (d.pipe, d.index, d.scissor) = (0, Some((index, 16)), Rect { x: n(0), y: n(1), w: n(2), h: n(3) });
+                    d.viewport = (780, 1740);
+                    d.buffers = BTreeMap::from([((Stage::Vertex, 1), bind(corners)), ((Stage::Vertex, 2), one), ((Stage::Vertex, 3), straight), ((Stage::Fragment, 1), bind(blocks[b..b + 256].to_vec())), ((Stage::Fragment, 2), bind(blocks[b + 256..b + 512].to_vec()))]);
+                    (d.textures, d.samplers) = (BTreeMap::from([((Stage::Fragment, 3), n(8) as usize)]), BTreeMap::from([((Stage::Fragment, 0), n(9) as usize)]));
+                    d
+                }).collect();
+                let mut u = from.clone();
+                (u.pipes, u.draws, u.buffers, u.load, u.textures, u.samplers) = (vec![pipe], list, buffers, true, textures.clone(), samplers.clone());
+                assert_eq!((u.width, u.height, u.format, u.undefined), (780, 1740, crate::uipass::BGRA8, false));
+                assert!(settle(&mut u).is_empty(), "{name}: every texture and sampler fits");
+                assert_eq!((laid(&u), draws(&u)), (None, if ours { many } else { 0 }), "{name}");
+                let job = build(&p.base, &pipes, &u, Some(&reload)).unwrap();
+                let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+                pass_check(&p.base, &s, &job, &u, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+                let back = multi::read(&|a, n| rd(&s, a, n), STREAM).unwrap().pass;
+                assert_eq!((back.draws.len(), back.pipes.len(), back.pipes[0].state.ispa), (many, 1, PLAIN), "{name}");
+                let e = rd(&s, IND + 16 * (back.pipes[0].state.ed & 0xfff) as u64, 1).unwrap()[0];
+                let at = USC + ((rd(&s, PDS + (((e & !(1 << 31)) as u64) << 4), 1).unwrap()[0] as u64) << 2);
+                let w: Vec<u32> = (0..0x1000).map_while(|i| rd(&s, at + 4 * i, 1)).map(|w| w[0]).scan(false, |done, w| { let go = !*done; *done = w == END; go.then_some(w) }).collect();
+                if ours { assert_eq!(sha(&w), sha(&u.pipes[0].own.as_ref().unwrap().program.1), "{name}") } else if !theirs.is_empty() { assert_eq!(sha(&w), theirs, "{name}") }
+                println!("TWOPIC {name}: {many} draws start {}, {} words, state {:08x?}, {} buffers", &sha(&w)[..16], w.len(), (back.pipes[0].state.ispctl, back.pipes[0].state.ispa, back.pipes[0].state.outputs, back.pipes[0].state.varyings, back.pipes[0].state.item21), s.bufs.len());
+                ran.push(sha(&w));
+                assert_eq!(crate::uireplay::only(&s, 0..many).unwrap().1, many, "{name}: what ui_replay asks of a job");
+                let dir = to.join("jobs").join(&name);
+                std::fs::create_dir_all(&dir).unwrap();
+                s.save_tri(&dir).unwrap();
+                std::fs::write(dir.join("before.bgra"), file("before.bgra")).unwrap();
+            }
+            assert!(ran[0] != ran[1] && ran[1] == ran[2], "{table}");
         }
     }
 
