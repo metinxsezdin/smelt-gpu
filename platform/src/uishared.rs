@@ -2016,6 +2016,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// A landing of a size whose own layout would lie over what every job brings along (136x48) is refused by name before any call: the turn goes back untouched, nothing is kicked, and the session draws the
+    /// next one. Before, the kernel refused the slot's second mapping, and that ended every submit of the process.
+    #[test]
+    fn a_landing_over_the_base_is_refused_and_the_next_one_drawn() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::tests::a_landing_over_the_base_is_refused_and_the_next_one_drawn") { return }
+        let own = |w: u32| (w as u64 * 4).next_multiple_of(128);
+        let size = |w: u32, h: u32| (own(w) * h as u64).next_multiple_of(0x10000);
+        let all = [(126u32, 126u32, 70), (136, 48, 71), (126, 126, 72)];
+        let cases: Vec<Case> = all.iter().filter_map(|&(w, h, _)| {
+            let mut c = case(w, h, (own(w) / 4) as u32)?;
+            c.rec.textures.get_mut(&1).unwrap().shared = None;
+            Some(c)
+        }).collect();
+        if cases.len() < 3 { return }
+        let source = cases[0].rec.textures[&3].shared.unwrap();
+        let fds: Vec<_> = all.iter().map(|&(w, h, fd)| (fd, size(w, h))).chain([(source.fd, source.size)]).collect();
+        let (k, seen) = kicker(&cases[0].dir, &cases[0].base, &fds, false);
+        for (c, (w, h, fd)) in cases.iter().zip(all) {
+            let (rec, plan, ui) = c.made();
+            seen.lock().unwrap().order.clear();
+            let mut buffer = crate::uisession::LandingBuffer::made(fd, Arc::new(()));
+            let landing = buffer.next().unwrap();
+            let t = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+            let at = Buffer { fd, offset: 0, size: size(w, h), bytes_per_row: own(w), rows: h, loaded: false };
+            let end = land(&c.maker(&k), &rec, &plan, &mut || Ok(ui.clone()), &at, &landing, &t, &Hands { looks: vec![1, 2, 3].into(), ..Hands::default() }, &mut |_| Ok(()));
+            assert_eq!(*t.ends.borrow(), [TurnEnd::Untouched]);
+            let kicks = seen.lock().unwrap().order.iter().filter(|x| *x == "kick").count();
+            println!("KIND landing {w}x{h} into {fd}: {kicks} kicks, {}", match &end { Landed::Drawn { .. } => "drawn".into(), e => format!("{e:?}") });
+            match (w, h) {
+                (136, 48) => assert!(kicks == 0 && matches!(&end, Landed::NotDrawn(n) if n.1.contains("own-size-over-base")), "{end:?}"),
+                _ => assert!(kicks == 1 && matches!(end, Landed::Drawn { .. }), "{w}x{h} into {fd}: {end:?}"),
+            }
+        }
+    }
+
     /// Into iOS's image: Vulkan done, then the imports and the submit, then Vulkan again; and it goes on however ours ends.
     #[test]
     fn the_guests_own_image_is_written_in_its_turn_alone() {
