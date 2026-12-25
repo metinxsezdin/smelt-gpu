@@ -2700,6 +2700,9 @@ pub(crate) mod tests {
     const LANDING_FD: i32 = 70;
     #[cfg(feature = "turn")]
     static LANDED: Mutex<Vec<(usize, u8)>> = Mutex::new(Vec::new());
+    /// How often a buffer was filled, which a landing does before it waits for its turn.
+    #[cfg(feature = "turn")]
+    static FILLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     /// What "the GPU" filled whole buffers with, by descriptor.
     #[cfg(feature = "turn")]
@@ -2717,7 +2720,7 @@ pub(crate) mod tests {
             Some(all)
         }
         fn mark(&self, _: i32, _: u64, _: &[u64]) -> bool { true }
-        fn fill(&self, _: i32, _: u64, _: u8) -> bool { true }
+        fn fill(&self, _: i32, _: u64, _: u8) -> bool { FILLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst); true }
         fn words(&self, _: i32, _: u64, at: &[u64]) -> Option<Vec<[u8; 4]>> { Some(vec![[0; 4]; at.len()]) }
     }
 
@@ -3544,9 +3547,15 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         if !uisession::tests::as_on_the_phone("uilive::tests::a_landing_goes_the_whole_way") { return }
         /// Vulkan draws once it may go on, and its copy is ready then.
-        struct Events { on: AtomicBool, after: Late, theirs: Vec<u8>, row: usize }
+        /// `source`: the copy made ahead of the turn, which is ready once it has come, not before. And it comes after the `filled`th fill: else the turn's own thread, which asks all the
+        /// time, would have it ready before the landing has looked at anything, and land68's fault would not show.
+        struct Events { on: AtomicBool, after: Late, theirs: Vec<u8>, row: usize, source: Late, filled: usize }
         impl offload::TurnEvents for Events {
-            fn wait_done(&self, _: Duration) -> Result<bool, String> { Ok(true) }
+            fn wait_done(&self, most: Duration) -> Result<bool, String> {
+                if FILLED.load(Ordering::SeqCst) <= self.filled { std::thread::sleep(most.min(Duration::from_millis(1))); return Ok(false) }
+                self.source.ready();
+                Ok(true)
+            }
             fn leave_out(&self) { panic!("dry: Vulkan's pass is never left out") }
             fn go_on(&self) {
                 self.on.store(true, Ordering::SeqCst);
@@ -3556,10 +3565,12 @@ pub(crate) mod tests {
             }
             fn as_any(&self) -> &dyn std::any::Any { self }
         }
+        const COPY_FD: i32 = 50;
         HALF_ALONE.store(false, Ordering::Relaxed);
         // iOS's 126x126 neither loads nor clears: so in every run, and land3 gave it no landing.
-        for (format, bpp, w, h, load, own) in [(BGRA8, 4usize, 100usize, 36usize, CLEAR, false), (RGBA16F, 8, 100, 36, CLEAR, false), (BGRA8, 4, 126, 126, DONTCARE, false), (RGBA16F, 8, 98, 98, DONTCARE, false),
-            (BGRA8, 4, 126, 126, DONTCARE, true), (RGBA16F, 8, 98, 98, CLEAR, true)] {
+        // The last two take a source iDroid copies ahead in the turn, as 68x72 does: land68 gave them no landing.
+        for (format, bpp, w, h, load, own, ahead) in [(BGRA8, 4usize, 100usize, 36usize, CLEAR, false, false), (RGBA16F, 8, 100, 36, CLEAR, false, false), (BGRA8, 4, 126, 126, DONTCARE, false, false),
+            (RGBA16F, 8, 98, 98, DONTCARE, false, false), (BGRA8, 4, 126, 126, DONTCARE, true, false), (RGBA16F, 8, 98, 98, CLEAR, true, false), (BGRA8, 4, 68, 72, CLEAR, false, true), (BGRA8, 4, 68, 72, CLEAR, true, true)] {
         let (row, rows) = if own { ((w * bpp).next_multiple_of(128), h) } else { (780 * bpp, 1740) };
         let (Some(mut c), Some((_, mut found))) = (case(w as u32, h as u32, w.next_multiple_of(32) as u32), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         if format == RGBA16F {
@@ -3576,7 +3587,7 @@ pub(crate) mod tests {
         // As the phone's Vulkan makes it.
         let size = ((row * rows) as u64).next_multiple_of(0x10000);
         let source = c.rec.textures[&3].shared.unwrap();
-        let (k, seen) = kicker(&c.dir, &c.base, &[(source.fd, source.size), (LANDING_FD, size)], false);
+        let (k, seen) = kicker(&c.dir, &c.base, &[(source.fd, source.size), (LANDING_FD, size), (COPY_FD, 0x40_0000)], false);
         let settings = Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: true };
         let (mut exec, ui) = start(k, base().unwrap().1, found, settings);
         let mut seq = 0;
@@ -3585,6 +3596,7 @@ pub(crate) mod tests {
             let mut rec = rec.clone();
             (rec.after, rec.before) = (None, None);
             rec.textures.values_mut().for_each(|t| t.late = None);
+            if ahead { rec.textures.get_mut(&3).unwrap().shared = None }
             rec.landing = Some(Arc::new(offload::RecLanding { memory: offload::LateDmaBuf { id: 1, fd: LANDING_FD, offset: 0, size }, bytes_per_row: row as u64, rows: rows as u32, loaded: false, keep: keep.clone() }));
             rec
         };
@@ -3602,7 +3614,15 @@ pub(crate) mod tests {
             seen.lock().unwrap().order.clear();
             let mut rec = with(&c.rec);
             let after = Late::default();
-            let events = Arc::new(Events { on: Default::default(), after: after.clone(), theirs, row: w * bpp });
+            let copy = Late::default();
+            if ahead {
+                let t = rec.textures.get_mut(&3).unwrap();
+                let row = t.width as usize * crate::uipass::texel_bytes(t.pixel_format as u32).unwrap() as usize;
+                let b = Arc::new(vec![7u8; row * t.height as usize]);
+                copy.recorded(LateBytes::new(b.as_ptr() as usize, b.len(), row, b.clone()).with_dmabuf(Some(offload::LateDmaBuf { id: 101, fd: COPY_FD, offset: 0x1000 * n as u64, size: 0x40_0000 })));
+                t.late = Some(copy.clone());
+            }
+            let events = Arc::new(Events { on: Default::default(), after: after.clone(), theirs, row: w * bpp, source: copy, filled: FILLED.load(Ordering::SeqCst) });
             let (turns, id) = (offload::Turns::new(Duration::from_secs(60), true), Arc::new(0u8) as offload::TurnBufferId);
             seq += 1;
             let turn = turns.give(seq, &rec, (false, true), &id, &|| Ok(events.clone() as _), &|n, r, a| ui.turned(n, r, a)).expect("a turn");
@@ -3625,7 +3645,7 @@ pub(crate) mod tests {
             let s = ui.state();
             assert_eq!(([s.landings.good, s.landings.nothing, s.landings.different], s.landings.sent, s.over.is_none()), (want, n, true), "{n}");
             assert_eq!(s.barred.contains(&shape), n == 3);
-            println!("KIND a landing the whole way, format {format} {w}x{h} load {load}{}, {n}: {did}", if own { ", own rows" } else { "" });
+            println!("KIND a landing the whole way, format {format} {w}x{h} load {load}{}, {n}: {did}", match (own, ahead) { (true, true) => ", own rows, a source copied ahead", (true, _) => ", own rows", (_, true) => ", a source copied ahead", _ => "" });
         }
         // Of undefined contents a landing needs an equal copy of just these draws that left no pixel out. The one above did not.
         if load == DONTCARE {

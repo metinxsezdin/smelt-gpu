@@ -874,12 +874,13 @@ pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut dyn FnMut(
         }
         let kicker = m.kicker.beside(at.target(&m.kicker.desc, (plan.width, plan.height))?);
         let m = &Maker { kicker: &kicker, base: m.base, pipes: m.pipes, reload: m.reload, rings: false };
-        let pics = pictures(rec, plan)?;
         // Before Vulkan waits: the buffer is nobody else's.
         if !at.loaded && !cpu.fill(at.fd, at.size, crate::iosgpu::UNWRITTEN) {
             return no("landing-look", "the CPU cannot write the buffer");
         }
         turn.wait(TURN_WAIT).map_err(|e| No("shared-fence".into(), e))?;
+        // Not before the turn: a source copied ahead in it is ready only now, and `make` leaves out the texels of every one that is mapped here (land68: 0 bytes, 560 times).
+        let pics = pictures(rec, plan)?;
         let mut ui = make()?;
         // Contents nobody defined may be anything, so they are cleared to zero, with the words of any pass that clears. Then nothing of what the buffer held shows through, whatever the
         // draws leave out. (By copies such a pass is cleared to a mark instead, which must not come into a picture that is to be used.)
@@ -1762,6 +1763,74 @@ pub(crate) mod tests {
             assert!(jobs.len() == 2 && jobs[0] == jobs[1], "{format} {w}x{h}: not the job of a clear");
             println!("KIND landing format {format} {w}x{h}, undefined contents: the job of a clear");
         }
+    }
+
+    /// A source that iDroid copies ahead in the turn itself (iOS's 68x72, `SMELT_SHARED_FRESH=1`) is there only once the turn has come: until then it is recorded and not ready. The job names the
+    /// page of just this copy, also where an older one lies in the same memory; what cannot be mapped is read. A copy that failed, or never came, refuses the landing, and nothing is sent.
+    #[test]
+    fn a_landing_takes_a_source_that_is_copied_in_its_turn() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::tests::a_landing_takes_a_source_that_is_copied_in_its_turn") { return }
+        use reims_vgpu_vulkan::offload::{Late, LateBytes, LateDmaBuf};
+        /// What becomes of the copy as the turn comes: it ran, it failed, or nothing.
+        struct Comes { fake: Fake, late: Late, ran: Option<bool> }
+        impl Turn for Comes {
+            fn vulkan_drew(&self) -> bool { false }
+            fn wait(&self, most: Duration) -> Result<(), String> {
+                match self.ran { Some(true) => self.late.ready(), Some(false) => self.late.fail("the source changed"), None => {} }
+                self.fake.wait(most)
+            }
+            fn done(&self, end: TurnEnd) { self.fake.done(end) }
+        }
+        const COPY_FD: i32 = 50;
+        const COPIES_LEN: u64 = 0x40_0000;
+        let Some(mut c) = case(100, 36, 128) else { return };
+        c.rec.textures.get_mut(&1).unwrap().shared = None;
+        c.rec.textures.get_mut(&3).unwrap().shared = None;
+        let (w, h) = { let t = &c.rec.textures[&3]; (t.width as usize, t.height as usize) };
+        let row = w * uipass::texel_bytes(c.rec.textures[&3].pixel_format as u32).unwrap() as usize;
+        let size = 0x53_0000;
+        let mut drawn = 0;
+        for (offset, ran) in [(Some(0x3000), Some(true)), (Some(0x9000), Some(true)), (None, Some(true)), (Some(0x3000), Some(false)), (Some(0x3000), None), (None, Some(false))] {
+            let bytes: Arc<Vec<u8>> = Arc::new((0..row * h).map(|i| (i * 7 + 3) as u8).collect());
+            let late = Late::default();
+            let copy = LateBytes::new(bytes.as_ptr() as usize, bytes.len(), row, bytes.clone());
+            late.recorded(copy.with_dmabuf(offset.map(|offset| LateDmaBuf { id: 101, fd: COPY_FD, offset, size: COPIES_LEN })));
+            let (rec, plan, ui) = c.made();
+            let mut rec = (*rec).clone();
+            rec.textures.get_mut(&3).unwrap().late = Some(late.clone());
+            let rec = Arc::new(rec);
+            let (k, seen) = kicker(&c.dir, &c.base, &[(COPY_FD, COPIES_LEN), (70, size)], false);
+            let mut buffer = crate::uisession::LandingBuffer::made(70, Arc::new(()));
+            let landing = buffer.next().unwrap();
+            let at = Buffer { fd: 70, offset: 0, size, bytes_per_row: 3120, rows: 1740, loaded: false };
+            let t = Comes { fake: Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() }, late, ran };
+            let mut make = || Ok(Ui { textures: crate::turn::textures(&rec, &plan)?, ..ui.clone() });
+            let mut taken = None;
+            let end = land(&c.maker(&k), &rec, &plan, &mut make, &at, &landing, &t, &Hands { looks: vec![1].into(), ..Hands::default() }, &mut |p| { taken = Some(p.snap.bufs.clone()); Ok(()) });
+            assert_eq!(t.fake.ends.take(), [TurnEnd::Untouched]);
+            let order = seen.lock().unwrap().order.join(" ");
+            if ran != Some(true) {
+                let Landed::NotDrawn(why) = end else { panic!("{offset:x?} {ran:?}: {end:?}") };
+                assert!(why.0 == "ui-copy" && taken.is_none() && !order.contains("kick"), "{offset:x?} {ran:?}: {why:?}, {order}");
+                continue;
+            }
+            assert!(matches!(end, Landed::Drawn { .. }), "{offset:x?}: {end:?}");
+            assert_eq!(order.contains(&format!("import {COPY_FD}")), offset.is_some(), "{order}");
+            let bufs = taken.unwrap();
+            let holds = |want: &[u32]| bufs.iter().any(|b| b.words.windows(want.len()).any(|w| w == want));
+            match offset {
+                // The entry of the page `at` bytes into the mapped memory: of this copy's, and not of the one an earlier turn brought.
+                Some(offset) => {
+                    let va = seen.lock().unwrap().imported.iter().find(|i| i.0 == COPY_FD).unwrap().1;
+                    let entry = |at: u64| uipass::image(&crate::turn::textures(&rec, &plan).unwrap()[0], va + at, Some(&Span { va: va + at, size: ((row * h) as u64).next_multiple_of(0x1000), row: w as u32, placed: false })).unwrap();
+                    assert_eq!([0x3000, 0x9000].map(|at| holds(&entry(at))), [offset == 0x3000, offset == 0x9000], "{offset:#x}");
+                }
+                None => assert!(holds(&bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect::<Vec<_>>()), "the job has not the copy's bytes"),
+            }
+            println!("KIND landing with a source copied in its turn, at {offset:x?}: {order}");
+            drawn += 1;
+        }
+        assert_eq!(drawn, 3);
     }
 
     /// Into a landing buffer in rows of the pass's own width the job is, word for word, the one into an image of iOS's of that size and those rows, for every size that was captured. Other

@@ -675,6 +675,11 @@ the memory's own length. Its copy into the texture goes by `bytes_per_row` alrea
 **Expected, before any run:** a landing of 126x126 with its own rows is equal in every pixel, and its 3D ends some 200 us earlier at 396 MHz than with full rows. **It is not worth it if** the difference is under 60 us in a row of landings, for the slots then cost more care than they save.
 **Order:** first land5 (full rows) must be right. Then the same 126x126 with own rows, dry, as a run of its own. Then the sizes of the chains.
 
+**land5 was right** (2026-12-25): 40 of 40 landings of 126x126 EQUAL, with full rows.
+
+**A source copied ahead in the turn is looked for after the wait.** land68 (68x72, `SMELT_SHARED_FRESH=1`) landed nothing: 560 times "0 bytes of a 42x46 texture". `uishared::land` had asked before the wait which sources can be mapped, and such a copy
+is ready only with the turn; afterwards its texels were left out as mapped. The turns into iOS's images always waited first. What refuses a pass by its sources is asked when the turn is, in `wanted_landing`, so nothing is found out later than before.
+
 ### 14. The whole row in one turn: our side (2026-12-25; of all this only the first step is written: `uishared/row.rs`, `uilive/row.rs`, off, not on the phone)
 **Decided by the run `row`** [phone, iOS off, 2026-12-25 01:55]: 198 of 198 pictures right, eleven connections taken; a job costs 749 us (661 to 1,173) when each waits for the one before on the CPU, 355 (345 to 388) when all are kicked together: 0.47, the bar was 0.50. So it is built. iDroid's half (one word for a run of passes, `encode_landing_before`) is there for landings alone.
 
