@@ -1131,6 +1131,6 @@ With all of ours that are built, and shown: blur, luma_boost, rims, edr_scale 78
   iOS's live program: out of which bytes it has its constants. No field is open: the sixteen words are the vendor's own for the same function in a pass of two colours (learn7 `f_t2_cl_id`, and `f_t3_cl_id` with three), with the same transfers.
   Its passes are one draw into a cleared target, 30 to 40 a run, so a shadow run by itself can show it (`clampbar.py`).
 - *35d78b costs no program at all:* the vendor's 94 words and our 15 are, word for word, those of e711c31e, which is on the list of uiown-seen.txt; what the two are described to read is the same too. The judge refuses only because iOS's module has a choice between a half
-  and the same half times 1.0. **Not added:** that list also says what may be drawn in a turn, into iOS's own image. e711c31e itself was not drawn by us in any pass that counts.
+  and the same half times 1.0. **Not added:** that list also says what may be drawn in a turn, into iOS's own image. e711c31e itself was not drawn by us in own9, own10, joint1 or joint3c.
 - *eb24da needs* a reading of its function first, and what the group 800041dc and bit 26 of the state's item 1 do, or another way to do without the discard, as the rims have. The bit is not decoded. What would show it: compile-only captures of one shader with a discard
   in the eight forms of three things: OpKill or a demotion, depth state set per draw or not, a render pass with ordered reads or dynamic rendering.
