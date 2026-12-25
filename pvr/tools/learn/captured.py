@@ -5,7 +5,7 @@ import wordcheck
 FROM = [('rounded-product-blended', 'plain_cs_xr_f_bl_h0921'), ('rounded-product', 'plain_cs_xr_f_h0921'), ('dither-blended', 'plain_dither_xr_f_bl_h0921_q1'), ('dither', 'plain_dither_xr_f_h0921_q1'),
         ('dither-clamped-blended', 'plain_dither_cl_xr_f_bl_h0921_q1')]
 # As captured whole, from another package: name, folder, capture
-MORE = [('blur-down', 'capblur4', 'e_p_w_s'), ('luma-boost', 'capnext', 'l_k'), ('rims-box', 'caprims3', 'b_s'), ('rims-corner', 'caprims3', 'c_s')]
+MORE = [('blur-down', 'capblur4', 'e_p_w_s'), ('luma-boost', 'capnext', 'l_k'), ('rims-box', 'caprims3', 'b_s'), ('rims-corner', 'caprims3', 'c_s'), ('edr-scale', 'capaddr', 'e_k')]
 # Pieces of a program: the groups behind a read of the tile that unpack it, not decoded. Name, capture of capkeep, the read word in front, words.
 PIECES = [('copy-unpack', 'cp_k1', 0x802048ac, 6), ('shape-unpack', 'rr_k1', 0x802148ac, 2)]
 

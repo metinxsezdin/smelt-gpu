@@ -3,7 +3,7 @@
 //! The program is what the vendor makes of our own shader (capnext `l_k`), whole, out of a file ([`crate::captured`]), with the constants in the registers our draws put them and nothing else changed.
 //! By a second reader, written after that capture was seen (`pvr/sh/gencapnext.py read2`; by the frozen one it was no good), its three colours are the live program's expressions with every rounding, if the
 //! constants hold what they are given here: the product of the halves at 4 and 0 is made once a draw, and the numbers are iOS's own (the captured shader's were one bit off). Alpha is the picture's own
-//! [reading: the group that hands it on is not decoded]. **No picture has shown it yet.**
+//! [reading: the group that hands it on is not decoded]. **Its picture is iOS's, bit for bit:** lumapic, 2026-12-25, 16 draws over noise with three curves.
 //!
 //! The curve must not be XR: the caller's to check, for every draw.
 
