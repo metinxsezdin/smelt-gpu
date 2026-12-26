@@ -127,6 +127,11 @@ pub fn steps() -> Option<(Vec<(&'static str, u64)>, u64)> {
     Some((l.steps.iter().map(|(n, d)| (*n, d.as_micros() as u64)).collect(), l.start.elapsed().as_micros() as u64))
 }
 
+/// What these steps of the job on this thread took so far, in microseconds.
+pub fn took(steps: &[&str]) -> u64 {
+    LAPS.with_borrow(|l| l.iter().flat_map(|l| &l.steps).filter(|s| steps.contains(&s.0)).map(|s| s.1.as_micros() as u64).sum())
+}
+
 /// [`steps`] as one line for the log.
 pub fn line() -> Option<String> {
     let said: String = LAPS.with_borrow(|l| l.iter().flat_map(|l| &l.said).map(|(n, x)| format!(" {n}={x}")).collect());
@@ -491,6 +496,8 @@ pub struct Session {
     kicks: std::collections::VecDeque<(u64, u64)>,
     /// A tool said that its kicks may wait for another driver ([`Session::let_kicks_wait_for_others`]).
     others: bool,
+    /// [`Session::let_one_be_dropped`].
+    dropped: Option<u64>,
     /// [`Session::let_pixels_wait`].
     pixels: bool,
 }
@@ -522,7 +529,7 @@ impl Session {
 
     pub fn with(limits: Limits, settings: Settings) -> Session {
         eprintln!("smelt-hybrid: ui session: on, {settings:?}");
-        Session { slots: Vec::new(), limits, settings, rest: Arc::default(), tickets: 0, ended_ns: 0, over: None, made: 0, kicks: Default::default(), others: false, pixels: false }
+        Session { slots: Vec::new(), limits, settings, rest: Arc::default(), tickets: 0, ended_ns: 0, over: None, made: 0, kicks: Default::default(), others: false, pixels: false, dropped: None }
     }
 
     /// Whether every slot still believes what jobs say of where they wrote, and how many jobs the busiest had.
@@ -563,6 +570,8 @@ impl Session {
             _ => Ok(target),
         }
     }
+
+    pub fn slots_for_others(&self) -> usize { self.slots.iter().filter(|s| s.target.is_none()).count() }
 
     /// Lays the job into a free slot and gives it to the kernel. Its number.
     pub fn submit(&mut self, open: &Open, j: &Job) -> Result<u64, ExecError> {
@@ -667,7 +676,8 @@ impl Session {
         let ta = |at: usize, or: u64| if j.beside.ta.is_empty() { or as u32 } else { j.beside.ta.get(at / 4).copied().unwrap_or(0) };
         let d3 = |at: usize| j.snap.parts.get("3D").and_then(|w| w.get(at / 4)).copied().unwrap_or(0);
         let names = [ta(0x48, d.layout.geom_a), d3(0x98), ta(0x50, d.layout.geom_b), d3(0xa0), d3(0xa8)];
-        if names != [from as u32, from as u32, end as u32, end as u32, end as u32] {
+        let with = |end: u64| [from as u32, from as u32, end as u32, end as u32, end as u32];
+        if names != with(end) && !self.dropped.is_some_and(|short| short < end && names == with(short)) {
             return Err(ExecError::Region(format!("refused: ui-scissors: the table must end at {end:#x}, the commands say {names:08x?}")));
         }
         let Some([frag, geom, d3]) = ["ctxF", "ctxG", "3D"].map(|p| j.snap.parts.get(p)).into_iter().collect::<Option<Vec<_>>>().and_then(|v| <[_; 3]>::try_from(v).ok()) else {
@@ -816,6 +826,14 @@ impl Session {
     pub fn let_kicks_wait_for_others(&mut self) -> Result<(), ExecError> {
         if self.made > 0 || self.over.is_some() { return Err(ExecError::Region("refused: others-fence: only before the first job".into())) }
         self.others = true;
+        Ok(())
+    }
+
+    /// Before the first job, for the tool that must send one job the GPU drops (`ui_two`), and never while iOS runs: a job's table of scissors may end at `end`, too early, in both commands alike. No switch
+    /// turns it on, and any other wrong end stays refused.
+    pub fn let_one_be_dropped(&mut self, end: u64) -> Result<(), ExecError> {
+        if self.made > 0 || self.over.is_some() || self.dropped.is_some() { return Err(ExecError::Region("refused: ui-scissors: said once, before the first job".into())) }
+        self.dropped = Some(end);
         Ok(())
     }
 
@@ -1405,7 +1423,7 @@ fn spill(d: &Desc, snap: &Snapshot) -> Result<Option<(u64, u64)>, ExecError> {
 }
 
 /// `len` bytes of pages of our own for a target.
-fn pages(len: usize) -> Result<HostRegion, ExecError> {
+pub(crate) fn pages(len: usize) -> Result<HostRegion, ExecError> {
     unsafe extern "C" {
         fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
         fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
@@ -2086,7 +2104,7 @@ pub(crate) mod tests {
         connection: usize,
         pub(crate) memory: BTreeMap<u64, Vec<u8>>,
         maps: BTreeMap<u64, (usize, usize)>,
-        ta: Vec<u8>,
+        pub(crate) ta: Vec<u8>,
         pub(crate) d3: Vec<u8>,
         /// The memory behind a partial render: its object, 0 for none.
         pub(crate) spill: u64,

@@ -1863,6 +1863,11 @@ impl PvrExecutor {
         self.state.lock().ui.get_or_insert_with(|| crate::uisession::Session::with(limits, settings));
     }
 
+    /// See [`Session::let_one_be_dropped`](crate::uisession::Session::let_one_be_dropped).
+    pub fn ui_let_one_be_dropped(&self, end: u64) -> Result<(), ExecError> {
+        self.state.lock().ui.as_mut().ok_or(ExecError::Hung)?.let_one_be_dropped(end)
+    }
+
     /// See [`Session::let_pixels_wait`](crate::uisession::Session::let_pixels_wait).
     pub fn ui_let_pixels_wait(&self) -> Result<(), ExecError> {
         self.state.lock().ui.as_mut().ok_or(ExecError::Hung)?.let_pixels_wait()
@@ -1886,6 +1891,11 @@ impl PvrExecutor {
     /// How many jobs the UI passes' session takes at once.
     pub fn ui_slots(&self) -> usize {
         self.state.lock().ui.as_ref().map_or(1, |u| u.settings.slots)
+    }
+
+    /// How many slots there are whose jobs bring their target: another driver's image, or a landing.
+    pub fn ui_slots_for_others(&self) -> usize {
+        self.state.lock().ui.as_ref().map_or(0, |u| u.slots_for_others())
     }
 
     /// From now on the session makes up to `n` slots, whatever `SMELT_UI_SLOTS` says: for `uilive::picture`, once all its jobs are known.

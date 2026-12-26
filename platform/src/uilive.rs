@@ -2063,6 +2063,13 @@ impl Worker {
         let count = theirs.len() / pixel;
         lap("compare");
         if bare > 0 { say!("submit {n}: {bare} of {count} pixels of a pass with undefined contents are covered by no draw: not compared") }
+        #[cfg(feature = "rows")]
+        {
+            let there = self.kicker.exec.ui_slots_for_others();
+            let mut s = ui.state();
+            s.rows.times.job(&p.shape, uisession::took(&row::TAKES_TIME), uisession::took(&["new-slot"]));
+            s.rows.times.there = there;
+        }
         if let Some(l) = uisession::line() { say!("submit {n}: {l}") }
         // What the pass changed. A pass that loads and changed nothing comes out equal although the GPU drew nothing.
         let earlier = before.as_deref().filter(|b| laid.is_none() && b.len() == theirs.len());
@@ -2629,10 +2636,15 @@ pub fn install() {
     #[cfg(feature = "rows")]
     if std::env::var("SMELT_UI_ROW").is_ok_and(|v| v == "1") {
         if !uichain::wanted() || !uisession::on() { say!("rows: off: SMELT_UI_ROW needs SMELT_UI_CHAIN=1 and SMELT_UI_SESSION=1") } else {
-            let takes = |loads| Some(crate::uirow::Takes { loads, screen: false, formats: false, levels: false });
-            if let Some(any) = std::env::var("SMELT_UI_ROW_ANY").ok().and_then(|v| match v.as_str() { "1" => takes(false), "2" => takes(true), _ => None }) && let Some(u) = UI.get() {
-                u.state().rows.any = Some(any);
-                say!("rows: of any pictures that land, one buffer for each{} (SMELT_UI_ROW_ANY)", if any.loads { ", passes that load too" } else { "" });
+            let takes = |loads, formats| Some(crate::uirow::Takes { loads, screen: false, formats, levels: false });
+            if let Some(any) = std::env::var("SMELT_UI_ROW_ANY").ok().and_then(|v| match v.as_str() { "1" => takes(false, false), "2" => takes(true, false), "3" => takes(true, true), _ => None }) && let Some(u) = UI.get() {
+                let most = std::env::var("SMELT_UI_ROW_MOST_US").ok().and_then(|v| v.trim().parse().ok());
+                { let mut s = u.state(); (s.rows.any, s.rows.most_us) = (Some(any), most); }
+                match most {
+                    Some(us) => say!("rows: such a row may hold Vulkan for {us} us, by this run's times of its passes (SMELT_UI_ROW_MOST_US)"),
+                    None => say!("rows: none of any pictures is asked for: nobody said how long one may hold Vulkan (SMELT_UI_ROW_MOST_US)"),
+                }
+                say!("rows: of any pictures that land, one buffer for each{}{} (SMELT_UI_ROW_ANY)", if any.loads { ", passes that load too" } else { "" }, if any.formats { ", BGRA8 and RGBA16F in one row" } else { "" });
             }
             if std::env::var("SMELT_UI_ROW_DONTCARE").is_ok_and(|v| v == "1") && let Some(u) = UI.get() {
                 u.state().rows.dontcare = true;
@@ -3989,8 +4001,10 @@ pub(crate) mod tests {
         for r in [record(&p, 100, 36, vec![]), { let mut r = record(&p, 34, 36, vec![]); let t = r.textures.get_mut(&1).unwrap(); (t.width, t.height, t.mipmap_level_count) = (68, 72, 4); r.level = 1; r }, { let mut r = record(&p, 100, 36, vec![]); r.colors[0].load = LOAD; r }] {
             let q = plan(&r, sampled).unwrap();
             ui.state().equal(&q.shape, &[0], &[SHOWN]);
+            ui.state().rows.times.job(&q.shape, 1000, 0);
         }
         ui.state().rows.any = Some(crate::uirow::Takes { loads: true, screen: false, formats: false, levels: false });
+        ui.state().rows.most_us = Some(u64::MAX);
         static SHADE: AtomicU8 = AtomicU8::new(0);
         static WRONG: AtomicU8 = AtomicU8::new(9);
         static PLANNED: Mutex<Vec<(usize, crate::uirow::Begin, Vec<usize>)>> = Mutex::new(Vec::new());
@@ -4233,14 +4247,21 @@ pub(crate) mod tests {
         found.colour0 = Some(0);
         // The pictures: A, B, and S, the one that was there before.
         const SIZES: [(u64, u64); 3] = [(100, 36), (64, 48), (48, 40)];
-        const LOADS: Takes = Takes { loads: true, screen: false, formats: false, levels: false };
-        let size = (780 * 4 * 1740u64).next_multiple_of(0x10000);
+        // B in RGBA16F, whose pipeline is another one.
+        let halved = { let mut q = (*p).clone(); q.colors[0].1 = RGBA16F; Arc::new(q) };
+        for (hangs, both) in [(false, false), (true, false), (false, true)] {
+        let format = |of: usize| if both && of == 1 { RGBA16F } else { BGRA8 };
+        let bpp = |of: usize| bytes_of(format(of)) as u64;
+        let takes = Takes { loads: true, screen: false, formats: both, levels: false };
+        let size = |of: usize| (780 * bpp(of) * 1740).next_multiple_of(0x10000);
         // Of which picture, whether it loads, and whose it reads: else what `record` has, a texture from outside.
         let pass = |of: usize, load: bool, reads: Option<usize>| {
-            let ((w, h), mut r) = (SIZES[of], record(&p, SIZES[of].0, SIZES[of].1, vec![crate::iosgpu::UNWRITTEN; (SIZES[of].0 * SIZES[of].1 * 4) as usize]));
-            r.textures.insert(1, texture(BGRA8, w, h));
+            let ((w, h), n) = (SIZES[of], (SIZES[of].0 * SIZES[of].1 * bpp(of)) as usize);
+            let mut r = record(if format(of) == RGBA16F { &halved } else { &p }, w, h, vec![]);
+            r.after = Some(late(vec![crate::iosgpu::UNWRITTEN; n], (w * bpp(of)) as usize));
+            r.textures.insert(1, texture(format(of), w, h));
             if load { (r.colors[0].load, r.before) = (LOAD, r.after.clone()) }
-            if let Some(from) = reads { r.textures.insert(3, texture(BGRA8, SIZES[from].0, SIZES[from].1)); }
+            if let Some(from) = reads { r.textures.insert(3, texture(format(from), SIZES[from].0, SIZES[from].1)); }
             r
         };
         let four = || [pass(0, false, None), pass(1, false, Some(0)), pass(0, true, None), pass(2, true, Some(1))];
@@ -4253,18 +4274,22 @@ pub(crate) mod tests {
             let drawn = match k { 1 => vec![offload::RowSource { texture: 3, levels: vec![Some(0)] }], 3 => vec![offload::RowSource { texture: 3, levels: vec![Some(1)] }], _ => vec![] };
             if !drawn.is_empty() { r.textures.get_mut(&3).unwrap().late = None }
             let fd = LANDING_FD + if twice && k == 2 { 3 } else { of as i32 };
-            r.landing = Some(Arc::new(offload::RecLanding { memory: offload::LateDmaBuf { id: fd as u64, fd, offset: 0, size }, bytes_per_row: 780 * 4, rows: 1740, loaded: of == 2, keep: keep.clone() }));
+            r.landing = Some(Arc::new(offload::RecLanding { memory: offload::LateDmaBuf { id: fd as u64, fd, offset: 0, size: size(of) }, bytes_per_row: 780 * bpp(of), rows: 1740, loaded: of == 2, keep: keep.clone() }));
             offload::RowPass { seq: at + k as u64, record: Arc::new(r), drawn, #[cfg(feature = "pictures")] before: BEFORES[k] }
         }).collect() };
-        // Untouched by "the GPU" but for one pixel in the second row of each.
-        let theirs = |of: usize| { let (w, h) = SIZES[of]; let mut b = vec![crate::iosgpu::UNWRITTEN; (w * h * 4) as usize]; b[4 * w as usize + 9] = 9; b };
-        let changes = vec![(780 * 4 + 9, 9u8)];
-        // The last of these has no fence.
-        for hangs in [false, true] {
+        // Untouched by "the GPU" but for a pixel or two of each: the same places of every buffer, as its own rows have them.
+        let changes = vec![(780 * 4 + 9, 9u8), (780 * 8 + 9, 9)];
+        let theirs = |of: usize| {
+            let mut b = vec![crate::iosgpu::UNWRITTEN; (780 * bpp(of) * 40) as usize + 6240];
+            changes.iter().for_each(|&(at, v)| b[at] = v);
+            b.chunks((780 * bpp(of)) as usize).take(SIZES[of].1 as usize).flat_map(|r| &r[..(SIZES[of].0 * bpp(of)) as usize]).copied().chain(std::iter::repeat(crate::iosgpu::UNWRITTEN)).take((SIZES[of].0 * SIZES[of].1 * bpp(of)) as usize).collect::<Vec<u8>>()
+        };
+        {
             let Some((dir, base)) = base() else { return println!("SKIP: no pm4") };
-            let (k, seen) = kicker(&dir, &base, &[0, 1, 2, 3].map(|i| (LANDING_FD + i, size)), hangs);
+            let (k, seen) = kicker(&dir, &base, &[0, 1, 2, 0].iter().enumerate().map(|(i, &of)| (LANDING_FD + i as i32, size(of))).collect::<Vec<_>>(), hangs);
             seen.lock().unwrap().open = Some(Default::default());
-            let settings = Settings { most: 60, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false };
+            HALF_ALONE.store(false, std::sync::atomic::Ordering::Relaxed);
+            let settings = Settings { most: 60, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: both };
             let (mut exec, ui) = start_with(k, base, found.clone(), settings, Pipes::default(), Some(Reload([((BGRA8, 0), vec![1; 19])].into())));
             let (mut seq, keep) = (0, Arc::new(0u8) as Arc<dyn std::any::Any + Send + Sync>);
             let refused = |c: &str| ui.state().counts.refused.get(c).map_or(0, |x| x.0);
@@ -4274,20 +4299,41 @@ pub(crate) mod tests {
                 while !exec.0.after(9000, &four()[0]) { std::thread::sleep(Duration::from_millis(5)) }
                 let mut s = ui.state();
                 (s.turn, s.vulkan_waits) = (Turn::Idle, false);
-            } else { assert_eq!(offer(&mut exec, &mut seq, &four()[0]), Ok(None)) }
-            let prove = |r: &PassRecord| { let p = plan(r, sampled).unwrap(); ui.state().equal(&p.shape, &[0], &[SHOWN]) };
+            } else {
+                assert_eq!(offer(&mut exec, &mut seq, &four()[0]), Ok(None));
+                if both { assert_eq!(offer(&mut exec, &mut seq, &four()[1]), Ok(None)) }
+                // Its job has left a time.
+                let shape = plan(&four()[0], sampled).unwrap().shape;
+                assert!(ui.state().rows.times.shapes[&shape].iter().all(|us| *us > 0) && !ui.state().rows.times.shapes[&shape].is_empty());
+                assert!(ui.state().rows.times.slot > 0 && ui.state().rows.times.there == 0, "a slot was made, and with a target of its own");
+            }
+            ui.state().rows.times = Default::default();
+            let prove = |r: &PassRecord| { let p = plan(r, sampled).unwrap(); let i = (p.format == RGBA16F) as usize; ui.state().equal(&p.shape, &[i], &[SHOWN]) };
             prove(&four()[0]);
-            assert!(!ask(&ui) && refused("row-reader") == 1, "off by default: {:?}", ui.state().counts.refused);
-            ui.state().rows.any = Some(Takes { loads: false, ..LOADS });
-            let was = refused("row-load");
-            assert!(!ask(&ui) && refused("row-load") == was + 1, "{:?}", ui.state().counts.refused);
-            ui.state().rows.any = Some(LOADS);
+            // The rows of one texture's levels, which are all there is without the switch, have a rule of their own against each.
+            assert!(!ask(&ui) && refused(if both { "row-format" } else { "row-reader" }) == 1, "off by default: {:?}", ui.state().counts.refused);
+            // No number, no row.
+            ui.state().rows.any = Some(takes);
+            assert!(!ask(&ui) && refused("row-long") == 1, "{:?}", ui.state().counts.refused);
+            ui.state().rows.most_us = Some(3999);
+            for (off, name) in [(Takes { loads: false, ..takes }, "row-load"), (Takes { formats: false, ..takes }, "row-format")] {
+                if off == takes { continue }
+                ui.state().rows.any = Some(off);
+                let was = refused(name);
+                assert!(!ask(&ui) && refused(name) == was + 1, "{name}: {:?}", ui.state().counts.refused);
+            }
+            ui.state().rows.any = Some(takes);
             for r in four() {
                 let p = plan(&r, sampled).unwrap();
                 if ui.state().proved_by_copies(&p) { continue }
                 assert!(!ask(&ui) && ui.state().turn == Turn::Idle, "{} is not proved", p.shape);
                 prove(&r);
             }
+            // Proved, but nobody knows how long they take; then a microsecond too long; then the user's number changed for it.
+            assert!(!ask(&ui) && refused("row-long") == 1 && ui.state().turns.unproved.contains_key("a time of its shape"));
+            for r in four() { let p = plan(&r, sampled).unwrap(); let mut s = ui.state(); s.rows.times.shapes.remove(&p.shape); [400, 1000, 700].into_iter().for_each(|us| s.rows.times.job(&p.shape, us, 0)) }
+            assert!(!ask(&ui) && refused("row-long") == 2 && ui.state().turn == Turn::Idle, "{:?}", ui.state().counts.refused);
+            ui.state().rows.most_us = Some(u64::MAX);
             let mut other = row(9000, &[], &keep, false);
             other.passes.truncate(1);
             assert!(!ui.row_asked_as(&other, &BEFORES[..1]) && refused("row-short") == 1 && ui.state().turn == Turn::Idle);
@@ -4301,7 +4347,7 @@ pub(crate) mod tests {
                 *BEFORE.lock().unwrap() = [(LANDING_FD + 2, if what == "a picture that is as it was" { None } else { Some(3) })].into();
                 seen.lock().unwrap().order.clear();
                 let afters: Vec<Late> = SIZES.iter().map(|_| Late::default()).collect();
-                let events = Arc::new(Events { on: Default::default(), after: afters.iter().enumerate().map(|(of, l)| (l.clone(), theirs(of), 4 * SIZES[of].0 as usize)).collect() });
+                let events = Arc::new(Events { on: Default::default(), after: afters.iter().enumerate().map(|(of, l)| (l.clone(), theirs(of), (bpp(of) * SIZES[of].0) as usize)).collect() });
                 seq += 4;
                 let r = row(seq - 3, &afters, &keep, what == "two buffers for one picture");
                 assert!(ui.row_asked_as(&r, &BEFORES), "{what}: {:?}", ui.state().counts.refused);
@@ -4323,12 +4369,42 @@ pub(crate) mod tests {
                 if what == "two buffers for one picture" { assert_eq!(refused("row-landing"), 1) }
                 // What was drawn is held by nobody any more, but for what a job without an end may still write.
                 if hangs { assert!(Arc::strong_count(&keep) > 1) } else { while Arc::strong_count(&keep) > 1 { assert!(Instant::now() < until, "{what}: held"); std::thread::sleep(Duration::from_millis(5)) } }
-                println!("KIND a row of any pictures, {what}: {did}");
+                if !hangs && n == 4 { assert!(!ui.state().rows.times.beyond.is_empty() && ui.state().rows.times.there >= n as usize, "how long it held Vulkan counts for the next") }
+                println!("KIND a row of any pictures{}, {what}: {did}", if both { " in both formats" } else { "" });
             }
             std::thread::sleep(Duration::from_millis(260));
             assert!(!ask(&ui), "no row any more");
             BEFORE.lock().unwrap().clear();
         }
+        }
+    }
+
+    /// By what a row is measured before it goes: of each shape the slowest of its last eight jobs, one after the other, and on top the most that one of the last four rows took beyond its passes.
+    #[cfg(feature = "rows")]
+    #[test]
+    fn a_row_s_time_errs_to_the_long_side() {
+        let mut t = row::Times::default();
+        let of = |t: &row::Times, v: &[&str]| t.row(v.iter().copied());
+        assert_eq!(of(&t, &["a"]), Err(0));
+        [900, 100, 200].into_iter().for_each(|us| t.job("a", us, 0));
+        t.job("b", 50, 0);
+        assert_eq!((of(&t, &["a", "b", "a"]), of(&t, &["a", "c"])), (Ok(1850), Err(1)));
+        // What was long ago does not count for ever.
+        (0..8).for_each(|_| t.job("a", 300, 0));
+        assert_eq!(of(&t, &["a", "b"]), Ok(350));
+        // The slots it lacks are made while Vulkan waits; what a row took of that does not count again when they are there.
+        t.job("a", 300, 9000);
+        t.there = 1;
+        assert_eq!((of(&t, &["a", "b"]), of(&t, &["a"])), (Ok(9350), Ok(300)));
+        t.held(["a", "b"].into_iter(), 9400);
+        t.there = 2;
+        assert_eq!(of(&t, &["a", "b"]), Ok(400));
+        t.held(["a", "b"].into_iter(), 1350);
+        t.held(["a", "b"].into_iter(), 200);
+        assert_eq!(of(&t, &["b"]), Ok(1050));
+        t.held(["c"].into_iter(), 90_000);
+        (0..3).for_each(|_| t.held(["b"].into_iter(), 60));
+        assert_eq!(of(&t, &["b"]), Ok(60));
     }
 
     /// With a vertex program of ours in the pass, a turn draws beside Vulkan's picture only: also where the shape is proved, in place and dry, and the turn comes in Vulkan's stead. iOS's image

@@ -2,7 +2,7 @@
 //! each clear and draw into another level of one texture. iDroid says which passes are a row and asks once ([`Ui::row_asked`]); then our thread has all of them and their one turn
 //! ([`Worker::row`]). Vulkan draws them whatever comes of it, and each picture of ours is compared with its level.
 //! With `SMELT_UI_ROW_ANY=1` a row may be any passes next to each other whose pictures land, each picture in one buffer (SHARED-TARGETS.md, 18, step 2), those of undefined contents too; with `=2` also passes that
-//! load (step 3). [`uirow`] says how such a row is drawn. iDroid gives them with `SMELT_SHARED_ROWS_TAKE` (cargo feature `pictures`); until it does, rows are the levels of one texture as before.
+//! load (step 3), with `=3` also BGRA8 and RGBA16F in one row (step 5). None of them is asked for without `SMELT_UI_ROW_MOST_US`, the longest that one may hold Vulkan ([`Times`]). [`uirow`] says how such a row is drawn. iDroid gives them with `SMELT_SHARED_ROWS_TAKE` (cargo feature `pictures`); until it does, rows are the levels of one texture as before.
 //! With `SMELT_UI_ROW_DONTCARE=1` one of them may leave its target's old contents undefined: it is drawn as a clear to zero, once an equal copy of just these draws had every pixel written.
 
 use super::*;
@@ -21,6 +21,9 @@ pub(super) struct Rows {
     pub dontcare: bool,
     /// `SMELT_UI_ROW_ANY`: rows of any pictures, and what they may hold. None: of the levels of one texture alone.
     pub any: Option<Takes>,
+    /// `SMELT_UI_ROW_MOST_US`: how long such a row may hold Vulkan, by [`Times`]. None: nobody said it, and no such row goes. There is no default: the number is the user's.
+    pub most_us: Option<u64>,
+    pub times: Times,
     /// The [`outline`] of such a pass that kept a row back for want of that copy. Asked for the next time it comes: when a row is asked for, the ends of its passes are over.
     pub look: Option<String>,
     /// Those whose jobs were all sent.
@@ -30,6 +33,56 @@ pub(super) struct Rows {
     pub good: u32,
     pub nothing: u32,
     pub different: u32,
+}
+
+/// The steps of a job by copies that a pass of a row has too: made, laid, given to the kernel, and drawn. What it copies, looks at and compares a row does not do while Vulkan waits. Not in it, and only in what rows
+/// took beyond it: the reading of the passes' buffers, which here is one with the wait for the copies. A new slot, 7 to 12 ms, is counted by itself ([`Times::there`]).
+pub(super) const TAKES_TIME: [&str; 11] = ["samplers", "build", "finish", "check", "slot", "write", "bring", "after", "before-kick", "kick", "gpu"];
+/// So many of the last jobs of a shape count, and so many of the last rows.
+const JOBS: usize = 8;
+const LAST: usize = 4;
+
+/// How long the passes of this run took, for a row that has not gone yet. It errs to the long side: one pass is added to the other as if our thread and the GPU never worked side by side, and of each shape the
+/// slowest of its last jobs counts.
+#[derive(Debug, Default)]
+pub(super) struct Times {
+    /// By shape, the last jobs in microseconds.
+    pub shapes: BTreeMap<String, std::collections::VecDeque<u64>>,
+    /// What each of the last rows held Vulkan beyond that: the asking, the waking, the reading of its buffers.
+    pub beyond: std::collections::VecDeque<u64>,
+    /// How many slots there are for jobs into a buffer that is not theirs, as when our thread last looked, and the longest that making a slot took. A row with more passes makes the others while Vulkan waits.
+    pub there: usize,
+    pub slot: u64,
+}
+
+impl Times {
+    /// A job by copies: what it took of [`TAKES_TIME`], and making its slot, if it had to.
+    pub fn job(&mut self, shape: &str, us: u64, slot: u64) {
+        self.slot = self.slot.max(slot);
+        let v = self.shapes.entry(shape.into()).or_default();
+        v.push_back(us);
+        if v.len() > JOBS { v.pop_front(); }
+    }
+
+    /// The passes and the slots they lack. Err: the place of one whose shape has no time yet.
+    fn passes<'a>(&self, shapes: impl Iterator<Item = &'a str>) -> Result<u64, usize> {
+        let (mut n, mut all) = (0usize, 0u64);
+        for s in shapes {
+            all += self.shapes.get(s).and_then(|v| v.iter().max()).copied().ok_or(n)?;
+            n += 1;
+        }
+        Ok(all + n.saturating_sub(self.there) as u64 * self.slot)
+    }
+
+    /// A row of such passes, with what the last rows took beyond theirs.
+    pub fn row<'a>(&self, shapes: impl Iterator<Item = &'a str>) -> Result<u64, usize> { Ok(self.passes(shapes)? + self.beyond.iter().max().copied().unwrap_or(0)) }
+
+    /// A row held Vulkan so long.
+    pub fn held<'a>(&mut self, shapes: impl Iterator<Item = &'a str>, us: u64) {
+        let Ok(sum) = self.passes(shapes) else { return };
+        self.beyond.push_back(us.saturating_sub(sum));
+        if self.beyond.len() > LAST { self.beyond.pop_front(); }
+    }
 }
 
 /// A row in our thread's hands.
@@ -99,6 +152,7 @@ impl Ui {
     /// [`row_wanted`](Self::row_wanted) for a row of any pictures.
     fn row_of_any(&self, s: &mut State, row: &RowRecord, before: &[Option<usize>], plans: &[Plan], takes: Takes) -> Result<bool, No> {
         let n = row.passes.len();
+        let Some(most) = s.rows.most_us else { return no("row-long", "nobody said how long a row may hold Vulkan (SMELT_UI_ROW_MOST_US)") };
         if n > uisession::slots() { return no("row-slots", format!("{n} passes, and SMELT_UI_SLOTS lets {} jobs go at once", uisession::slots())) }
         let drawing = planned(row, before, plans, takes)?;
         for (k, ((pass, p), step)) in row.passes.iter().zip(plans).zip(&drawing.steps).enumerate() {
@@ -108,6 +162,14 @@ impl Ui {
                 return Ok(false);
             }
             if p.undefined && !s.row_covers(k, p)? { return Ok(false) }
+        }
+        match s.rows.times.row(plans.iter().map(|p| p.shape.as_str())) {
+            Ok(us) if us > most => return no("row-long", format!("{n} passes would hold Vulkan for {us} us by this run's times, at most {most}")),
+            Ok(_) => {}
+            Err(_) => {
+                s.unproved("a time of its shape");
+                return Ok(false);
+            }
         }
         Ok(s.turn == Turn::Idle && !s.compiles.iter().any(|(_, c)| matches!(c, Compile::Asked(_))))
     }
@@ -261,7 +323,11 @@ impl Worker {
                 say!("row: pass {} {}x{} level {} {}: {} draws, {} triangles{reads}{on}", p.seq, q.width, q.height, q.level, q.shape, q.draws.len(), uipass::triangles(&q.draws));
             }
             say!("{what}: turn: {steps}");
-            ui.state().turns.waits.entry("row").or_default().push(waited);
+            let mut s = ui.state();
+            s.turns.waits.entry("row").or_default().push(waited);
+            // One that broke off says nothing of a whole one.
+            if went as usize == n { s.rows.times.held(t.passes.iter().map(|p| p.plan.shape.as_str()), waited) }
+            s.rows.times.there = self.kicker.exec.ui_slots_for_others();
         }
         let ours = match end {
             Landed::NotDrawn(why) => {

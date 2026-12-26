@@ -60,7 +60,7 @@ fn wanted(row: &Row, passes: &[Pass], places: &[Place]) -> Result<(), No> {
     for (k, (p, s)) in passes.iter().zip(&row.steps).enumerate() {
         if p.plan.undefined && !p.covered { return no("row-undefined", format!("pass {k} neither loads nor clears colour 0, and no equal copy shows every pixel written")) }
         if let Some((w, h)) = p.plan.part { return no("turn-part", format!("pass {k} renders {w}x{h} of its target")) }
-        if p.plan.format != passes[0].plan.format { return no("row-format", format!("pass {k} draws into another format than the first")) }
+        if row.buffers.get(s.buffer).is_none_or(|b| b.format != p.plan.format) { return no("row-format", format!("pass {k} draws into another format than its buffer has")) }
         if s.group > 0 || s.reads.values().any(|r| matches!(r, Read::Levels(_))) { return no("row-levels", format!("pass {k} may read several levels that the row drew")) }
         if p.plan.load != (s.begin != Begin::Clear) { return no("row-load", format!("pass {k}: its plan and the row's do not say the same of what it loads")) }
         // A load of RGBA16F was captured in rows as long as the width alone (SHARED-TARGETS.md, 17).
@@ -81,12 +81,12 @@ pub(crate) fn grid(at: &Buffer, (w, h): (u32, u32), bpp: u64) -> Vec<u64> {
 }
 
 /// Draws the row while Vulkan waits. `make(k)` describes pass `k`; it is asked when the pictures are ours, in order, and what it says of a texture the row drew does not count. `submit(k, ..)`
-/// right before job `k` goes. `m`'s kicker is of the passes' format.
+/// right before job `k` goes. `m`'s kicker is of the full target; a pass into another format than it has gets one of its own.
 #[allow(clippy::too_many_arguments)]
 pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut dyn FnMut(usize) -> Result<Ui, No>, turn: &dyn Turn, cpu: &dyn Cpu, submit: &mut dyn FnMut(usize, &Prepared) -> Result<(), No>) -> Landed {
     let mut held = Held(turn, TurnEnd::Untouched);
     let exec = Arc::clone(&m.kicker.exec);
-    let bpp = m.kicker.desc.target.bytes_per_pixel();
+    let bytes = |f: u64| uipass::texel_bytes(f as u32).map(u64::from).ok_or_else(|| No(format!("ui-target-format:{f}"), "no such target".into()));
     let (mut sent, mut waited, mut before) = (Vec::new(), None, BTreeMap::new());
     let made = (|| -> Result<(), Stop> {
         wanted(row, passes, places)?;
@@ -94,12 +94,15 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
         if !places.iter().filter(|p| !p.at.loaded).all(|p| cpu.fill(p.at.fd, p.at.size, crate::iosgpu::UNWRITTEN)) { return Err(No("landing-look".into(), "the CPU cannot write a buffer".into()).into()) }
         turn.wait(TURN_WAIT).map_err(|e| No("shared-fence".into(), e))?;
         for (b, (of, p)) in row.buffers.iter().zip(places).enumerate().filter(|x| x.1.1.at.loaded) {
-            let at = grid(&p.at, of.size, bpp);
+            let at = grid(&p.at, of.size, bytes(of.format)?);
             before.insert(b, (cpu.words(p.at.fd, p.at.size, &at).ok_or_else(|| No("landing-look".into(), "the CPU cannot read a buffer".into()))?, at));
         }
         for (k, (p, s)) in passes.iter().zip(&row.steps).enumerate() {
             let place = &places[s.buffer];
-            let kicker = m.kicker.beside(place.at.target(&m.kicker.desc, (p.plan.width, p.plan.height))?);
+            let format = uipass::target_format(p.plan.format).ok_or_else(|| No(format!("ui-target-format:{}", p.plan.format), "no such target".into()))?;
+            let full = (format != m.kicker.desc.target.format).then(|| m.kicker.on(uipass::TARGET, format));
+            let full = full.as_ref().unwrap_or(m.kicker);
+            let kicker = full.beside(place.at.target(&full.desc, (p.plan.width, p.plan.height))?);
             let m = &Maker { kicker: &kicker, base: m.base, pipes: m.pipes, reload: m.reload, rings: false };
             let drawn: BTreeMap<usize, usize> = s.reads.iter().filter_map(|(&i, r)| if let Read::Picture(b) = r { Some((i, *b)) } else { None }).collect();
             let mut pics = pictures_but(p.rec, p.plan, &drawn)?;
@@ -164,7 +167,7 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
     let ours: Option<Vec<_>> = row.buffers.iter().zip(places).enumerate().map(|(b, (of, p))| {
         let all = cpu.look(p.at.fd, p.at.size)?;
         let changed = before.get(&b).map(|(was, at)| at.iter().zip(was).any(|(&at, was)| all.get(at as usize..at as usize + 4) != Some(&was[..])));
-        Some(Drawn { ours: p.at.rows(&all, bpp as usize * of.size.0 as usize, of.size.1), changed })
+        Some(Drawn { ours: p.at.rows(&all, bytes(of.format).ok()? as usize * of.size.0 as usize, of.size.1), changed })
     }).collect();
     lap("look");
     ours.map_or_else(|| Landed::Over("the CPU cannot read a landing buffer".into()), Landed::Drawn)
@@ -193,10 +196,21 @@ mod tests {
             let (rec, plan, ui) = c.made();
             Say { rec, plan, ui, before: None, reads: None, covered: false }
         }
+        /// The same into RGBA16F.
+        fn half(c: &mut Case, load: u64) -> Say {
+            let was = c.rec.clone();
+            c.rec.textures.get_mut(&1).unwrap().pixel_format = uipass::RGBA16F;
+            c.rec.pipelines.values_mut().for_each(|p| Arc::make_mut(p).colors[0].1 = uipass::RGBA16F);
+            let mut s = Say::of(c, load);
+            s.ui.format = uipass::RGBA16F;
+            c.rec = was;
+            s
+        }
         /// It samples the 100x36 picture that pass `j` leaves, where it sampled something from outside: iOS's texture is in nobody's shared memory, and no copy of it comes.
-        fn reads(mut self, j: usize) -> Say {
+        fn reads(self, j: usize) -> Say { self.reads_as(j, BGRA8) }
+        fn reads_as(mut self, j: usize, format: u64) -> Say {
             let t = Arc::make_mut(&mut self.rec).textures.get_mut(&3).unwrap();
-            (t.shared, t.late, t.pixel_format, t.width, t.height) = (None, None, BGRA8, 100, 36);
+            (t.shared, t.late, t.pixel_format, t.width, t.height) = (None, None, format, 100, 36);
             self.reads = Some(j);
             self
         }
@@ -206,7 +220,7 @@ mod tests {
 
     fn planned(says: &[Say]) -> Result<Row, No> {
         uirow::row(&says.iter().map(|s| Asked { rec: &s.rec, plan: &s.plan, shared: false, before: s.before, drawn: s.reads.map(|j| (s.at(), vec![Some(j)])).into_iter().collect(), covered: true }).collect::<Vec<_>>(),
-            Takes { screen: false, formats: false, levels: false, loads: true })
+            Takes { screen: false, formats: true, levels: false, loads: true })
     }
 
     /// The CPU, that may touch the landing buffers and nothing else.
@@ -232,13 +246,15 @@ mod tests {
     fn go_in(c: &Case, says: &[Say], row: &Row, how: How, turn: &dyn Fn(Seen) -> Box<dyn Turn>) -> Got {
         let source = c.rec.textures[&3].shared.unwrap();
         // iOS's own target is there to be mapped, if anybody asked for it.
-        let sizes: Vec<_> = [(source.fd, source.size), (TARGET_FD, 0x40_0000)].into_iter().chain(FDS.map(|f| (f, how.shape.1))).collect();
+        let full = how.shape.0 == FULL.0;
+        // Bytes of a row and in all: those of RGBA16F are twice as many in full rows, and in rows of the pass's own by its width.
+        let shape = |format: u64| match (full, format) { (_, BGRA8) => how.shape, (true, _) => (780 * 8, (780 * 8 * 1740u64).next_multiple_of(0x10000)), _ => ((100u64 * 8).next_multiple_of(128), 0x10000) };
+        let sizes: Vec<_> = [(source.fd, source.size), (TARGET_FD, 0x40_0000)].into_iter().chain(FDS.iter().enumerate().map(|(i, f)| (*f, row.buffers.get(i).map_or(how.shape.1, |b| shape(b.format).1)))).collect();
         let (k, seen) = kicker(&c.dir, &c.base, &sizes, how.hangs);
         seen.lock().unwrap().open = Some(Default::default());
         let mut buffers: Vec<_> = FDS.iter().map(|&f| LandingBuffer::made(f, Arc::new(()))).collect();
-        let full = how.shape.0 == FULL.0;
         let places: Vec<_> = row.buffers.iter().zip(&mut buffers).zip(FDS).map(|((b, l), fd)| Place {
-            at: Buffer { fd, offset: 0, size: how.shape.1, bytes_per_row: how.shape.0, rows: if full { 1740 } else { b.size.1 }, loaded: b.ahead }, id: 200 + fd as u64, landing: l.next().unwrap() }).collect();
+            at: Buffer { fd, offset: 0, size: shape(b.format).1, bytes_per_row: shape(b.format).0, rows: if full { 1740 } else { b.size.1 }, loaded: b.ahead }, id: 200 + fd as u64, landing: l.next().unwrap() }).collect();
         let passes: Vec<_> = says.iter().map(|s| Pass { rec: &s.rec, plan: &s.plan, covered: s.covered }).collect();
         let mut jobs = Vec::new();
         let end = {
@@ -342,9 +358,46 @@ mod tests {
         assert_eq!(with(&row, &[clears.clone(), clears.clone().reads(0)], FULL), "row-load");
         // RGBA16F was captured loading in rows as long as its width alone.
         let mut half = [loads.clone(), clears.clone()];
-        half.iter_mut().for_each(|s| s.plan.format = uipass::RGBA16F);
+        half.iter_mut().for_each(|s| { s.plan.format = uipass::RGBA16F; Arc::make_mut(&mut s.rec).textures.get_mut(&1).unwrap().pixel_format = uipass::RGBA16F });
         let row = planned(&half).unwrap();
         assert_eq!(with(&row, &half, (896, 0x10000)), "landing-row-load");
+    }
+
+    /// BGRA8, RGBA16F that reads it, and the first drawn on, which reads the RGBA16F: each pass has a target of its own format, and its job is, word for word, the one of a landing by itself. In full rows and
+    /// in rows of the pass's own. The step is off without its word.
+    #[test]
+    fn a_row_holds_both_formats() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::row::tests::a_row_holds_both_formats") { return }
+        let Some(mut c) = case(100, 36, 128) else { return };
+        let (clears, loads, half) = (Say::of(&mut c, 2), Say::of(&mut c, 1), Say::half(&mut c, 2));
+        assert_eq!((half.plan.format, clears.plan.format), (uipass::RGBA16F, BGRA8));
+        let says = [clears.clone(), half.clone().reads(0), loads.on(0).reads_as(1, uipass::RGBA16F)];
+        let off = uirow::row(&says.iter().map(|s| Asked { rec: &s.rec, plan: &s.plan, shared: false, before: s.before, drawn: s.reads.map(|j| (s.at(), vec![Some(j)])).into_iter().collect(), covered: true }).collect::<Vec<_>>(),
+            Takes { formats: false, ..Takes::ALL });
+        assert_eq!(off.unwrap_err().0, "row-format");
+        for shape in [FULL, (512, 0x10000)] {
+            let g = go(&c, &says, How { shape, looks: vec![1, 2], ..WELL });
+            assert!(g.end == Landed::Drawn(vec![picture(1, None), Drawn { ours: vec![2; 100 * 8 * 36], changed: None }]), "{}", told(&g.end));
+            let source = clears.rec.textures[&3].shared.unwrap();
+            assert_eq!(g.order, format!("fill fill wait import {} import 70 wait kick import 70 import 71 wait kick import 71 import 70 wait kick done Untouched look look", source.fd));
+            assert_eq!((g.behind, g.ends, g.free), (vec![false, true, true], vec![TurnEnd::Untouched], 4));
+            // The memory of both is mapped whole, each by its own length.
+            let long = if shape == FULL { 0xa6_0000 } else { 0x1_0000 };
+            assert!(g.imported.iter().filter(|x| x.0 == 71).all(|x| x.2 == long) && g.imported.iter().filter(|x| x.0 == 70).all(|x| x.2 == shape.1), "{:x?}", g.imported);
+            println!("KIND a row of both formats, rows of {}: {}", shape.0, g.order);
+            // The same RGBA16F pass behind another of its format, and first of a row: the format of the row's first pass is nothing to it.
+            let first = [half.clone(), clears.clone()];
+            let h = go(&c, &first, How { shape, looks: vec![2, 1], ..WELL });
+            let (k, seen) = kicker(&c.dir, &c.base, &[(source.fd, source.size), (70, long)], false);
+            let k = k.on(uipass::TARGET, uipass::target_format(uipass::RGBA16F).unwrap());
+            let (mut buffer, mut job) = (LandingBuffer::made(70, Arc::new(())), None);
+            let at = Buffer { fd: 70, offset: 0, size: long, bytes_per_row: if shape == FULL { 6240 } else { 896 }, rows: if shape == FULL { 1740 } else { 36 }, loaded: false };
+            let landing = buffer.next().unwrap();
+            let end = super::super::land(&c.maker(&k), &half.rec, &half.plan, &mut || Ok(half.ui.clone()), &at, &landing, &fake(&seen), &Hands::default(), &mut |p| { job = Some((p.snap.bufs.clone(), p.snap.parts.clone(), p.ta.clone())); Ok(()) });
+            assert!(matches!(end, super::super::Landed::Drawn { .. }) && job.as_ref() == Some(&h.jobs[0]), "not the job of a landing by itself");
+            let b = go(&c, &[clears.clone(), clears.clone()], How { shape, looks: vec![1, 2], ..WELL });
+            assert!(h.jobs[1] == b.jobs[1] && g.jobs[0] == b.jobs[0], "a pass into BGRA8 is another beside RGBA16F");
+        }
     }
 
     /// Leaves after so many asks: Vulkan has its pictures back.
@@ -367,7 +420,10 @@ mod tests {
         let Some(mut c) = case(100, 36, 128) else { return };
         let (clears, loads) = (Say::of(&mut c, 2), Say::of(&mut c, 1));
         assert_eq!(clears.rec.textures[&1].shared.unwrap().fd, TARGET_FD);
-        let says = [loads.clone(), clears.reads(0), loads.on(0)];
+        let half = Say::half(&mut c, 2);
+        // Of one format, and of both.
+        for says in [[loads.clone(), clears.reads(0), loads.clone().on(0)], [loads.clone(), half.reads(0), loads.on(0).reads_as(1, uipass::RGBA16F)]] {
+        let both = says[1].plan.format != BGRA8;
         let row = planned(&says).unwrap();
         let well = || How { looks: vec![7, 1, 2], ..WELL };
         type Turns<'a> = &'a dyn Fn(Seen) -> Box<dyn Turn>;
@@ -385,7 +441,8 @@ mod tests {
             assert!(g.order.rfind("kick").is_none_or(|k| k < g.order.find("done").unwrap()), "{what}: {}", g.order);
             assert!(!g.imported.iter().any(|x| x.0 == TARGET_FD) && !g.order.contains("look"), "{what}: iOS's own picture, or one of a row that is not whole: {}", g.order);
             assert_eq!(g.free == 4, class != "over", "{what}: {} free", g.free);
-            println!("KIND a row, {what}: {}", g.order);
+            println!("KIND a row{}, {what}: {}", if both { " of both formats" } else { "" }, g.order);
+        }
         }
     }
 
