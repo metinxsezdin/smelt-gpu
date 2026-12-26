@@ -1161,6 +1161,8 @@ pub(crate) mod tests {
         /// If given: a fence is open until it was waited for (its descriptor is here then), and each submit says in `behind` whether the kernel was told of another's.
         pub(crate) open: Option<std::collections::HashSet<i32>>,
         pub(crate) behind: Vec<bool>,
+        /// How many fences were merged into another, for a job that waits for more than one.
+        pub(crate) merged: u32,
         /// Descriptor whose mapping was taken down, and what had happened last in `order`.
         gone: Vec<(i32, String)>,
     }
@@ -1223,8 +1225,11 @@ pub(crate) mod tests {
             r
         }
         fn status(&self, fd: i32) -> Option<i32> { self.2.lock().unwrap().open.as_ref().map(|o| o.contains(&fd) as i32) }
-        fn close(&self, fd: i32) { self.0.close(fd) }
+        /// As the kernel's: a new file, the caller's to close.
+        fn merge(&self, _: i32, _: i32) -> Result<i32, i32> { self.2.lock().unwrap().merged += 1; Ok(MERGED_FD) }
+        fn close(&self, fd: i32) { if fd != MERGED_FD { self.0.close(fd) } }
     }
+    const MERGED_FD: i32 = 9000;
 
     /// A kicker on a fake kernel that knows these dma-bufs; `hangs`: no fence ever signals.
     pub(crate) fn kicker(dir: &std::path::Path, base: &IosBase, sizes: &[(i32, u64)], hangs: bool) -> (ReplayKicker, Seen) {

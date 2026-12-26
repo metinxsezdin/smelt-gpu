@@ -1,23 +1,33 @@
-//! A row of passes in one turn (SHARED-TARGETS.md, "The whole row in one turn"; no run reaches it yet: iDroid does not give rows): Vulkan waits once, our jobs follow each other on the GPU, and Vulkan goes on.
+//! A row of passes in one turn (SHARED-TARGETS.md, 14 and 18): Vulkan waits once, our jobs follow each other on the GPU, and Vulkan goes on.
 //!
-//! The first step, dry: each pass clears and draws into a landing buffer of its own; a later one reads an earlier one's buffer where Vulkan would have read its picture. Nothing of iOS's is
-//! written, and the turn always ends "untouched", so Vulkan draws every pass. All or nothing: a pass that is refused, fails or is late ends the row, and none of its pictures is used.
+//! Dry: each picture of the row ([`uirow`]) is drawn into a landing buffer of its own, by all passes that draw it, one after the other; a pass that reads one reads the buffer where Vulkan would have read its
+//! picture. Nothing of iOS's is written, and the turn always ends "untouched", so Vulkan draws every pass. All or nothing: a pass that is refused, fails or is late ends the row, and none of its pictures is used.
 
 use super::*;
-use std::collections::BTreeSet;
+use crate::uirow::{Begin, Read, Row};
 
 /// One pass of a row.
 pub struct Pass<'a> {
     pub rec: &'a Arc<PassRecord>,
     pub plan: &'a Plan,
-    /// Where it lands, the number of that memory (`LateDmaBuf::id`), and the buffer's word that nobody draws or reads there.
-    pub at: Buffer,
-    pub id: u64,
-    pub landing: &'a Landing,
-    /// Of its textures, by index into `Plan::textures`: those the row drew itself, and which pass of the row it was.
-    pub drawn: BTreeMap<usize, usize>,
     /// Of a pass that neither loads nor clears: an equal copy of just these draws had every pixel written. Then nobody can see what lay under them, and it is drawn as one that clears to zero.
     pub covered: bool,
+}
+
+/// Where a picture of the row lands ([`crate::uirow::Buffer`]), the number of that memory (`LateDmaBuf::id`), and the buffer's word that nobody draws or reads there. `at.loaded`: it holds what the picture was
+/// before the row, once Vulkan waits.
+pub struct Place {
+    pub at: Buffer,
+    pub id: u64,
+    pub landing: Landing,
+}
+
+/// A picture of the row as its buffer holds it behind the last pass that draws it.
+#[derive(Debug, PartialEq)]
+pub struct Drawn {
+    pub ours: Vec<u8>,
+    /// Of one that was there before the row: whether any of the words that were looked at ([`grid`]) is another now.
+    pub changed: Option<bool>,
 }
 
 /// What [`land`] left.
@@ -25,8 +35,8 @@ pub struct Pass<'a> {
 pub enum Landed {
     /// No picture of the row is of use, and what was sent is over.
     NotDrawn(No),
-    /// Each pass's picture, as its buffer holds it. Nobody compared them yet.
-    Drawn(Vec<Vec<u8>>),
+    /// Each picture, by [`Row::buffers`]. Nobody compared them yet.
+    Drawn(Vec<Drawn>),
     /// Submitted, and no end of it: nothing more is submitted in this process.
     Over(String),
 }
@@ -45,62 +55,86 @@ fn step(e: crate::pvrexec::ExecError) -> Stop {
 }
 
 /// What can be said before Vulkan waits.
-fn wanted(passes: &[Pass]) -> Result<(), No> {
-    for (k, p) in passes.iter().enumerate() {
-        if p.plan.load || p.at.loaded { return no("row-load", format!("pass {k} loads its picture")) }
+fn wanted(row: &Row, passes: &[Pass], places: &[Place]) -> Result<(), No> {
+    if (row.steps.len(), row.buffers.len()) != (passes.len(), places.len()) { return no("row-order", format!("{} passes and {} buffers for a row of {} and {}", passes.len(), places.len(), row.steps.len(), row.buffers.len())) }
+    for (k, (p, s)) in passes.iter().zip(&row.steps).enumerate() {
         if p.plan.undefined && !p.covered { return no("row-undefined", format!("pass {k} neither loads nor clears colour 0, and no equal copy shows every pixel written")) }
         if let Some((w, h)) = p.plan.part { return no("turn-part", format!("pass {k} renders {w}x{h} of its target")) }
         if p.plan.format != passes[0].plan.format { return no("row-format", format!("pass {k} draws into another format than the first")) }
-        if let Some((i, of)) = p.drawn.iter().find(|d| *d.1 >= k || *d.0 >= p.plan.textures.len()) { return no("row-order", format!("pass {k} reads as its texture {i} what pass {of} draws")) }
+        if s.group > 0 || s.reads.values().any(|r| matches!(r, Read::Levels(_))) { return no("row-levels", format!("pass {k} may read several levels that the row drew")) }
+        if p.plan.load != (s.begin != Begin::Clear) { return no("row-load", format!("pass {k}: its plan and the row's do not say the same of what it loads")) }
+        // A load of RGBA16F was captured in rows as long as the width alone (SHARED-TARGETS.md, 17).
+        let at = &places[s.buffer].at;
+        if p.plan.load && p.plan.format == uipass::RGBA16F && at.bytes_per_row != 8 * uipass::TARGET.0 as u64 { return no("landing-row-load", format!("pass {k} loads RGBA16F in rows of {} bytes", at.bytes_per_row)) }
     }
-    Ok(())
+    match row.buffers.iter().zip(places).position(|(b, p)| b.ahead != p.at.loaded) {
+        Some(b) if places[b].at.loaded => no("landing-load", format!("buffer {b} holds something, and the first pass that draws it clears")),
+        Some(b) => no("landing-load", format!("a pass loads what buffer {b} does not hold")),
+        None => Ok(()),
+    }
+}
+
+/// Where a picture that was there before the row is looked at, before and behind it: at most some 66 by 66 words. All of it would be read while Vulkan waits, and 5.4 MB take 6.6 ms (land5).
+pub(crate) fn grid(at: &Buffer, (w, h): (u32, u32), bpp: u64) -> Vec<u64> {
+    let axis = |n: u32| (0..n as u64).step_by((n as usize / 32).max(1)).chain([n as u64 - 1]).collect::<std::collections::BTreeSet<_>>();
+    axis(h).into_iter().flat_map(|y| axis(w).into_iter().map(move |x| (x, y))).map(|(x, y)| y * at.bytes_per_row + x * bpp).collect()
 }
 
 /// Draws the row while Vulkan waits. `make(k)` describes pass `k`; it is asked when the pictures are ours, in order, and what it says of a texture the row drew does not count. `submit(k, ..)`
 /// right before job `k` goes. `m`'s kicker is of the passes' format.
-pub fn land(m: &Maker, passes: &[Pass], make: &mut dyn FnMut(usize) -> Result<Ui, No>, turn: &dyn Turn, cpu: &dyn Cpu, submit: &mut dyn FnMut(usize, &Prepared) -> Result<(), No>) -> Landed {
+#[allow(clippy::too_many_arguments)]
+pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut dyn FnMut(usize) -> Result<Ui, No>, turn: &dyn Turn, cpu: &dyn Cpu, submit: &mut dyn FnMut(usize, &Prepared) -> Result<(), No>) -> Landed {
     let mut held = Held(turn, TurnEnd::Untouched);
     let exec = Arc::clone(&m.kicker.exec);
-    let (mut sent, mut size, mut waited) = (Vec::new(), Vec::new(), None);
+    let bpp = m.kicker.desc.target.bytes_per_pixel();
+    let (mut sent, mut waited, mut before) = (Vec::new(), None, BTreeMap::new());
     let made = (|| -> Result<(), Stop> {
-        wanted(passes)?;
-        // Before Vulkan waits: the buffers are nobody else's.
-        if !passes.iter().all(|p| cpu.fill(p.at.fd, p.at.size, crate::iosgpu::UNWRITTEN)) { return Err(No("landing-look".into(), "the CPU cannot write a buffer".into()).into()) }
+        wanted(row, passes, places)?;
+        // Before Vulkan waits: the buffers are nobody else's. What one is to hold ahead comes with the turn.
+        if !places.iter().filter(|p| !p.at.loaded).all(|p| cpu.fill(p.at.fd, p.at.size, crate::iosgpu::UNWRITTEN)) { return Err(No("landing-look".into(), "the CPU cannot write a buffer".into()).into()) }
         turn.wait(TURN_WAIT).map_err(|e| No("shared-fence".into(), e))?;
-        for (k, p) in passes.iter().enumerate() {
-            let kicker = m.kicker.beside(p.at.target(&m.kicker.desc, (p.plan.width, p.plan.height))?);
+        for (b, (of, p)) in row.buffers.iter().zip(places).enumerate().filter(|x| x.1.1.at.loaded) {
+            let at = grid(&p.at, of.size, bpp);
+            before.insert(b, (cpu.words(p.at.fd, p.at.size, &at).ok_or_else(|| No("landing-look".into(), "the CPU cannot read a buffer".into()))?, at));
+        }
+        for (k, (p, s)) in passes.iter().zip(&row.steps).enumerate() {
+            let place = &places[s.buffer];
+            let kicker = m.kicker.beside(place.at.target(&m.kicker.desc, (p.plan.width, p.plan.height))?);
             let m = &Maker { kicker: &kicker, base: m.base, pipes: m.pipes, reload: m.reload, rings: false };
-            let mut pics = pictures_but(p.rec, p.plan, &p.drawn)?;
+            let drawn: BTreeMap<usize, usize> = s.reads.iter().filter_map(|(&i, r)| if let Read::Picture(b) = r { Some((i, *b)) } else { None }).collect();
+            let mut pics = pictures_but(p.rec, p.plan, &drawn)?;
             let mut ui = make(k)?;
             // As a landing by itself (`uishared::land`): what the draws cover to the last pixel, over a clear to zero.
             if p.plan.undefined { (ui.undefined, ui.clear) = (false, [0; 2]) }
+            if ui.load != p.plan.load { return Err(No("row-load".into(), format!("pass {k} is described as another than it was planned")).into()) }
             if ui.pipes.iter().any(|p| p.vert.is_some()) { return Err(No("shared-vert".into(), "a vertex program of ours draws beside Vulkan's picture only".into()).into()) }
-            for (&i, &of) in &p.drawn {
-                let (from, t) = (&passes[of], ui.textures.get_mut(i).ok_or_else(|| No("ui-texture".into(), "no such texture".into()))?);
-                let bpp = uipass::texel_bytes(from.plan.format as u32).ok_or_else(|| No("ui-texture-format".into(), format!("{}", from.plan.format)))? as u64;
+            for (&i, &b) in &drawn {
+                let (from, there, t) = (&row.buffers[b], &places[b], ui.textures.get_mut(i).ok_or_else(|| No("ui-texture".into(), "no such texture".into()))?);
+                let bpp = uipass::texel_bytes(from.format as u32).ok_or_else(|| No("ui-texture-format".into(), format!("{}", from.format)))? as u64;
                 // One picture in rows, whichever level of iOS's it stands for: asked for a further level, the GPU gives the only one there is (lodpic2 [phone]).
-                (t.format, t.width, t.height, t.levels, t.bytes) = (from.plan.format as u32, from.plan.width, from.plan.height, 1, Arc::default());
-                pics.textures.insert(i, Picture { id: COPIES | from.id, fd: from.at.fd, size: from.at.size, row: (from.at.bytes_per_row / bpp) as u32, width: t.width, height: t.height, format: from.plan.format, offset: 0 });
+                (t.format, t.width, t.height, t.levels, t.bytes) = (from.format as u32, from.size.0, from.size.1, 1, Arc::default());
+                pics.textures.insert(i, Picture { id: COPIES | there.id, fd: there.at.fd, size: there.at.size, row: (there.at.bytes_per_row / bpp) as u32, width: t.width, height: t.height, format: from.format, offset: 0 });
             }
             if let Some(i) = (0..p.plan.textures.len()).find(|i| !pics.textures.contains_key(i) && p.rec.textures[&p.plan.textures[*i].0].late.is_none()) {
                 return Err(No("shared-copy".into(), format!("texture {i} of pass {k} is not in shared memory")).into());
             }
             let job = prepare(m, &ui, &Pictures { target: no("shared-none", "it lands"), ..pics }, p.rec)?;
-            if job.desc.layout.image_size != p.at.size {
-                return Err(No("landing-length".into(), format!("job {k} was laid for a target of {:#x} bytes, the buffer has {:#x}", job.desc.layout.image_size, p.at.size)).into());
+            if job.desc.layout.image_size != place.at.size {
+                return Err(No("landing-length".into(), format!("job {k} was laid for a target of {:#x} bytes, the buffer has {:#x}", job.desc.layout.image_size, place.at.size)).into());
             }
             // The jobs wait for each other on the GPU. All other jobs of this session go on as its settings say.
             let was = exec.ui_fences(true);
             waited.get_or_insert(was);
             if exec.ui_slots() < passes.len() { return Err(No("row-slots".into(), format!("{} passes, and {} jobs at once", passes.len(), exec.ui_slots())).into()) }
             submit(k, &job)?;
-            let after: Vec<u64> = p.drawn.values().map(|&of| sent[of]).collect::<BTreeSet<_>>().into_iter().collect();
-            let beside = crate::uisession::Beside { ta: &job.ta, textures: &job.textures, texels: &job.texels, landing: Some(p.landing), ..Default::default() };
+            let after: Vec<u64> = s.after.iter().map(|&j| sent[j]).collect();
+            // The buffer's first job, or one that goes on in what the last left there.
+            let on = row.buffers[s.buffer].passes.iter().rfind(|j| **j < k).map(|&j| place.landing.on(sent[j]));
+            let beside = crate::uisession::Beside { ta: &job.ta, textures: &job.textures, texels: &job.texels, landing: Some(on.as_ref().unwrap_or(&place.landing)), ..Default::default() };
             let t = exec.ui_lay(&crate::uisession::Job { desc: &job.desc, snap: &job.snap, fill: None, before: None, after: &after, anew: false, changes: crate::uipool::changes(&job.snap), source: None, onto: None,
                 unordered: false, beside }).map_err(step)?;
             exec.ui_kick(t, Some(&|| turn.wait(Duration::ZERO))).map_err(step)?;
             sent.push(t);
-            size.push(((job.desc.target.bytes_per_pixel() * ui.width as u64) as usize, ui.height));
             crate::uisession::done(job.snap);
             lap("kicked");
         }
@@ -127,16 +161,106 @@ pub fn land(m: &Maker, passes: &[Pass], make: &mut dyn FnMut(usize) -> Result<Ui
             if let Err(Stop::Refused(why)) = end { return Landed::NotDrawn(why) }
         }
     }
-    let ours: Option<Vec<_>> = passes.iter().zip(&size).map(|(p, &(row, h))| cpu.look(p.at.fd, p.at.size).map(|b| p.at.rows(&b, row, h))).collect();
+    let ours: Option<Vec<_>> = row.buffers.iter().zip(places).enumerate().map(|(b, (of, p))| {
+        let all = cpu.look(p.at.fd, p.at.size)?;
+        let changed = before.get(&b).map(|(was, at)| at.iter().zip(was).any(|(&at, was)| all.get(at as usize..at as usize + 4) != Some(&was[..])));
+        Some(Drawn { ours: p.at.rows(&all, bpp as usize * of.size.0 as usize, of.size.1), changed })
+    }).collect();
     lap("look");
     ours.map_or_else(|| Landed::Over("the CPU cannot read a landing buffer".into()), Landed::Drawn)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Fake, Hands, case, kicker};
+    use super::super::tests::{Case, Fake, Hands, Seen, case, kicker};
     use super::*;
+    use crate::uirow::{self, Asked, Takes};
     use crate::uisession::LandingBuffer;
+
+    /// Memory of iOS's: the target of every pass here lies in it, as the screen does.
+    const TARGET_FD: i32 = 30;
+    const FDS: [i32; 4] = [70, 71, 72, 73];
+    const FULL: (u64, u64) = (780 * 4, (780 * 4 * 1740u64).next_multiple_of(0x10000));
+
+    /// A pass, whose picture it goes on in, and whose it reads.
+    #[derive(Clone)]
+    struct Say { rec: Arc<PassRecord>, plan: Plan, ui: Ui, before: Option<usize>, reads: Option<usize>, covered: bool }
+
+    impl Say {
+        /// Metal's `load`.
+        fn of(c: &mut Case, load: u64) -> Say {
+            c.rec.colors[0].load = load;
+            let (rec, plan, ui) = c.made();
+            Say { rec, plan, ui, before: None, reads: None, covered: false }
+        }
+        /// It samples the 100x36 picture that pass `j` leaves, where it sampled something from outside: iOS's texture is in nobody's shared memory, and no copy of it comes.
+        fn reads(mut self, j: usize) -> Say {
+            let t = Arc::make_mut(&mut self.rec).textures.get_mut(&3).unwrap();
+            (t.shared, t.late, t.pixel_format, t.width, t.height) = (None, None, BGRA8, 100, 36);
+            self.reads = Some(j);
+            self
+        }
+        fn on(self, j: usize) -> Say { Say { before: Some(j), ..self } }
+        fn at(&self) -> usize { self.plan.textures.iter().position(|t| t.0 == 3).unwrap() }
+    }
+
+    fn planned(says: &[Say]) -> Result<Row, No> {
+        uirow::row(&says.iter().map(|s| Asked { rec: &s.rec, plan: &s.plan, shared: false, before: s.before, drawn: s.reads.map(|j| (s.at(), vec![Some(j)])).into_iter().collect(), covered: true }).collect::<Vec<_>>(),
+            Takes { screen: false, formats: false, levels: false, loads: true })
+    }
+
+    /// The CPU, that may touch the landing buffers and nothing else.
+    struct Ours(Hands);
+    impl Cpu for Ours {
+        fn look(&self, fd: i32, n: u64) -> Option<Vec<u8>> { assert!(FDS.contains(&fd)); self.0.look(fd, n) }
+        fn mark(&self, fd: i32, _: u64, _: &[u64]) -> bool { panic!("marks in {fd}") }
+        fn fill(&self, fd: i32, n: u64, b: u8) -> bool { assert!(FDS.contains(&fd)); self.0.fill(fd, n, b) }
+        fn words(&self, fd: i32, n: u64, at: &[u64]) -> Option<Vec<[u8; 4]>> { assert!(FDS.contains(&fd) && at.iter().all(|a| a + 4 <= n)); self.0.words(fd, n, at) }
+    }
+
+    /// How a row goes: rows of the full target's or of the pass's own, what the CPU finds at each look, the job that is not to go, and whether any fence comes.
+    #[derive(Clone)]
+    struct How { shape: (u64, u64), looks: Vec<u8>, stops: usize, hangs: bool }
+    const WELL: How = How { shape: FULL, looks: Vec::new(), stops: 9, hangs: false };
+
+    type Words = (Vec<smelt_cmd::snap::Buf>, std::collections::HashMap<&'static str, Vec<u32>>, Vec<u32>);
+    #[derive(Debug)]
+    struct Got { end: Landed, order: String, behind: Vec<bool>, merged: u32, imported: Vec<(i32, u64, u64)>, ends: Vec<TurnEnd>, free: usize, jobs: Vec<Words> }
+
+    fn fake(seen: &Seen) -> Fake { Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() } }
+
+    fn go_in(c: &Case, says: &[Say], row: &Row, how: How, turn: &dyn Fn(Seen) -> Box<dyn Turn>) -> Got {
+        let source = c.rec.textures[&3].shared.unwrap();
+        // iOS's own target is there to be mapped, if anybody asked for it.
+        let sizes: Vec<_> = [(source.fd, source.size), (TARGET_FD, 0x40_0000)].into_iter().chain(FDS.map(|f| (f, how.shape.1))).collect();
+        let (k, seen) = kicker(&c.dir, &c.base, &sizes, how.hangs);
+        seen.lock().unwrap().open = Some(Default::default());
+        let mut buffers: Vec<_> = FDS.iter().map(|&f| LandingBuffer::made(f, Arc::new(()))).collect();
+        let full = how.shape.0 == FULL.0;
+        let places: Vec<_> = row.buffers.iter().zip(&mut buffers).zip(FDS).map(|((b, l), fd)| Place {
+            at: Buffer { fd, offset: 0, size: how.shape.1, bytes_per_row: how.shape.0, rows: if full { 1740 } else { b.size.1 }, loaded: b.ahead }, id: 200 + fd as u64, landing: l.next().unwrap() }).collect();
+        let passes: Vec<_> = says.iter().map(|s| Pass { rec: &s.rec, plan: &s.plan, covered: s.covered }).collect();
+        let mut jobs = Vec::new();
+        let end = {
+            let turn = turn(seen.clone());
+            land(&c.maker(&k), row, &passes, &places, &mut |k| Ok(says[k].ui.clone()), &*turn, &Ours(Hands { seen: Some(seen.clone()), looks: how.looks.into(), ..Hands::default() }), &mut |k, p| {
+                if k == how.stops { return no("told", "to stop") }
+                jobs.push((p.snap.bufs.clone(), p.snap.parts.clone(), p.ta.clone()));
+                Ok(())
+            })
+        };
+        drop(places);
+        let free = buffers.iter_mut().filter_map(|b| b.next()).count();
+        let mut log = seen.lock().unwrap();
+        let order = std::mem::take(&mut log.order);
+        let ends = order.iter().filter_map(|o| match o.as_str() { "done Untouched" => Some(TurnEnd::Untouched), "done Broken" => Some(TurnEnd::Broken), "done Drawn" => Some(TurnEnd::Drawn), _ => None }).collect();
+        Got { end, order: order.join(" "), behind: log.behind.clone(), merged: log.merged, imported: log.imported.clone(), ends, free, jobs }
+    }
+
+    fn go(c: &Case, says: &[Say], how: How) -> Got { go_in(c, says, &planned(says).unwrap_or_else(|n| panic!("{}: {}", n.0, n.1)), how, &|seen| Box::new(fake(&seen))) }
+
+    fn picture(b: u8, changed: Option<bool>) -> Drawn { Drawn { ours: vec![b; 100 * 4 * 36], changed } }
+    fn told(end: &Landed) -> String { if let Landed::Drawn(d) = end { format!("{:?}", d.iter().map(|d| (d.ours.len(), d.ours[0], d.changed)).collect::<Vec<_>>()) } else { format!("{end:?}") } }
 
     /// Three passes, each reading the picture of the one before: Vulkan is waited for once, every job goes without waiting for the one before on the CPU, and the kernel is told whom it comes
     /// after; Vulkan goes on once, untouched, behind the last, and only then the pictures are read. One that is refused, or a job that never ends, ends the row.
@@ -144,64 +268,125 @@ mod tests {
     fn a_row_is_one_turn_and_the_gpu_keeps_its_order() {
         if !crate::uisession::tests::as_on_the_phone("uishared::row::tests::a_row_is_one_turn_and_the_gpu_keeps_its_order") { return }
         let Some(mut c) = case(100, 36, 128) else { return };
-        c.rec.textures.get_mut(&1).unwrap().shared = None;
-        let (first, plan, ui) = c.made();
-        let source = first.textures[&3].shared.unwrap();
-        // iOS's texture of the later ones: its levels are in nobody's shared memory, and no copy of them comes.
-        let t = c.rec.textures.get_mut(&3).unwrap();
-        (t.shared, t.late, t.pixel_format) = (None, None, BGRA8);
-        let later = Arc::new(c.rec.clone());
-        let i = plan.textures.iter().position(|t| t.0 == 3).unwrap();
-        let size = (780 * 4 * 1740u64).next_multiple_of(0x10000);
-        let fds = [70, 71, 72, 73];
-        let sizes: Vec<_> = [(source.fd, source.size)].into_iter().chain(fds.map(|f| (f, size))).collect();
-        let at = |fd: i32| Buffer { fd, offset: 0, size, bytes_per_row: 780 * 4, rows: 1740, loaded: false };
-        // `n` passes; `drawn(k)`: whose picture pass k reads; `stops`: the job that is not to go.
-        let go = |n: usize, drawn: &dyn Fn(usize) -> Option<usize>, stops: usize, hangs: bool, spoil: &dyn Fn(&mut Plan)| {
-            let (k, seen) = kicker(&c.dir, &c.base, &sizes, hangs);
-            seen.lock().unwrap().open = Some(Default::default());
-            let mut buffers: Vec<_> = fds.iter().map(|&f| LandingBuffer::made(f, Arc::new(()))).collect();
-            let landings: Vec<_> = buffers.iter_mut().map(|b| b.next().unwrap()).collect();
-            let mut spoiled = plan.clone();
-            spoil(&mut spoiled);
-            let passes: Vec<_> = (0..n).map(|k| Pass { rec: if k == 0 { &first } else { &later }, plan: if k == 1 { &spoiled } else { &plan }, at: at(fds[k]), id: 200 + k as u64, landing: &landings[k],
-                drawn: drawn(k).map(|of| (i, of)).into_iter().collect(), covered: false }).collect();
-            let turn = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
-            let cpu = Hands { seen: Some(seen.clone()), looks: vec![1, 2, 3].into(), ..Hands::default() };
-            let end = land(&c.maker(&k), &passes, &mut |_| Ok(ui.clone()), &turn, &cpu, &mut |k, _| if k == stops { no("told", "to stop") } else { Ok(()) });
-            drop(passes);
-            drop(landings);
-            let free = buffers.iter_mut().filter_map(|b| b.next()).count();
-            let mut log = seen.lock().unwrap();
-            (end, std::mem::take(&mut log.order).join(" "), log.behind.clone(), log.imported.clone(), turn.ends.take(), free)
-        };
-        let before = |k: usize| k.checked_sub(1);
-        let (end, order, behind, imported, ends, free) = go(3, &before, 9, false, &|_| ());
-        assert!(end == Landed::Drawn((1..4).map(|b| vec![b; 100 * 4 * 36]).collect()), "{:?}", if let Landed::Drawn(_) = end { "other pictures".into() } else { format!("{end:?}") });
-        assert_eq!(order, format!("fill fill fill wait import {} import 70 wait kick import 70 import 71 wait kick import 71 import 72 wait kick done Untouched look look look", source.fd));
-        assert_eq!((behind, ends, free), (vec![false, true, true], vec![TurnEnd::Untouched], 4), "the first waits for nobody, each other one for the one before");
+        let one = Say::of(&mut c, 2);
+        let source = one.rec.textures[&3].shared.unwrap();
+        let chain = |n: usize| (0..n).map(|k| if k == 0 { one.clone() } else { one.clone().reads(k - 1) }).collect::<Vec<_>>();
+        let looks = How { looks: vec![1, 2, 3], ..WELL };
+        let g = go(&c, &chain(3), looks.clone());
+        assert!(g.end == Landed::Drawn((1..4).map(|b| picture(b, None)).collect()), "{}", told(&g.end));
+        assert_eq!(g.order, format!("fill fill fill wait import {} import 70 wait kick import 70 import 71 wait kick import 71 import 72 wait kick done Untouched look look look", source.fd));
+        assert_eq!((g.behind, g.ends, g.free), (vec![false, true, true], vec![TurnEnd::Untouched], 4), "the first waits for nobody, each other one for the one before");
         // Each buffer is the target of one job and the texture of the next, whole, at two addresses.
         for fd in [70, 71] {
-            let v: Vec<_> = imported.iter().filter(|x| x.0 == fd).collect();
-            assert!(v.len() == 2 && v[0].1 == RELOCATED_TARGET_VA && v[1].1 != v[0].1 && v.iter().all(|x| x.2 == size), "{v:x?}");
+            let v: Vec<_> = g.imported.iter().filter(|x| x.0 == fd).collect();
+            assert!(v.len() == 2 && v[0].1 == RELOCATED_TARGET_VA && v[1].1 != v[0].1 && v.iter().all(|x| x.2 == FULL.1), "{v:x?}");
         }
-        println!("KIND a row of three: {order}");
-        // Refused before the second goes: the first is waited for, and Vulkan draws the whole row.
-        let (end, order, behind, _, ends, free) = go(3, &before, 1, false, &|_| ());
-        assert_eq!((end, behind, ends, free), (Landed::NotDrawn(No("told".into(), "to stop".into())), vec![false], vec![TurnEnd::Untouched], 4));
-        assert!(order.ends_with("kick done Untouched"), "{order}");
-        // No end: Broken, and its buffers are given to nobody. How many went by then does not matter.
-        let (end, _, _, _, ends, free) = go(3, &before, 9, true, &|_| ());
-        assert!(matches!(end, Landed::Over(_)) && ends == [TurnEnd::Broken] && free < 4, "{end:?}, {free} free");
+        println!("KIND a row of three: {}", g.order);
         // By name, before Vulkan is asked.
-        let class = |x: (Landed, String, Vec<bool>, Vec<(i32, u64, u64)>, Vec<TurnEnd>, usize)| { assert!(!x.1.contains("wait") && x.4 == [TurnEnd::Untouched], "{}", x.1); match x.0 { Landed::NotDrawn(n) => n.0, e => format!("{e:?}") } };
-        assert_eq!(class(go(3, &before, 9, false, &|p| p.load = true)), "row-load");
-        assert_eq!(class(go(3, &before, 9, false, &|p| p.undefined = true)), "row-undefined");
-        assert_eq!(class(go(3, &before, 9, false, &|p| p.format = uipass::RGBA16F)), "row-format");
-        assert_eq!(class(go(3, &|k| Some(k), 9, false, &|_| ())), "row-order");
+        let class = |spoil: &dyn Fn(&mut Vec<Say>)| {
+            let row = planned(&chain(3)).unwrap();
+            let mut says = chain(3);
+            spoil(&mut says);
+            let g = go_in(&c, &says, &row, looks.clone(), &|seen| Box::new(fake(&seen)));
+            assert!(!g.order.contains("wait") && g.ends == [TurnEnd::Untouched], "{}", g.order);
+            match g.end { Landed::NotDrawn(n) => n.0, e => format!("{e:?}") }
+        };
+        assert_eq!(class(&|s| s[1].plan.load = true), "row-load");
+        assert_eq!(class(&|s| s[1].plan.undefined = true), "row-undefined");
+        assert_eq!(class(&|s| s[1].plan.format = uipass::RGBA16F), "row-format");
+        assert_eq!(class(&|s| s[1].plan.part = Some((8, 8))), "turn-part");
+        assert_eq!(class(&|s| { s.pop(); }), "row-order");
+        assert_eq!(planned(&[one.clone(), one.clone().reads(1)]).unwrap_err().0, "row-order");
         // More passes than jobs at once: said before any job goes.
-        let (end, order, ..) = go(4, &before, 9, false, &|_| ());
-        assert!(matches!(&end, Landed::NotDrawn(n) if n.0 == "row-slots") && !order.contains("kick"), "{end:?} {order}");
+        let g = go(&c, &chain(4), looks);
+        assert!(matches!(&g.end, Landed::NotDrawn(n) if n.0 == "row-slots") && !g.order.contains("kick"), "{:?} {}", g.end, g.order);
+    }
+
+    /// The screen loaded, a pass that reads it, the screen loaded on. One buffer for the screen, which holds before the first job what the screen held: the third job goes on in it, behind the first, which drew
+    /// there, and the second, which reads it. Its job is, word for word, the first one's, and that is the one of a landing by itself. In full rows and in rows of the pass's own.
+    #[test]
+    fn a_pass_that_loads_goes_on_in_the_picture_s_buffer() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::row::tests::a_pass_that_loads_goes_on_in_the_picture_s_buffer") { return }
+        let Some(mut c) = case(100, 36, 128) else { return };
+        let (clears, loads) = (Say::of(&mut c, 2), Say::of(&mut c, 1));
+        for shape in [FULL, (512, 0x10000)] {
+            let says = [loads.clone(), clears.clone().reads(0), loads.clone().on(0)];
+            let g = go(&c, &says, How { shape, looks: vec![7, 1, 2], ..WELL });
+            // Two pictures of three passes, the first with what was there before the row.
+            assert!(g.end == Landed::Drawn(vec![picture(1, Some(true)), picture(2, None)]), "{}", told(&g.end));
+            let source = says[0].rec.textures[&3].shared.unwrap().fd;
+            // What the buffer is to hold ahead comes with the turn: it is not filled, and looked at only then.
+            assert_eq!(g.order, format!("fill wait words import {source} import 70 wait kick import 70 import 71 wait kick import {source} import 70 wait kick done Untouched look look"));
+            assert_eq!((g.behind, g.merged, g.ends, g.free), (vec![false, true, true], 1, vec![TurnEnd::Untouched], 4), "the third waits for both");
+            assert!(g.jobs[0] == g.jobs[2] && g.jobs[0] != g.jobs[1], "going on is another job than beginning");
+            println!("KIND a row that loads, rows of {}: {}", shape.0, g.order);
+            // The landing of the same pass by itself.
+            let (k, seen) = kicker(&c.dir, &c.base, &[(source, says[0].rec.textures[&3].shared.unwrap().size), (70, shape.1)], false);
+            let (mut buffer, mut job) = (LandingBuffer::made(70, Arc::new(())), None);
+            let at = Buffer { fd: 70, offset: 0, size: shape.1, bytes_per_row: shape.0, rows: if shape == FULL { 1740 } else { 36 }, loaded: true };
+            let landing = buffer.next().unwrap();
+            let end = super::super::land(&c.maker(&k), &loads.rec, &loads.plan, &mut || Ok(loads.ui.clone()), &at, &landing, &fake(&seen), &Hands::default(), &mut |p| { job = Some((p.snap.bufs.clone(), p.snap.parts.clone(), p.ta.clone())); Ok(()) });
+            assert!(matches!(end, super::super::Landed::Drawn { .. }) && job.as_ref() == Some(&g.jobs[0]), "not the job of a landing by itself: {}", matches!(end, super::super::Landed::Drawn { .. }));
+            // Nothing changed wherever it was looked at.
+            let g = go(&c, &says, How { shape, looks: vec![1, 1, 2], ..WELL });
+            assert!(g.end == Landed::Drawn(vec![picture(1, Some(false)), picture(2, None)]), "{}", told(&g.end));
+        }
+        // The first clears: then the buffer is ours from the beginning, and the pass that loads finds what our own job left.
+        let says = [clears.clone(), clears.clone().reads(0), loads.clone().on(0)];
+        let g = go(&c, &says, How { looks: vec![1, 2], ..WELL });
+        assert!(g.end == Landed::Drawn(vec![picture(1, None), picture(2, None)]) && g.order.starts_with("fill fill wait import"), "{} {}", told(&g.end), g.order);
+        // The buffer does not hold what the row says of it.
+        let mut row = planned(&[loads.clone(), clears.clone().reads(0)]).unwrap();
+        row.buffers[0].ahead = false;
+        let with = |row: &Row, says: &[Say], shape| match go_in(&c, says, row, How { shape, ..WELL }, &|seen| Box::new(fake(&seen))) { Got { end: Landed::NotDrawn(n), order, .. } if !order.contains("wait") => n.0, g => format!("{} {}", told(&g.end), g.order) };
+        assert_eq!(with(&row, &[clears.clone(), clears.clone().reads(0)], FULL), "row-load");
+        // RGBA16F was captured loading in rows as long as its width alone.
+        let mut half = [loads.clone(), clears.clone()];
+        half.iter_mut().for_each(|s| s.plan.format = uipass::RGBA16F);
+        let row = planned(&half).unwrap();
+        assert_eq!(with(&row, &half, (896, 0x10000)), "landing-row-load");
+    }
+
+    /// Leaves after so many asks: Vulkan has its pictures back.
+    struct Leaves(Fake, std::cell::Cell<u32>);
+    impl Turn for Leaves {
+        fn vulkan_drew(&self) -> bool { false }
+        fn wait(&self, most: Duration) -> Result<(), String> {
+            let _ = self.0.wait(most);
+            self.1.set(self.1.get().saturating_sub(1));
+            if self.1.get() == 0 { Err("the turn is over".into()) } else { Ok(()) }
+        }
+        fn done(&self, end: TurnEnd) { self.0.done(end) }
+    }
+
+    /// SHARED-TARGETS.md, 18, "If our half fails in the middle": whatever fails, and whenever, the turn ends once and never as drawn, behind the last of our jobs that went; the CPU touches our buffers alone, and
+    /// iOS's memory, though every pass's target lies in it, is mapped for no job. So the row is Vulkan's as it was. After a job without an end nothing goes any more, and its buffers are given to nobody.
+    #[test]
+    fn whatever_fails_in_a_row_leaves_it_to_vulkan() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::row::tests::whatever_fails_in_a_row_leaves_it_to_vulkan") { return }
+        let Some(mut c) = case(100, 36, 128) else { return };
+        let (clears, loads) = (Say::of(&mut c, 2), Say::of(&mut c, 1));
+        assert_eq!(clears.rec.textures[&1].shared.unwrap().fd, TARGET_FD);
+        let says = [loads.clone(), clears.reads(0), loads.on(0)];
+        let row = planned(&says).unwrap();
+        let well = || How { looks: vec![7, 1, 2], ..WELL };
+        type Turns<'a> = &'a dyn Fn(Seen) -> Box<dyn Turn>;
+        let usual: Turns = &|seen| Box::new(fake(&seen));
+        let leaves: Turns = &|seen| Box::new(Leaves(fake(&seen), 3.into()));
+        let never: Turns = &|seen| Box::new(Fake { gives: Err("nobody came".into()), ..fake(&seen) });
+        for (what, how, turn, class, kicks) in [("Vulkan never comes", well(), never, "shared-fence", 0), ("refused before the first kick", How { stops: 0, ..well() }, usual, "told", 0), ("a later job is refused", How { stops: 2, ..well() }, usual, "told", 2),
+            ("the turn is no longer ours", well(), leaves, "shared-job", 1), ("no fence", How { hangs: true, ..well() }, usual, "over", 1)] {
+            let g = go_in(&c, &says, &row, how, turn);
+            let got = match &g.end { Landed::NotDrawn(n) => n.0.as_str(), Landed::Over(_) => "over", Landed::Drawn(_) => "drawn" };
+            assert_eq!(got, class, "{what}: {:?}", g.end);
+            let n = g.order.matches("kick").count();
+            assert!(if class == "over" { n >= kicks } else { n == kicks }, "{what}: {}", g.order);
+            assert_eq!(g.ends, [if class == "over" { TurnEnd::Broken } else { TurnEnd::Untouched }], "{what}");
+            assert!(g.order.rfind("kick").is_none_or(|k| k < g.order.find("done").unwrap()), "{what}: {}", g.order);
+            assert!(!g.imported.iter().any(|x| x.0 == TARGET_FD) && !g.order.contains("look"), "{what}: iOS's own picture, or one of a row that is not whole: {}", g.order);
+            assert_eq!(g.free == 4, class != "over", "{what}: {} free", g.free);
+            println!("KIND a row, {what}: {}", g.order);
+        }
     }
 
     /// A pass that neither loads nor clears goes in a row where its draws were seen to cover every pixel, at any place of it, and every job is word for word that of a row whose pass clears to zero.
@@ -210,41 +395,19 @@ mod tests {
     fn a_row_draws_undefined_contents_as_a_clear() {
         if !crate::uisession::tests::as_on_the_phone("uishared::row::tests::a_row_draws_undefined_contents_as_a_clear") { return }
         let Some(mut c) = case(100, 36, 128) else { return };
-        c.rec.textures.get_mut(&1).unwrap().shared = None;
-        let size = (780 * 4 * 1740u64).next_multiple_of(0x10000);
-        let fds = [70, 71, 72];
-        // Of `load` 0 the pass at `at`, the others clear.
-        let mut go = |load: u64, at: usize, covered: bool| {
-            let mut made = |load: u64| { c.rec.colors[0].load = load; c.made() };
-            let (clear, this) = (made(2), made(load));
-            assert_eq!((this.1.undefined, this.1.load, this.1.clear), (load == 0, false, [0; 2]));
-            let source = clear.0.textures[&3].shared.unwrap();
-            let sizes: Vec<_> = [(source.fd, source.size)].into_iter().chain(fds.map(|f| (f, size))).collect();
-            let (k, seen) = kicker(&c.dir, &c.base, &sizes, false);
-            seen.lock().unwrap().open = Some(Default::default());
-            let mut buffers: Vec<_> = fds.iter().map(|&f| LandingBuffer::made(f, Arc::new(()))).collect();
-            let landings: Vec<_> = buffers.iter_mut().map(|b| b.next().unwrap()).collect();
-            let of = |k: usize| if k == at { &this } else { &clear };
-            let i = clear.1.textures.iter().position(|t| t.0 == 3).unwrap();
-            let passes: Vec<_> = (0..3).map(|k| Pass { rec: &of(k).0, plan: &of(k).1, at: Buffer { fd: fds[k], offset: 0, size, bytes_per_row: 780 * 4, rows: 1740, loaded: false }, id: 200 + k as u64,
-                landing: &landings[k], drawn: k.checked_sub(1).map(|of| (i, of)).into_iter().collect(), covered: covered && k == at }).collect();
-            let turn = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
-            let mut jobs = Vec::new();
-            let end = land(&c.maker(&k), &passes, &mut |k| Ok(of(k).2.clone()), &turn, &Hands { seen: Some(seen.clone()), looks: vec![1, 2, 3].into(), ..Hands::default() },
-                &mut |_, p| { jobs.push((p.snap.bufs.clone(), p.snap.parts.clone(), p.ta.clone())); Ok(()) });
-            assert_eq!(turn.ends.take(), [TurnEnd::Untouched]);
-            let order = seen.lock().unwrap().order.join(" ");
-            (end, jobs, order)
-        };
+        let (clears, undefined) = (Say::of(&mut c, 2), Say::of(&mut c, 0));
+        assert_eq!((undefined.plan.undefined, undefined.plan.load, undefined.plan.clear), (true, false, [0; 2]));
+        let row = |this: &Say, at: usize| (0..3).map(|k| { let s = if k == at { this.clone() } else { clears.clone() }; if k > 0 { s.reads(k - 1) } else { s } }).collect::<Vec<_>>();
+        let how = || How { looks: vec![1, 2, 3], ..WELL };
         for at in 0..3 {
-            let (end, want, order) = go(2, at, false);
-            assert!(matches!(end, Landed::Drawn(_)) && want.len() == 3, "{order}");
-            let (end, jobs, order) = go(0, at, true);
-            assert!(matches!(end, Landed::Drawn(_)), "{at}: {end:?}");
-            assert!(jobs == want, "{at}: not the jobs of a row that clears");
-            println!("KIND a row whose pass {at} has undefined contents: the jobs of a clear; {order}");
-            let (end, jobs, order) = go(0, at, false);
-            assert!(matches!(&end, Landed::NotDrawn(n) if n.0 == "row-undefined") && jobs.is_empty() && !order.contains("wait") && !order.contains("kick"), "{at}: {end:?} {order}");
+            let want = go(&c, &row(&clears, at), how());
+            assert!(matches!(want.end, Landed::Drawn(_)) && want.jobs.len() == 3, "{}", want.order);
+            let g = go(&c, &row(&Say { covered: true, ..undefined.clone() }, at), how());
+            assert!(matches!(g.end, Landed::Drawn(_)), "{at}: {:?}", g.end);
+            assert!(g.jobs == want.jobs, "{at}: not the jobs of a row that clears");
+            println!("KIND a row whose pass {at} has undefined contents: the jobs of a clear; {}", g.order);
+            let g = go(&c, &row(&undefined, at), how());
+            assert!(matches!(&g.end, Landed::NotDrawn(n) if n.0 == "row-undefined") && g.jobs.is_empty() && !g.order.contains("wait") && !g.order.contains("kick"), "{at}: {:?} {}", g.end, g.order);
         }
     }
 
@@ -282,10 +445,11 @@ mod tests {
             let (k, seen) = kicker(&c.dir, &c.base, &[(COPY_FD, 0x4000), (70, size)], false);
             let mut buffer = LandingBuffer::made(70, Arc::new(()));
             let landing = buffer.next().unwrap();
-            let pass = Pass { rec: &rec, plan: &plan, at: Buffer { fd: 70, offset: 0, size, bytes_per_row: 780 * 4, rows: 1740, loaded: false }, id: 200, landing: &landing, drawn: BTreeMap::new(), covered: false };
+            let place = Place { at: Buffer { fd: 70, offset: 0, size, bytes_per_row: 780 * 4, rows: 1740, loaded: false }, id: 200, landing };
+            let row = Row { buffers: vec![uirow::Buffer { size: (100, 36), format: BGRA8, ahead: false, passes: vec![0] }], steps: vec![uirow::Step { buffer: 0, begin: Begin::Clear, reads: BTreeMap::new(), after: vec![], group: 0 }] };
             let turn = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
             let mut make = |_: usize| Ok(Ui { textures: crate::turn::textures_but(&rec, &plan, &BTreeMap::new())?, ..ui.clone() });
-            let end = land(&c.maker(&k), &[pass], &mut make, &Comes(&turn, late, comes), &Hands { seen: Some(seen.clone()), looks: vec![1].into(), ..Hands::default() }, &mut |_, _| Ok(()));
+            let end = land(&c.maker(&k), &row, &[Pass { rec: &rec, plan: &plan, covered: false }], &[place], &mut make, &Comes(&turn, late, comes), &Hands { seen: Some(seen.clone()), looks: vec![1].into(), ..Hands::default() }, &mut |_, _| Ok(()));
             let order = seen.lock().unwrap().order.join(" ");
             println!("KIND a row's copied source, comes {comes}: {order}");
             if comes {

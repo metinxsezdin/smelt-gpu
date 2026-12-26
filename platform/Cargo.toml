@@ -53,6 +53,8 @@ landing = ["turn", "half"]
 rows = ["landing", "levels"]
 # All passes of one picture timed in memory of our own (src/uilive/picture.rs, `SMELT_UI_PICTURE=1`): a tool, for a library of its own.
 timing = ["rows"]
+# Rows of passes into any pictures (`SMELT_UI_ROW_ANY=1`, `=2` with loads). Needs the iDroid change of `$PVRSP/landing` that gives `RowPass::before` (`SMELT_SHARED_ROWS_TAKE`) in the tree above.
+pictures = ["rows"]
 
 [build-dependencies]
 # build.rs: the translator's name for the compiles kept on disk (src/uicache.rs).

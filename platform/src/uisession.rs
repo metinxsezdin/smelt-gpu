@@ -286,7 +286,7 @@ impl LandingBuffer {
     /// The buffer for one more job; None: the last one's picture is still drawn or read.
     pub fn next(&mut self) -> Option<Landing> {
         Arc::get_mut(&mut self.0)?;
-        Some(Landing { memory: self.0.clone(), used: AtomicBool::new(false) })
+        Some(Landing { memory: self.0.clone(), used: AtomicBool::new(false), on: None })
     }
 }
 
@@ -295,9 +295,16 @@ pub struct Landing {
     memory: Arc<Memory>,
     /// A job was laid out for it.
     used: AtomicBool,
+    /// The job that drew there before, and that this one goes on after.
+    on: Option<u64>,
 }
 
 impl Landing {
+    /// The same buffer for one job more, which goes on in the picture that job `t` leaves there. A session refuses it if it does not come after `t`.
+    pub fn on(&self, t: u64) -> Landing {
+        Landing { memory: self.memory.clone(), used: AtomicBool::new(false), on: Some(t) }
+    }
+
     /// Held by whoever reads the picture, another driver's command buffer say, until it is done.
     pub fn reader(&self) -> LandingReader {
         LandingReader { _memory: self.memory.clone() }
@@ -594,6 +601,9 @@ impl Session {
         }
         if j.beside.landing.is_some_and(|l| l.used.load(Relaxed)) {
             return Err(ExecError::Region("a second job into one landing".into()));
+        }
+        if j.beside.landing.and_then(|l| l.on).is_some_and(|t| !j.after.contains(&t)) {
+            return Err(ExecError::Region("a job goes on in a landing, but not after the one that drew there".into()));
         }
         let into = j.beside.into.or(j.beside.landing.map(|l| l.memory.fd));
         if onto.as_ref().is_some_and(|o| into.is_some() || d.layout.image_size > o.len() as u64 || source.as_ref().is_some_and(|s| Arc::ptr_eq(&s.2, o))) {
@@ -3141,13 +3151,16 @@ pub(crate) mod tests {
                 assert_eq!(log, ["kick", "done", "kick", "done", "kick"], "{what}, fences {fences}");
             }
             for t in laid { s.wait(t).unwrap(); s.release(t) }
-            // Not both, nor a second job for one landing, and refused before any call.
+            // Not both, nor a second job for one landing, nor one that goes on there and is not said to come after the one before, and refused before any call.
             let calls = w.lock().unwrap().calls;
             let fresh = LandingBuffer::made(80, Arc::new(())).next().unwrap();
             let job = |into, landing| Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: None, before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false,
                 beside: Beside { into, landing, ..Beside::default() } };
             assert!(matches!(s.lay(&open, &job(Some(70), Some(&fresh))), Err(ExecError::Region(_))));
-            if what == "landings" { assert!(matches!(s.lay(&open, &job(None, Some(&landings[0]))), Err(ExecError::Region(_)))) }
+            if what == "landings" {
+                assert!(matches!(s.lay(&open, &job(None, Some(&landings[0]))), Err(ExecError::Region(_))));
+                assert!(matches!(s.lay(&open, &job(None, Some(&landings[0].on(1)))), Err(ExecError::Region(w)) if w.contains("goes on")));
+            }
             assert_eq!((w.lock().unwrap().calls, s.ended()), (calls, false));
         }
     }

@@ -869,7 +869,7 @@ Asked for by the coordinator; it takes the place of "In this order" in section 1
 |---|---|---|
 | A pass is refused before the first kick | no kick | draws the row at once |
 | A later job is refused, or the turn is no longer ours | no more kicks; the CPU waits for those under way, for they read what Vulkan gets back | then draws the row |
-| A job is dropped (its fence came, its buffer is as it was) | seen by the fence's status and the look; the row's pictures are thrown away | draws the row |
+| A job is dropped (its fence came, its buffer is as it was) | **corrected below:** its fence says nothing. The first job of a cleared picture is seen by the look at its buffer; one that goes on in a picture is not, and dry the compare finds it. The row's pictures are thrown away | draws the row |
 | No fence in time | our session ends for this process, its buffers go to nobody (`poison_keep`); the word is "broken" | iDroid takes the turn back at its limit and draws the row. What our late job still writes is our buffers alone |
 
 In each case the passes find what they would have found, for we wrote nothing of iOS's. For a real row that holds up to the word. *Behind the word stands what nobody has shown:* Vulkan's copy OUT of a buffer we drew. Every run so far was dry, so those commands never went (aac). It needs a step of its own, beside section 11's list, and the user's yes.
@@ -902,6 +902,36 @@ These are counts by what the passes are. To be taken off them: a third of the ro
 **Step 1, `platform/src/uirow.rs`, no switch, nothing calls it yet.** In: the row's passes, each with its plan, its picture, and by level who in the row drew what it reads or loads. Out: the buffers; for each pass its buffer, whether it clears, goes on or finds what was copied ahead, what it reads from which buffer, whom it waits for, and its group; or the refusal by name. The rule for the waits is aee's, with her correction:
 a pass waits for those that drew what it reads, for the last that drew its own picture, and for those that read *its buffer* since. Who read Vulkan's memory is not disturbed and not waited for. So the waits are a part of hers, and her GPU time bounds this form from above. **Over run1, at step 6: 12,317 waits, by her rule 37,680, and not one that her rule does not have** (`ui_census --whole` stops at the first).
 Refusals: `row-short`, `row-pass`, `row-part`, `row-format`, `row-size`, `row-undefined`, `row-load`, `row-screen`, `row-level`, `row-levels`, and where what the row says of itself does not hold together `row-order`, `row-view`, `row-loop`, `row-again`.
+
+**Steps 2 and 3, Smelt's side** (2026-12-25; off, not on the phone; `SMELT_UI_ROW_ANY=1`: any pictures that land, with DontCare; `=2`: passes that load too; `uishared/row.rs`, `uilive/row.rs`)
+- There is one way: `uirow::row` plans every row, the chains of step 0 too, and `uishared::row::land` draws what it says. With the switch off the chains' jobs, their order and their log lines are what they were.
+- *One buffer for a picture.* Its first job has the buffer as a landing by itself has it. A later one goes on there (`Landing::on`), and the session refuses it unless it comes after the job that drew there before. A job that goes on is word for word the job of a landing that loads.
+- *Copied ahead:* such a buffer is not filled and is touched only after the wait. At most some 66 by 66 of its words are read, before the first job and behind the row, so that a picture nobody changed proves nothing. Reading it whole would hold Vulkan 6.6 ms (land5).
+- *Compared* once for each picture, behind its last pass; the line says by how many passes it was drawn. One that differs bars the shapes of all of them, for nobody knows which was wrong.
+- *Refused besides what `uirow` names:* `row-landing` (passes of one picture with different buffers), `landing-load` (iDroid's word of a buffer and the plan do not agree), `landing-row-load` (RGBA16F loaded in rows of the pass's own width: never captured).
+
+**The seam with iDroid** (agreed with aac35f24977905329; his diffs a to d, `$PVRSP/landing`, not applied): `RowPass::before`, the last pass before that drew the same picture; `RowSource` for every texture that is sampled; one `RecLanding` and one `after` for all passes of a picture; `loaded` where the first of them loads. `SMELT_SHARED_ROWS_TAKE=pictures,loads,screen,formats` ends a run at what is not named, so a loading pass costs the run and not the row; a picture cleared again begins a new run; 32 passes and 128 MiB of buffers at most. Cargo feature `pictures`.
+
+**The failure table as tests** (`whatever_fails_in_a_row_leaves_it_to_vulkan`, and through all of `uilive` with iDroid's real turns `a_row_of_any_pictures_goes_the_whole_way`): Vulkan never comes; refused before the first kick; a later job refused; the turn no longer ours; no fence. Each time the turn ends once and never as drawn, behind the last job that went; the CPU touches our buffers alone; iOS's target, though it lies in shared memory there, is mapped for no job. Where no fence comes Vulkan goes on at iDroid's limit and nothing of ours follows. A picture nobody drew is found out by the compare and ends the rows.
+**A job dropped in the middle of a picture** (my table above was wrong in it). The first job of a picture that clears draws into a buffer we filled, so a drop leaves the filling. A job that goes on finds the picture of the one before, and a drop leaves that: the buffer looks drawn. Dry, the compare with Vulkan's picture finds it. A real row has no such picture.
+
+*What the kernel gives for a job, and whether a dropped one shows in it* (`$PVRSP/landing/drop/times.py`: the 84 jobs of iOS-off runs of which both the times and the changed pixels are written down; 42 changed none, 40 of them the drop series of 2026-12-23, whose scissors' table ran over; in one of these, `d-0-0`, every draw had been emptied, so it says nothing)
+| | dropped, or nothing drawn | drew | tells them apart |
+|---|---|---|---|
+| Status of the TA's and the 3D's fence | 1, done without an error, in 40 of 40 | 1 | **no** |
+| 3D's end after the TA's end, us: least, median, 90 %, most | 45, 247, 405, 567 | 48, 542, 2,096, 4,296 | **no:** 23 of the 42 that drew ended as soon as the slowest that did not. One drew 683,280 pixels in 72 us |
+| TA's end after the call's return | 315, 453, 733, 961 | 55, 539, 757, 1,370 | no |
+
+The status was never printed for them, but it follows: our code takes the kernel's time of a fence only if its status is 1 (`signalled_at`, so already in 358a49a, before the series), and all 40 have those times. This is one kind of drop. Of the other one seen (a read of what is not mapped, shadow105) only that its fence came is written down.
+*What a drop does to the picture:* all or nothing, as far as seen: in 56 readings of dropped jobs of the series not one pixel had changed.
+
+*An answer for a real row that rests on nothing unproven:* **the CPU looks between.** Where a pass goes on in a picture, the CPU waits for the job before it, reads some words inside the new pass's scissors, and reads them again behind its job, before the next one goes on there. If none is another, the row is Vulkan's. A pass that really changes nothing there costs the row and never a picture. Price: a gap of some 250 us (section 14, `plug`) and two small reads for each of 2,096 such passes in 1,171 runs, 1.8 a run.
+
+*An answer without the gaps, if one thing holds on the phone (a proposal, not built):* each pass gets a buffer of its own. A pass that goes on LOADS from the last buffer and STORES into a new one that we filled; then every job is seen by its own buffer behind the row, and nobody waits in between. The two addresses are two words, both known: the target's state at 0xf040011000 names what is loaded, the end-of-tile program what is stored. No capture and no job of ours has them different.
+**The smallest run that would show it:** iOS off, three submits of recorded jobs. (1) A pass of 780x1740 that loads, as today. (2) The same with the store into a second buffer: right if the second holds the picture of (1) in every pixel and the first is unchanged. (3) `each17`, the job that is always dropped, in the form of (2): right if its second buffer is still our filling.
+Not looked at: what the firmware writes into the kick's sync primitives, and its performance counters. Nothing in our records says they would differ.
+
+**Not shown on the phone:** a job of ours that waits for TWO others. The fences are merged by the kernel first; the vendor does so with each of its jobs (GFX-NOTES), our logs have not one. It is the usual case here (who draws on waits for who drew and who read). picture1 has such jobs.
 
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here

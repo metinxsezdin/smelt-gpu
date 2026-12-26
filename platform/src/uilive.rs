@@ -2629,6 +2629,11 @@ pub fn install() {
     #[cfg(feature = "rows")]
     if std::env::var("SMELT_UI_ROW").is_ok_and(|v| v == "1") {
         if !uichain::wanted() || !uisession::on() { say!("rows: off: SMELT_UI_ROW needs SMELT_UI_CHAIN=1 and SMELT_UI_SESSION=1") } else {
+            let takes = |loads| Some(crate::uirow::Takes { loads, screen: false, formats: false, levels: false });
+            if let Some(any) = std::env::var("SMELT_UI_ROW_ANY").ok().and_then(|v| match v.as_str() { "1" => takes(false), "2" => takes(true), _ => None }) && let Some(u) = UI.get() {
+                u.state().rows.any = Some(any);
+                say!("rows: of any pictures that land, one buffer for each{} (SMELT_UI_ROW_ANY)", if any.loads { ", passes that load too" } else { "" });
+            }
             if std::env::var("SMELT_UI_ROW_DONTCARE").is_ok_and(|v| v == "1") && let Some(u) = UI.get() {
                 u.state().rows.dontcare = true;
                 say!("rows: passes of undefined contents too, once an equal copy had every pixel written (SMELT_UI_ROW_DONTCARE=1)");
@@ -2760,6 +2765,10 @@ pub(crate) mod tests {
     #[cfg(feature = "turn")]
     static SHADES: Mutex<BTreeMap<i32, u8>> = Mutex::new(BTreeMap::new());
 
+    /// What landing buffers held before a row, by descriptor: one byte everywhere, or (None) just what they hold behind it.
+    #[cfg(feature = "turn")]
+    static BEFORE: Mutex<BTreeMap<i32, Option<u8>>> = Mutex::new(BTreeMap::new());
+
     #[cfg(feature = "turn")]
     struct Sees;
     #[cfg(feature = "turn")]
@@ -2773,7 +2782,12 @@ pub(crate) mod tests {
         }
         fn mark(&self, _: i32, _: u64, _: &[u64]) -> bool { true }
         fn fill(&self, _: i32, _: u64, _: u8) -> bool { FILLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst); true }
-        fn words(&self, _: i32, _: u64, at: &[u64]) -> Option<Vec<[u8; 4]>> { Some(vec![[0; 4]; at.len()]) }
+        fn words(&self, fd: i32, n: u64, at: &[u64]) -> Option<Vec<[u8; 4]>> {
+            match BEFORE.lock().unwrap().get(&fd).copied().unwrap_or(Some(0)) {
+                Some(byte) => Some(vec![[byte; 4]; at.len()]),
+                None => self.look(fd, n).map(|b| at.iter().map(|&a| b[a as usize..][..4].try_into().unwrap()).collect()),
+            }
+        }
     }
 
     fn start(kicker: ReplayKicker, base: IosBase, found: VendorFound, settings: Settings) -> (UiExec, Arc<Ui>) {
@@ -3897,7 +3911,7 @@ pub(crate) mod tests {
             if reads != target { r.textures.insert(4, p.record.textures[&reads].clone()); }
             (r.after, r.landing, r.level, r.before) = (p.record.after.clone(), p.record.landing.clone(), p.record.level, None);
             assert!(p.drawn.iter().all(|d| d.texture == target), "pass {k}: {:?}", p.drawn);
-            offload::RowPass { seq: p.seq, record: Arc::new(r), drawn: p.drawn.iter().map(|d| offload::RowSource { texture: 1, levels: d.levels.clone() }).collect() }
+            offload::RowPass { seq: p.seq, record: Arc::new(r), #[cfg(feature = "pictures")] before: p.before, drawn: p.drawn.iter().map(|d| offload::RowSource { texture: 1, levels: d.levels.clone() }).collect() }
         }).collect() } };
         // `wrong`: the level our GPU draws in another shade than Vulkan's.
         static SHADE: AtomicU8 = AtomicU8::new(0);
@@ -3937,6 +3951,101 @@ pub(crate) mod tests {
         assert_eq!(kit.said().get("row: given"), Some(&3), "{:?}", kit.said());
         kit.over();
         uichain::ON.set(false);
+    }
+
+    /// Both real halves of a row of any pictures (`SMELT_SHARED_ROWS_TAKE=pictures,loads`): iDroid's hook over real command buffers makes it out of passes into two pictures and two levels of a third, and of some
+    /// that load, in rows of their own; our planner, our session with its jobs, a fake kernel. Made up is what `both_halves_of_a_row` says.
+    #[cfg(feature = "pictures")]
+    #[test]
+    fn both_halves_of_a_row_of_any_pictures() {
+        use crate::uishared::tests::kicker;
+        use reims_vgpu_vulkan::rt_platform::rowkit::{self, Kit, Pass};
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let vulkan = format!("{}/Android/sdk/emulator/lib64/vulkan", std::env::var("HOME").unwrap_or_default());
+        let icd = format!("{vulkan}/MoltenVK_icd.json");
+        if !Path::new(&icd).exists() { return println!("SKIP: no MoltenVK") }
+        if !uisession::tests::as_on_the_phone_with("uilive::tests::both_halves_of_a_row_of_any_pictures", &[("SMELT_UI_SLOTS", "6"), ("SMELT_HYBRID", "shadow"), ("VK_DRIVER_FILES", &icd), ("DYLD_LIBRARY_PATH", &vulkan)]) { return }
+        let (Some((dir, base)), Some((p, mut found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        found.colour0 = Some(0);
+        // Every buffer is of the shortest length.
+        let (k, seen) = kicker(&dir, &base, &[0, 1, 2, 3, 4, 5, 6, 7].map(|i| (LANDING_FD + i, 0x1_0000)), false);
+        seen.lock().unwrap().open = Some(Default::default());
+        let settings = Settings { most: 60, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false };
+        let (mut exec, ui) = start_with(k, base, found, settings, Pipes::default(), Some(Reload([((BGRA8, 0), vec![1; 19])].into())));
+        let mut seq = 0;
+        assert_eq!(offer(&mut exec, &mut seq, &record(&p, 100, 36, vec![crate::iosgpu::UNWRITTEN; 100 * 36 * 4])), Ok(None));
+        // The hook's row with the draws of a recorded pass: its pictures, levels, numbers and what it says of who drew what stay.
+        let graft = { let p = p.clone(); move |row: &offload::RowRecord| offload::RowRecord { passes: row.passes.iter().map(|x| {
+            let target = x.record.colors.iter().find(|c| c.index == 0).expect("colour 0").texture;
+            let t = &x.record.textures[&target];
+            let mut r = record(&p, (t.width >> x.record.level).max(1), (t.height >> x.record.level).max(1), vec![]);
+            r.colors[0].load = x.record.colors.iter().find(|c| c.index == 0).unwrap().load;
+            let reads = x.record.cmds.iter().find_map(|c| if let RecCmd::FragmentTexture { texture, .. } = c { *texture } else { None }).expect("it samples something");
+            r.textures.insert(1, t.clone());
+            r.textures.insert(3, x.record.textures[&reads].clone());
+            (r.after, r.landing, r.level, r.before) = (x.record.after.clone(), x.record.landing.clone(), x.record.level, None);
+            offload::RowPass { seq: x.seq, record: Arc::new(r), before: x.before, drawn: x.drawn.iter().map(|d| { assert_eq!(d.texture, reads); offload::RowSource { texture: 3, levels: d.levels.clone() } }).collect() }
+        }).collect() } };
+        for r in [record(&p, 100, 36, vec![]), { let mut r = record(&p, 34, 36, vec![]); let t = r.textures.get_mut(&1).unwrap(); (t.width, t.height, t.mipmap_level_count) = (68, 72, 4); r.level = 1; r }, { let mut r = record(&p, 100, 36, vec![]); r.colors[0].load = LOAD; r }] {
+            let q = plan(&r, sampled).unwrap();
+            ui.state().equal(&q.shape, &[0], &[SHOWN]);
+        }
+        ui.state().rows.any = Some(crate::uirow::Takes { loads: true, screen: false, formats: false, levels: false });
+        static SHADE: AtomicU8 = AtomicU8::new(0);
+        static WRONG: AtomicU8 = AtomicU8::new(9);
+        static PLANNED: Mutex<Vec<(usize, crate::uirow::Begin, Vec<usize>)>> = Mutex::new(Vec::new());
+        let ask = { let (ui, graft) = (ui.clone(), graft.clone()); move |row: &offload::RowRecord| {
+            let row = graft(row);
+            let plans: Vec<_> = row.passes.iter().map(|x| plan(&x.record, sampled).unwrap()).collect();
+            if let Ok(d) = row::planned(&row, &row::befores(&row), &plans, crate::uirow::Takes::ALL) { *PLANNED.lock().unwrap() = d.steps.iter().map(|s| (s.buffer, s.begin, s.after.clone())).collect() }
+            ui.row_asked(&row)
+        } };
+        let give = { let ui = ui.clone(); move |row: offload::RowRecord, turn: Arc<offload::SharedTurn>| {
+            for (k, x) in row.passes.iter().enumerate() {
+                let l = x.record.landing.as_ref().expect("a landing for each");
+                // Who loads leaves the picture as it is: what a pass before it drew, or what it was before the row.
+                let shade = if l.loaded { 5 } else if x.before.is_some() { continue } else { SHADE.load(Ordering::SeqCst) + k as u8 };
+                SHADES.lock().unwrap().insert(l.memory.fd, shade + (WRONG.load(Ordering::SeqCst) == k as u8) as u8);
+            }
+            ui.row_given(graft(&row), turn)
+        } };
+        let Some(mut kit) = Kit::with(Some(offload::Takes { pictures: true, loads: true, ..Default::default() }), Box::new(exec), Box::new(ask), Arc::new(give), Some(LANDING_FD)) else { return println!("SKIP: no device") };
+        let (a, b) = (kit.add([100, 36], 1, BGRA8), kit.add([64, 48], 1, BGRA8));
+        use crate::uirow::Begin::{Ahead, Clear, On};
+        let row = |shade: u8| vec![Pass { into: a, level: 0, shade: Some(shade), reads: vec![b] }, Pass { into: 1, level: 0, shade: Some(shade + 1), reads: vec![a] }, Pass { into: 1, level: 1, shade: Some(shade + 2), reads: vec![a] }];
+        // The picture the first reads is drawn in a command buffer before.
+        kit.commit(&[Pass { into: b, level: 0, shade: Some(5), reads: vec![0] }]).finish();
+        // The first picture drawn, read, and drawn on; then the one from the command buffer before, which is copied ahead.
+        let loads = |shade: u8| vec![Pass { into: a, level: 0, shade: Some(shade), reads: vec![0] }, Pass { into: 1, level: 0, shade: Some(shade + 1), reads: vec![a] }, Pass { into: a, level: 0, shade: None, reads: vec![0] },
+            Pass { into: b, level: 0, shade: None, reads: vec![1] }];
+        let plain = vec![(0, Clear, vec![]), (1, Clear, vec![0]), (2, Clear, vec![0])];
+        for (n, passes, planned, wrong, want) in [(1u32, row(0x20), plain.clone(), 9u8, [0u32, 1, 0]), (2, row(0x40), plain.clone(), 9, [0, 2, 0]),
+            (3, loads(0x50), vec![(0, Clear, vec![]), (1, Clear, vec![0]), (0, On, vec![0, 1]), (2, Ahead, vec![1])], 9, [0, 3, 0]), (4, row(0x60), plain, 1, [0, 3, 1])] {
+            let shade = passes[0].shade.unwrap();
+            std::thread::sleep(Duration::from_millis(260));
+            { let mut l = seen.lock().unwrap(); l.order.clear(); l.behind.clear(); }
+            SHADE.store(shade, Ordering::SeqCst);
+            WRONG.store(wrong, Ordering::SeqCst);
+            kit.commit(&passes).finish();
+            let until = Instant::now() + Duration::from_secs(60);
+            loop {
+                let (idle, sum, said) = { let s = ui.state(); (s.turn == Turn::Idle, s.rows.good + s.rows.nothing + s.rows.different, format!("{:?} {:?} {:?}", s.rows, s.counts.refused, s.turns.unproved)) };
+                if idle && sum == n { break }
+                assert!(Instant::now() < until, "{n}: {said}; the hook: {:?}", kit.said());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Of three pictures both others read the first, and neither waits for the other.
+            assert_eq!(*PLANNED.lock().unwrap(), planned, "{n}");
+            let l = seen.lock().unwrap();
+            let did = l.order.join(" ");
+            assert!(did.matches("kick").count() == planned.len() && l.behind == planned.iter().map(|s| !s.2.is_empty()).collect::<Vec<_>>(), "{n}: {did}; {:?}", l.behind);
+            let s = ui.state();
+            assert_eq!(([s.rows.good, s.rows.nothing, s.rows.different], s.over.is_none()), (want, true), "{n}: {:?}", s.counts.refused);
+            println!("KIND both halves of any pictures, row {n}: {did}; the hook: {:?}", kit.said());
+        }
+        SHADES.lock().unwrap().clear();
+        kit.over();
+        let _ = rowkit::LEVELS;
     }
 
     /// Three levels of a texture as one row, as iDroid gives it: not before each pass was proved by copies, not two so close together. One wait for Vulkan, three jobs, Vulkan goes on once, and
@@ -3993,7 +4102,7 @@ pub(crate) mod tests {
             r.textures.get_mut(&1).unwrap().late = None;
             (r.after, r.before) = (Some(after.clone()), None);
             r.landing = Some(Arc::new(offload::RecLanding { memory: offload::LateDmaBuf { id: 1 + i as u64, fd: LANDING_FD + i as i32, offset: 0, size }, bytes_per_row: 780 * 4, rows: 1740, loaded: false, keep: keep.clone() }));
-            offload::RowPass { seq: at + i as u64, record: Arc::new(r), drawn: if i > 0 { vec![offload::RowSource { texture: 1, levels }] } else { vec![] } }
+            offload::RowPass { seq: at + i as u64, record: Arc::new(r), #[cfg(feature = "pictures")] before: None, drawn: if i > 0 { vec![offload::RowSource { texture: 1, levels }] } else { vec![] } }
         }).collect() };
         let before = || [vec![], vec![Some(0), None, None], vec![Some(0), Some(1), None]];
         let right = [9.0, 0.0, 1.0];
@@ -4044,7 +4153,7 @@ pub(crate) mod tests {
             assert!(!ui.row_asked(&r) && ui.state().turn == Turn::Idle, "fewer corners: another pass");
             ui.state().rows.look = None;
         }
-        assert!(!ui.row_asked(&{ let mut r = row(9000, right, &Late::default(), before()); let one = offload::RowPass { seq: 9, record: r.passes[2].record.clone(), drawn: r.passes[2].drawn.clone() }; r.passes.push(one); r }) && refused("row-slots") == 1);
+        assert!(!ui.row_asked(&{ let mut r = row(9000, right, &Late::default(), before()); let one = offload::RowPass { seq: 9, record: r.passes[2].record.clone(), #[cfg(feature = "pictures")] before: None, drawn: r.passes[2].drawn.clone() }; r.passes.push(one); r }) && refused("row-slots") == 1);
         assert_eq!(ui.state().turn, Turn::Idle);
 
         // What "the GPU" changed in each buffer; what the data say of the levels; good, nothing, different; jobs sent.
@@ -4093,6 +4202,133 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(260));
         assert!(!ui.row_asked(&row(9000, right, &Late::default(), before())), "none after one that differed");
         uichain::ON.set(false);
+    }
+
+    /// A row of any pictures: one drawn, one that reads it, the first drawn on, and one that was there before the row and reads the second. Four passes, three buffers, one turn. Without the switch, or without
+    /// its loads, it is refused by name; with them not before each pass was proved by copies. Each picture is compared once, behind its last pass, with Vulkan's. A picture with two buffers sends nothing, one
+    /// that nobody drew ends the rows; and where no fence comes Vulkan goes on at iDroid's limit, and nothing of ours follows.
+    #[cfg(feature = "rows")]
+    #[test]
+    fn a_row_of_any_pictures_goes_the_whole_way() {
+        use crate::uirow::Takes;
+        use crate::uishared::tests::kicker;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        if !uisession::tests::as_on_the_phone_with("uilive::tests::a_row_of_any_pictures_goes_the_whole_way", &[("SMELT_UI_SLOTS", "6")]) { return }
+        /// Vulkan draws the whole row once it may go on, and its copies are ready then: rows without gaps.
+        struct Events { on: AtomicU32, after: Vec<(Late, Vec<u8>, usize)> }
+        impl offload::TurnEvents for Events {
+            fn wait_done(&self, _: Duration) -> Result<bool, String> { Ok(true) }
+            fn leave_out(&self) { panic!("dry: Vulkan's passes are never left out") }
+            fn go_on(&self) {
+                self.on.fetch_add(1, Ordering::SeqCst);
+                for (late, theirs, row) in &self.after {
+                    let b = Arc::new(theirs.clone());
+                    late.recorded(LateBytes::new(b.as_ptr() as usize, b.len(), *row, b.clone()));
+                    late.ready();
+                }
+            }
+            fn as_any(&self) -> &dyn std::any::Any { self }
+        }
+        let Some((p, mut found)) = fixed() else { return println!("SKIP: no grabs") };
+        found.colour0 = Some(0);
+        // The pictures: A, B, and S, the one that was there before.
+        const SIZES: [(u64, u64); 3] = [(100, 36), (64, 48), (48, 40)];
+        const LOADS: Takes = Takes { loads: true, screen: false, formats: false, levels: false };
+        let size = (780 * 4 * 1740u64).next_multiple_of(0x10000);
+        // Of which picture, whether it loads, and whose it reads: else what `record` has, a texture from outside.
+        let pass = |of: usize, load: bool, reads: Option<usize>| {
+            let ((w, h), mut r) = (SIZES[of], record(&p, SIZES[of].0, SIZES[of].1, vec![crate::iosgpu::UNWRITTEN; (SIZES[of].0 * SIZES[of].1 * 4) as usize]));
+            r.textures.insert(1, texture(BGRA8, w, h));
+            if load { (r.colors[0].load, r.before) = (LOAD, r.after.clone()) }
+            if let Some(from) = reads { r.textures.insert(3, texture(BGRA8, SIZES[from].0, SIZES[from].1)); }
+            r
+        };
+        let four = || [pass(0, false, None), pass(1, false, Some(0)), pass(0, true, None), pass(2, true, Some(1))];
+        const BEFORES: [Option<usize>; 4] = [None, None, Some(0), None];
+        const OF: [usize; 4] = [0, 1, 0, 2];
+        let row = |at: u64, afters: &[Late], keep: &Arc<dyn std::any::Any + Send + Sync>, twice: bool| offload::RowRecord { passes: four().into_iter().enumerate().map(|(k, mut r)| {
+            let of = OF[k];
+            (r.after, r.before) = (afters.get(of).cloned(), None);
+            r.textures.get_mut(&1).unwrap().late = None;
+            let drawn = match k { 1 => vec![offload::RowSource { texture: 3, levels: vec![Some(0)] }], 3 => vec![offload::RowSource { texture: 3, levels: vec![Some(1)] }], _ => vec![] };
+            if !drawn.is_empty() { r.textures.get_mut(&3).unwrap().late = None }
+            let fd = LANDING_FD + if twice && k == 2 { 3 } else { of as i32 };
+            r.landing = Some(Arc::new(offload::RecLanding { memory: offload::LateDmaBuf { id: fd as u64, fd, offset: 0, size }, bytes_per_row: 780 * 4, rows: 1740, loaded: of == 2, keep: keep.clone() }));
+            offload::RowPass { seq: at + k as u64, record: Arc::new(r), drawn, #[cfg(feature = "pictures")] before: BEFORES[k] }
+        }).collect() };
+        // Untouched by "the GPU" but for one pixel in the second row of each.
+        let theirs = |of: usize| { let (w, h) = SIZES[of]; let mut b = vec![crate::iosgpu::UNWRITTEN; (w * h * 4) as usize]; b[4 * w as usize + 9] = 9; b };
+        let changes = vec![(780 * 4 + 9, 9u8)];
+        // The last of these has no fence.
+        for hangs in [false, true] {
+            let Some((dir, base)) = base() else { return println!("SKIP: no pm4") };
+            let (k, seen) = kicker(&dir, &base, &[0, 1, 2, 3].map(|i| (LANDING_FD + i, size)), hangs);
+            seen.lock().unwrap().open = Some(Default::default());
+            let settings = Settings { most: 60, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false };
+            let (mut exec, ui) = start_with(k, base, found.clone(), settings, Pipes::default(), Some(Reload([((BGRA8, 0), vec![1; 19])].into())));
+            let (mut seq, keep) = (0, Arc::new(0u8) as Arc<dyn std::any::Any + Send + Sync>);
+            let refused = |c: &str| ui.state().counts.refused.get(c).map_or(0, |x| x.0);
+            let ask = |ui: &Ui| ui.row_asked_as(&row(9000, &[], &keep, false), &BEFORES);
+            if hangs {
+                // Its pipeline is made, and no job goes: that would be the end already.
+                while !exec.0.after(9000, &four()[0]) { std::thread::sleep(Duration::from_millis(5)) }
+                let mut s = ui.state();
+                (s.turn, s.vulkan_waits) = (Turn::Idle, false);
+            } else { assert_eq!(offer(&mut exec, &mut seq, &four()[0]), Ok(None)) }
+            let prove = |r: &PassRecord| { let p = plan(r, sampled).unwrap(); ui.state().equal(&p.shape, &[0], &[SHOWN]) };
+            prove(&four()[0]);
+            assert!(!ask(&ui) && refused("row-reader") == 1, "off by default: {:?}", ui.state().counts.refused);
+            ui.state().rows.any = Some(Takes { loads: false, ..LOADS });
+            let was = refused("row-load");
+            assert!(!ask(&ui) && refused("row-load") == was + 1, "{:?}", ui.state().counts.refused);
+            ui.state().rows.any = Some(LOADS);
+            for r in four() {
+                let p = plan(&r, sampled).unwrap();
+                if ui.state().proved_by_copies(&p) { continue }
+                assert!(!ask(&ui) && ui.state().turn == Turn::Idle, "{} is not proved", p.shape);
+                prove(&r);
+            }
+            let mut other = row(9000, &[], &keep, false);
+            other.passes.truncate(1);
+            assert!(!ui.row_asked_as(&other, &BEFORES[..1]) && refused("row-short") == 1 && ui.state().turn == Turn::Idle);
+            drop(other);
+
+            let mut runs = vec![("good", [1, 0, 0], 4), ("a picture that is as it was", [1, 1, 0], 4), ("two buffers for one picture", [1, 1, 0], 0), ("a picture nobody drew", [1, 1, 1], 4)];
+            if hangs { runs = vec![("no fence", [0, 0, 0], 1)] }
+            for (what, want, kicks) in runs {
+                std::thread::sleep(Duration::from_millis(260));
+                *LANDED.lock().unwrap() = if what == "a picture nobody drew" { vec![] } else { changes.clone() };
+                *BEFORE.lock().unwrap() = [(LANDING_FD + 2, if what == "a picture that is as it was" { None } else { Some(3) })].into();
+                seen.lock().unwrap().order.clear();
+                let afters: Vec<Late> = SIZES.iter().map(|_| Late::default()).collect();
+                let events = Arc::new(Events { on: Default::default(), after: afters.iter().enumerate().map(|(of, l)| (l.clone(), theirs(of), 4 * SIZES[of].0 as usize)).collect() });
+                seq += 4;
+                let r = row(seq - 3, &afters, &keep, what == "two buffers for one picture");
+                assert!(ui.row_asked_as(&r, &BEFORES), "{what}: {:?}", ui.state().counts.refused);
+                let limit = Duration::from_millis(if hangs { 400 } else { 60_000 });
+                let (turns, id) = (offload::Turns::new(limit, true), Arc::new(0u8) as offload::TurnBufferId);
+                let turn = turns.give(seq, &r.passes[3].record, (false, true), &id, &|| Ok(events.clone() as _), &|_, _, _| Some(offload::TurnKind::Instead)).expect("a turn");
+                turn.cell().encoded();
+                ui.row_given_as(r, &BEFORES, turn);
+                let until = Instant::now() + Duration::from_secs(60);
+                while ui.state().turn != Turn::Idle && ui.state().over.is_none() || events.on.load(Ordering::SeqCst) == 0 {
+                    assert!(Instant::now() < until, "{what}: {:?}", ui.state().rows);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let did = seen.lock().unwrap().order.join(" ");
+                let n = did.matches("kick").count();
+                assert!((if hangs { n >= kicks } else { n == kicks }) && events.on.load(Ordering::SeqCst) == 1, "{what}: {did}, Vulkan went on {} times", events.on.load(Ordering::SeqCst));
+                let (rows, over, bad) = { let s = ui.state(); ([s.rows.good, s.rows.nothing, s.rows.different], s.over.clone(), s.counts.refused.clone()) };
+                assert_eq!((rows, over.is_some()), (want, hangs), "{what}: {over:?} {bad:?}");
+                if what == "two buffers for one picture" { assert_eq!(refused("row-landing"), 1) }
+                // What was drawn is held by nobody any more, but for what a job without an end may still write.
+                if hangs { assert!(Arc::strong_count(&keep) > 1) } else { while Arc::strong_count(&keep) > 1 { assert!(Instant::now() < until, "{what}: held"); std::thread::sleep(Duration::from_millis(5)) } }
+                println!("KIND a row of any pictures, {what}: {did}");
+            }
+            std::thread::sleep(Duration::from_millis(260));
+            assert!(!ask(&ui), "no row any more");
+            BEFORE.lock().unwrap().clear();
+        }
     }
 
     /// With a vertex program of ours in the pass, a turn draws beside Vulkan's picture only: also where the shape is proved, in place and dry, and the turn comes in Vulkan's stead. iOS's image

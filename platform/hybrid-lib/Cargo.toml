@@ -28,6 +28,7 @@ rings = ["commit", "smelt-platform/rings"]
 landing = ["turn", "half", "smelt-platform/landing"]
 rows = ["landing", "levels", "smelt-platform/rows"]
 timing = ["rows", "smelt-platform/timing"]
+pictures = ["rows", "smelt-platform/pictures"]
 
 [dependencies]
 reims-vgpu-c = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu-c", default-features = false }
