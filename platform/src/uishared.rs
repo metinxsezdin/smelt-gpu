@@ -1247,7 +1247,7 @@ pub(crate) mod tests {
         (ReplayKicker::new(Arc::new(exec), desc, Default::default(), base).unwrap(), seen)
     }
 
-    fn picture(id: u64, fd: i32, format: i32, width: u32, height: u32, row: u32, bpp: u64) -> SharedPicture {
+    pub(crate) fn picture(id: u64, fd: i32, format: i32, width: u32, height: u32, row: u32, bpp: u64) -> SharedPicture {
         let bytes_per_row = row as u64 * bpp;
         SharedPicture { id, fd, offset: 0, bytes_per_row, size: (bytes_per_row * height as u64).next_multiple_of(0x1000), format, width, height }
     }

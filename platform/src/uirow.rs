@@ -95,6 +95,12 @@ pub struct Row {
 
 fn no<T>(class: &str, k: usize, why: impl std::fmt::Display) -> Result<T, No> { Err(No(class.into(), format!("pass {k} {why}"))) }
 
+/// The number of the shared memory a pass draws, if its picture lies in such.
+fn shared_target(a: &Asked) -> Option<u64> {
+    let c = a.rec.colors.iter().find(|c| c.index == 0)?;
+    a.rec.textures.get(&c.texture)?.shared.as_ref().filter(|_| a.shared).map(|s| s.id)
+}
+
 /// Whether a pass can be in a row at all, whatever the others are.
 fn fits(k: usize, a: &Asked, takes: Takes) -> Result<(), No> {
     let p = a.plan;
@@ -107,6 +113,8 @@ fn fits(k: usize, a: &Asked, takes: Takes) -> Result<(), No> {
     if p.undefined && !a.covered { return no("row-undefined", k, "neither loads nor clears colour 0, and no equal copy shows every pixel written") }
     if p.load && !takes.loads { return no("row-load", k, "loads its picture") }
     if a.shared && !takes.screen { return no("row-screen", k, "draws a shared picture") }
+    // iDroid lets the screen land in BGRA8 alone.
+    if a.shared && p.format != BGRA8 { return no("row-screen", k, format!("draws a shared picture of MTLPixelFormat {}", p.format)) }
     Ok(())
 }
 
@@ -125,6 +133,13 @@ pub fn row(passes: &[Asked], takes: Takes) -> Result<Row, No> {
             Some(b) if out.buffers[b].passes.last() == Some(&j) => Ok(b),
             _ => no("row-order", k, format!("is said to come after pass {j}, which does not stand before it or did not draw there last")),
         };
+        // Vulkan has drawn nothing of the row while we do, so the memory of a shared picture is as it was before: right for who reads it before the row draws it, and wrong for who reads it later by a texture
+        // iDroid does not name, as one surface has several.
+        let memory = |id: &u64| a.rec.textures.get(id).and_then(|t| t.shared.as_ref()).map(|s| s.id);
+        for (j, b) in passes[..k].iter().enumerate().filter_map(|(j, b)| Some((j, shared_target(b)?))) {
+            if let Some(i) = (0..p.textures.len()).find(|i| !a.drawn.contains_key(i) && memory(&p.textures[*i].0) == Some(b)) { return no("row-alias", k, format!("reads by texture {i} the memory of the picture that pass {j} drew, and is not said to")) }
+            if a.before.is_none() && shared_target(a) == Some(b) { return no("row-alias", k, format!("draws into the memory of the picture that pass {j} drew, and is not said to")) }
+        }
         let own = a.before.map(of).transpose()?;
         if let Some(b) = own {
             let was = &out.buffers[b];
@@ -190,6 +205,7 @@ mod tests {
 
     const CLEAR: u64 = 2;
     const LOAD: u64 = 1;
+
 
     /// A pass made up for a row: what it does with its picture, and of the one texture it reads who drew which level.
     #[derive(Clone)]
@@ -279,6 +295,26 @@ mod tests {
         assert_eq!(class(row_of(&row, Takes::ALL)), "row-level");
         row[1].drawn.clear();
         assert_eq!(class(row_of(&row, Takes::ALL)), "row-level");
+    }
+
+    /// The screen's memory by another texture: read before the row drew it, it is what it was; read or drawn after, and iDroid does not say so, the row is refused. Said, it is the row's picture.
+    #[test]
+    fn the_screen_is_known_by_its_memory() {
+        let Some(m) = maker() else { return println!("SKIP: no grabs") };
+        let (w, h) = (780u64, 1740u64);
+        let memory = |id: u64| crate::uishared::tests::picture(id, id as i32, 44, w as u32, h as u32, w as u32, 4);
+        let screen = |load: u64| { let mut x = m(BGRA8, w, h, load); x.shared = true; x.rec.textures.get_mut(&1).unwrap().shared = Some(memory(7)); x };
+        let reader = |id: u64, drawn: &[Option<usize>]| { let mut x = m(BGRA8, 126, 126, CLEAR); if !drawn.is_empty() { x = x.reads((BGRA8, w, h), 1, drawn) } else { x.rec.textures.insert(3, texture(BGRA8, w, h)); } x.rec.textures.get_mut(&3).unwrap().shared = Some(memory(id)); x };
+        let of = |row: &[Made]| row_of(row, Takes::ALL);
+        let r = of(&[reader(7, &[]), screen(LOAD), reader(8, &[]), reader(7, &[Some(1)])]).unwrap();
+        assert_eq!((afters(&r), r.steps[0].reads.is_empty(), r.steps[2].reads.is_empty(), r.steps[3].reads.is_empty()), (vec![vec![], vec![], vec![], vec![1]], true, true, false));
+        assert!(r.buffers[1].ahead);
+        assert_eq!(class(of(&[screen(CLEAR), reader(7, &[])])), "row-alias");
+        assert_eq!(class(of(&[screen(CLEAR), reader(8, &[]), screen(LOAD)])), "row-alias");
+        assert!(of(&[screen(CLEAR), reader(8, &[]), screen(LOAD).before(0)]).is_ok());
+        let mut half = m(RGBA16F, 98, 98, CLEAR);
+        half.shared = true;
+        assert_eq!(class(of(&[screen(CLEAR), half])), "row-screen");
     }
 
     /// Each step's kind is refused by name while the step is off, and what no step takes always.

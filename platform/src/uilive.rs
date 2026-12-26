@@ -2639,15 +2639,15 @@ pub fn install() {
     #[cfg(feature = "rows")]
     if std::env::var("SMELT_UI_ROW").is_ok_and(|v| v == "1") {
         if !uichain::wanted() || !uisession::on() { say!("rows: off: SMELT_UI_ROW needs SMELT_UI_CHAIN=1 and SMELT_UI_SESSION=1") } else {
-            let takes = |loads, formats| Some(crate::uirow::Takes { loads, screen: false, formats, levels: false });
-            if let Some(any) = std::env::var("SMELT_UI_ROW_ANY").ok().and_then(|v| match v.as_str() { "1" => takes(false, false), "2" => takes(true, false), "3" => takes(true, true), _ => None }) && let Some(u) = UI.get() {
+            let takes = |loads, formats, screen| Some(crate::uirow::Takes { loads, screen, formats, levels: false });
+            if let Some(any) = std::env::var("SMELT_UI_ROW_ANY").ok().and_then(|v| match v.as_str() { "1" => takes(false, false, false), "2" => takes(true, false, false), "3" => takes(true, true, false), "4" => takes(true, true, true), _ => None }) && let Some(u) = UI.get() {
                 let most = std::env::var("SMELT_UI_ROW_MOST_US").ok().and_then(|v| v.trim().parse().ok());
                 { let mut s = u.state(); (s.rows.any, s.rows.most_us) = (Some(any), most); }
                 match most {
                     Some(us) => say!("rows: such a row may hold Vulkan for {us} us, by this run's times of its passes (SMELT_UI_ROW_MOST_US)"),
                     None => say!("rows: none of any pictures is asked for: nobody said how long one may hold Vulkan (SMELT_UI_ROW_MOST_US)"),
                 }
-                say!("rows: of any pictures that land, one buffer for each{}{} (SMELT_UI_ROW_ANY)", if any.loads { ", passes that load too" } else { "" }, if any.formats { ", BGRA8 and RGBA16F in one row" } else { "" });
+                say!("rows: of any pictures that land, one buffer for each{}{}{} (SMELT_UI_ROW_ANY)", if any.loads { ", passes that load too" } else { "" }, if any.formats { ", BGRA8 and RGBA16F in one row" } else { "" }, if any.screen { ", the screen into a buffer like the others" } else { "" });
             }
             if std::env::var("SMELT_UI_ROW_DONTCARE").is_ok_and(|v| v == "1") && let Some(u) = UI.get() {
                 u.state().rows.dontcare = true;
@@ -4263,12 +4263,14 @@ pub(crate) mod tests {
         found.colour0 = Some(0);
         // The pictures: A, B, and S, the one that was there before.
         const SIZES: [(u64, u64); 3] = [(100, 36), (64, 48), (48, 40)];
+        const SCREEN_FD: i32 = 95;
         // B in RGBA16F, whose pipeline is another one.
         let halved = { let mut q = (*p).clone(); q.colors[0].1 = RGBA16F; Arc::new(q) };
-        for (hangs, both) in [(false, false), (true, false), (false, true)] {
+        // S lies in shared memory, as the screen does; it lands like the others, and that memory is nobody's to touch.
+        for (hangs, both, screen) in [(false, false, false), (true, false, false), (false, true, false), (false, true, true), (true, false, true)] {
         let format = |of: usize| if both && of == 1 { RGBA16F } else { BGRA8 };
         let bpp = |of: usize| bytes_of(format(of)) as u64;
-        let takes = Takes { loads: true, screen: false, formats: both, levels: false };
+        let takes = Takes { loads: true, screen, formats: both, levels: false };
         let size = |of: usize| (780 * bpp(of) * 1740).next_multiple_of(0x10000);
         // Of which picture, whether it loads, and whose it reads: else what `record` has, a texture from outside.
         let pass = |of: usize, load: bool, reads: Option<usize>| {
@@ -4276,6 +4278,7 @@ pub(crate) mod tests {
             let mut r = record(if format(of) == RGBA16F { &halved } else { &p }, w, h, vec![]);
             r.after = Some(late(vec![crate::iosgpu::UNWRITTEN; n], (w * bpp(of)) as usize));
             r.textures.insert(1, texture(format(of), w, h));
+            if screen && of == 2 { r.textures.get_mut(&1).unwrap().shared = Some(crate::uishared::tests::picture(SCREEN_FD as u64, SCREEN_FD, 44, w as u32, h as u32, w as u32, 4)) }
             if load { (r.colors[0].load, r.before) = (LOAD, r.after.clone()) }
             if let Some(from) = reads { r.textures.insert(3, texture(format(from), SIZES[from].0, SIZES[from].1)); }
             r
@@ -4302,7 +4305,7 @@ pub(crate) mod tests {
         };
         {
             let Some((dir, base)) = base() else { return println!("SKIP: no pm4") };
-            let (k, seen) = kicker(&dir, &base, &[0, 1, 2, 0].iter().enumerate().map(|(i, &of)| (LANDING_FD + i as i32, size(of))).collect::<Vec<_>>(), hangs);
+            let (k, seen) = kicker(&dir, &base, &[0, 1, 2, 0].iter().enumerate().map(|(i, &of)| (LANDING_FD + i as i32, size(of))).chain([(SCREEN_FD, 0x1_0000)]).collect::<Vec<_>>(), hangs);
             seen.lock().unwrap().open = Some(Default::default());
             HALF_ALONE.store(false, std::sync::atomic::Ordering::Relaxed);
             let gpu = Arc::clone(&k.exec);
@@ -4332,7 +4335,7 @@ pub(crate) mod tests {
             ui.state().rows.any = Some(takes);
             assert!(!ask(&ui) && refused("row-long") == 1, "{:?}", ui.state().counts.refused);
             ui.state().rows.most_us = Some(3999);
-            for (off, name) in [(Takes { loads: false, ..takes }, "row-load"), (Takes { formats: false, ..takes }, "row-format")] {
+            for (off, name) in [(Takes { loads: false, ..takes }, "row-load"), (Takes { formats: false, ..takes }, "row-format"), (Takes { screen: false, ..takes }, "row-screen")] {
                 if off == takes { continue }
                 ui.state().rows.any = Some(off);
                 let was = refused(name);
@@ -4411,6 +4414,7 @@ pub(crate) mod tests {
                 }
                 let did = seen.lock().unwrap().order.join(" ");
                 let n = did.matches("kick").count();
+                assert!(!did.contains(&format!("import {SCREEN_FD}")), "{what}: {did}");
                 assert!((if hangs { n >= kicks } else { n == kicks }) && events.on.load(Ordering::SeqCst) == 1, "{what}: {did}, Vulkan went on {} times", events.on.load(Ordering::SeqCst));
                 let (rows, over, bad) = { let s = ui.state(); ([s.rows.good, s.rows.nothing, s.rows.different], s.over.clone(), s.counts.refused.clone()) };
                 assert_eq!((rows, over.is_some()), (want, hangs), "{what}: {over:?} {bad:?}");
@@ -4426,7 +4430,7 @@ pub(crate) mod tests {
                 // What was drawn is held by nobody any more, but for what a job without an end may still write.
                 if hangs { assert!(Arc::strong_count(&keep) > 1) } else { while Arc::strong_count(&keep) > 1 { assert!(Instant::now() < until, "{what}: held"); std::thread::sleep(Duration::from_millis(5)) } }
                 if !hangs && n == 4 { assert!(!ui.state().rows.times.beyond.is_empty(), "how long it held Vulkan counts for the next") }
-                println!("KIND a row of any pictures{}, {what}: {did}", if both { " in both formats" } else { "" });
+                println!("KIND a row of any pictures{}, {what}: {did}", match (both, screen) { (true, true) => " in both formats, the screen with them", (true, false) => " in both formats", (false, true) => ", the screen with them", _ => "" });
             }
             std::thread::sleep(Duration::from_millis(260));
             assert!(!ask(&ui), "no row any more");
