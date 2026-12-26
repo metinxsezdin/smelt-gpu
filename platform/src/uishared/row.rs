@@ -61,7 +61,13 @@ fn wanted(row: &Row, passes: &[Pass], places: &[Place]) -> Result<(), No> {
         if p.plan.undefined && !p.covered { return no("row-undefined", format!("pass {k} neither loads nor clears colour 0, and no equal copy shows every pixel written")) }
         if let Some((w, h)) = p.plan.part { return no("turn-part", format!("pass {k} renders {w}x{h} of its target")) }
         if row.buffers.get(s.buffer).is_none_or(|b| b.format != p.plan.format) { return no("row-format", format!("pass {k} draws into another format than its buffer has")) }
-        if s.group > 0 || s.reads.values().any(|r| matches!(r, Read::Levels(_))) { return no("row-levels", format!("pass {k} may read several levels that the row drew")) }
+        if s.group < k.checked_sub(1).map_or(0, |j| row.steps[j].group) { return no("row-order", format!("pass {k} is of a group that is over")) }
+        for (&i, r) in &s.reads {
+            let Read::Levels(all) = r else { continue };
+            // What the CPU places must be done by then, and the CPU waits between groups alone.
+            if all.iter().flatten().any(|&b| row.buffers.get(b).and_then(|b| b.passes.iter().rfind(|j| **j < k)).is_none_or(|&j| row.steps[j].group >= s.group)) { return no("row-levels", format!("pass {k} reads levels that its own group draws")) }
+            levels_there(p.rec, p.plan, k, i, all)?;
+        }
         if p.plan.load != (s.begin != Begin::Clear) { return no("row-load", format!("pass {k}: its plan and the row's do not say the same of what it loads")) }
         // A load of RGBA16F was captured in rows as long as the width alone (SHARED-TARGETS.md, 17).
         let at = &places[s.buffer].at;
@@ -72,6 +78,45 @@ fn wanted(row: &Row, passes: &[Pass], places: &[Place]) -> Result<(), No> {
         Some(b) => no("landing-load", format!("a pass loads what buffer {b} does not hold")),
         None => Ok(()),
     }
+}
+
+/// Whether of texture `i`, of which the row drew the levels `drawn` names, the others come with a copy. To be asked once the row has its turn: for a row that is only asked for iDroid has recorded none.
+fn levels_there(rec: &PassRecord, plan: &Plan, k: usize, i: usize, drawn: &[Option<usize>]) -> Result<(), No> {
+    let late = plan.textures.get(i).and_then(|t| rec.textures.get(&t.0)).is_some_and(|t| t.late.is_some());
+    match drawn.iter().position(Option::is_none) {
+        Some(n) if !late => no("row-levels", format!("pass {k} may read level {n} of texture {i}, which the row did not draw, and no copy of it comes")),
+        _ => Ok(()),
+    }
+}
+
+/// The levels of a texture as [`crate::uimips::place`] takes them: those the row drew out of their buffers, which are done, the others out of the copy the turn brought. The CPU copies them while Vulkan waits.
+fn levels_of(row: &Row, places: &[Place], cpu: &dyn Cpu, k: usize, t: &RecTexture, drawn: &[Option<usize>]) -> Result<Vec<u8>, No> {
+    use crate::uimips::{extent, rows_bytes};
+    let (w, h, n) = (t.width as u32, t.height as u32, drawn.len() as u32);
+    let bpp = uipass::texel_bytes(t.pixel_format as u32).ok_or_else(|| No("ui-texture-format".into(), format!("{}", t.pixel_format)))?;
+    let mut out = match (&t.late, drawn.iter().any(Option::is_none)) {
+        (Some(l), true) => crate::uilive::wait_levels(l, (w, h, n, bpp), std::time::Instant::now()).map_err(|e| No("ui-copy".into(), format!("the levels of pass {k}: {e}")))?,
+        _ => vec![0; rows_bytes(w, h, n, bpp) as usize],
+    };
+    for (l, b) in drawn.iter().enumerate().filter_map(|(l, b)| Some((l as u32, (*b)?))) {
+        let (at, all) = (&places[b].at, cpu.look(places[b].at.fd, places[b].at.size).ok_or_else(|| No("landing-look".into(), "the CPU cannot read a buffer".into()))?);
+        let rows = at.rows(&all, (extent(w, l) * bpp) as usize, extent(h, l));
+        // A job that was dropped has its fence all the same. Here it is seen, if its buffer was ours to fill.
+        if !row.buffers[b].ahead && rows.iter().all(|x| *x == crate::iosgpu::UNWRITTEN) { return no("row-dropped", format!("level {l} for pass {k} is as we filled it: its job drew nothing")) }
+        let from = rows_bytes(w, h, l, bpp) as usize;
+        out[from..from + rows.len()].copy_from_slice(&rows);
+    }
+    Ok(out)
+}
+
+/// Puts `bytes` of the levels into `ui` where the pass may read several that the row drew.
+fn with_levels(rec: &PassRecord, plan: &Plan, s: &crate::uirow::Step, ui: &mut Ui, bytes: &mut dyn FnMut(&RecTexture, &[Option<usize>]) -> Result<Vec<u8>, No>) -> Result<(), No> {
+    for (&i, r) in &s.reads {
+        let Read::Levels(all) = r else { continue };
+        let (Some(t), Some(x)) = (plan.textures.get(i).and_then(|t| rec.textures.get(&t.0)), ui.textures.get_mut(i)) else { return no("ui-texture", "no such texture") };
+        (x.format, x.width, x.height, x.levels, x.bytes) = (t.pixel_format as u32, t.width as u32, t.height as u32, all.len() as u32, Arc::new(bytes(t, all)?));
+    }
+    Ok(())
 }
 
 /// Where a picture that was there before the row is looked at, before and behind it: at most some 66 by 66 words. All of it would be read while Vulkan waits, and 5.4 MB take 6.6 ms (land5).
@@ -94,7 +139,9 @@ fn job<'p>(m: &Maker, row: &Row, p: &Pass, k: usize, at: &dyn Fn(usize) -> (&'p 
     let kicker = full.beside(place.target(&full.desc, (p.plan.width, p.plan.height))?);
     let m = &Maker { kicker: &kicker, base: m.base, pipes: m.pipes, reload: m.reload, rings: false };
     let drawn: BTreeMap<usize, usize> = s.reads.iter().filter_map(|(&i, r)| if let Read::Picture(b) = r { Some((i, *b)) } else { None }).collect();
-    let mut pics = pictures_but(p.rec, p.plan, &drawn)?;
+    let levels: Vec<usize> = s.reads.iter().filter_map(|(&i, r)| matches!(r, Read::Levels(_)).then_some(i)).collect();
+    // Its levels are in `ui` ([`with_levels`]), and iOS's own are older.
+    let mut pics = pictures_but(p.rec, p.plan, &drawn.iter().map(|(&i, &b)| (i, b)).chain(levels.iter().map(|&i| (i, 0))).collect())?;
     // As a landing by itself (`uishared::land`): what the draws cover to the last pixel, over a clear to zero.
     if p.plan.undefined { (ui.undefined, ui.clear) = (false, [0; 2]) }
     if ui.load != p.plan.load { return no("row-load", format!("pass {k} is described as another than it was planned")) }
@@ -112,7 +159,7 @@ fn job<'p>(m: &Maker, row: &Row, p: &Pass, k: usize, at: &dyn Fn(usize) -> (&'p 
             pics.textures.entry(i).or_insert(Picture { id: STAND_IN | (k as u64) << 16 | i as u64, fd: -1, size: (t.width as u64 * bpp * t.height as u64).next_multiple_of(0x1_0000), row: t.width, width: t.width, height: t.height, format: t.format as u64, offset: 0 });
         }
     }
-    if let Some(i) = (0..p.plan.textures.len()).find(|i| !pics.textures.contains_key(i) && p.rec.textures[&p.plan.textures[*i].0].late.is_none()) {
+    if let Some(i) = (0..p.plan.textures.len()).find(|i| !pics.textures.contains_key(i) && !levels.contains(i) && p.rec.textures[&p.plan.textures[*i].0].late.is_none()) {
         return no("shared-copy", format!("texture {i} of pass {k} is not in shared memory"));
     }
     let job = super::prepare_as(m, &ui, &Pictures { target: no("shared-none", "it lands"), ..pics }, p.rec, blank)?;
@@ -133,7 +180,12 @@ pub struct Wants {
 /// The row's jobs as [`land`] will make them, of which nothing is sent: for their slots ([`crate::uisession::Session::make_room`]). `places`: each buffer and its number.
 pub fn wants(m: &Maker, row: &Row, passes: &[Pass], places: &[(Buffer, u64)], make: &mut dyn FnMut(usize) -> Result<Ui, No>) -> Result<Vec<Wants>, No> {
     passes.iter().enumerate().map(|(k, p)| {
-        let job = job(m, row, p, k, &|b| (&places[b].0, places[b].1), make(k)?, true)?;
+        let mut ui = make(k)?;
+        with_levels(p.rec, p.plan, &row.steps[k], &mut ui, &mut |t, all| {
+            let bpp = uipass::texel_bytes(t.pixel_format as u32).ok_or_else(|| No("ui-texture-format".into(), format!("{}", t.pixel_format)))?;
+            Ok(vec![0; crate::uimips::rows_bytes(t.width as u32, t.height as u32, all.len() as u32, bpp) as usize])
+        })?;
+        let job = job(m, row, p, k, &|b| (&places[b].0, places[b].1), ui, true)?;
         let clear = job.textures.iter().map(|t| (t.0, t.1.len() as u64)).chain(job.texels.iter().map(|t| (t.va, (t.bytes.len() as u64).next_multiple_of(0x1000)))).collect();
         Ok(Wants { desc: job.desc, snap: job.snap, clear })
     }).collect()
@@ -158,16 +210,25 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
         }
         for (k, (p, s)) in passes.iter().zip(&row.steps).enumerate() {
             let place = &places[s.buffer];
+            if k > 0 && s.group > row.steps[k - 1].group {
+                // The CPU reads what the group before drew. That takes its time, and the turn may be gone by then.
+                if let Some(&t) = sent.last() { exec.ui_wait(t).map_err(|e| Stop::Fault(format!("{e:?}")))?; }
+                turn.wait(Duration::ZERO).map_err(|e| No("shared-fence".into(), format!("between two groups: {e}")))?;
+                lap("group");
+            }
             let at = |b: usize| (&places[b].at, places[b].id);
-            let job = job(m, row, p, k, &at, make(k)?, false)?;
+            let mut ui = make(k)?;
+            with_levels(p.rec, p.plan, s, &mut ui, &mut |t, all| levels_of(row, places, cpu, k, t, all))?;
+            let job = job(m, row, p, k, &at, ui, false)?;
             // The jobs wait for each other on the GPU. All other jobs of this session go on as its settings say.
             let was = exec.ui_fences(true);
             waited.get_or_insert(was);
             if exec.ui_others_at_once() < passes.len() { return Err(No("row-slots".into(), format!("{} passes, and {} jobs at once", passes.len(), exec.ui_others_at_once())).into()) }
             submit(k, &job)?;
-            let after: Vec<u64> = s.after.iter().map(|&j| sent[j]).collect();
-            // The buffer's first job, or one that goes on in what the last left there.
-            let on = row.buffers[s.buffer].passes.iter().rfind(|j| **j < k).map(|&j| place.landing.on(sent[j]));
+            // The buffer's first job, or one that goes on in what the last left there: that is named in every case, and one of a group before is done.
+            let last = row.buffers[s.buffer].passes.iter().rfind(|j| **j < k).copied();
+            let after: Vec<u64> = s.after.iter().copied().chain(last.filter(|j| !s.after.contains(j))).map(|j| sent[j]).collect();
+            let on = last.map(|j| place.landing.on(sent[j]));
             let beside = crate::uisession::Beside { ta: &job.ta, textures: &job.textures, texels: &job.texels, landing: Some(on.as_ref().unwrap_or(&place.landing)), ..Default::default() };
             let t = exec.ui_lay(&crate::uisession::Job { desc: &job.desc, snap: &job.snap, fill: None, before: None, after: &after, anew: false, changes: crate::uipool::changes(&job.snap), source: None, onto: None,
                 unordered: false, beside }).map_err(step)?;
@@ -222,14 +283,14 @@ mod tests {
 
     /// A pass, whose picture it goes on in, and whose it reads.
     #[derive(Clone)]
-    struct Say { rec: Arc<PassRecord>, plan: Plan, ui: Ui, before: Option<usize>, reads: Option<usize>, covered: bool }
+    struct Say { rec: Arc<PassRecord>, plan: Plan, ui: Ui, before: Option<usize>, reads: Option<usize>, all: Vec<Option<usize>>, covered: bool }
 
     impl Say {
         /// Metal's `load`.
         fn of(c: &mut Case, load: u64) -> Say {
             c.rec.colors[0].load = load;
             let (rec, plan, ui) = c.made();
-            Say { rec, plan, ui, before: None, reads: None, covered: false }
+            Say { rec, plan, ui, before: None, reads: None, all: vec![], covered: false }
         }
         /// The same into RGBA16F.
         fn half(c: &mut Case, load: u64) -> Say {
@@ -249,13 +310,29 @@ mod tests {
             self.reads = Some(j);
             self
         }
+        /// It may read all levels of a 100x36 texture, and `drawn` says who drew which; `late`: what iDroid's copy of it holds, the levels one behind the other.
+        fn levels(mut self, drawn: &[Option<usize>], late: Option<Vec<u8>>) -> Say {
+            let i = self.at();
+            self = self.reads(0);
+            let t = Arc::make_mut(&mut self.rec).textures.get_mut(&3).unwrap();
+            t.mipmap_level_count = drawn.len() as u64;
+            t.late = late.map(|b| {
+                let (l, b) = (reims_vgpu_vulkan::offload::Late::default(), Arc::new(b));
+                l.recorded(reims_vgpu_vulkan::offload::LateBytes::new(b.as_ptr() as usize, b.len(), 400, b.clone()));
+                l.ready();
+                l
+            });
+            self.plan.levels[i] = drawn.len() as u32;
+            (self.reads, self.all) = (None, drawn.to_vec());
+            self
+        }
         fn on(self, j: usize) -> Say { Say { before: Some(j), ..self } }
         fn at(&self) -> usize { self.plan.textures.iter().position(|t| t.0 == 3).unwrap() }
     }
 
     fn planned(says: &[Say]) -> Result<Row, No> {
-        uirow::row(&says.iter().map(|s| Asked { rec: &s.rec, plan: &s.plan, shared: false, before: s.before, drawn: s.reads.map(|j| (s.at(), vec![Some(j)])).into_iter().collect(), covered: true }).collect::<Vec<_>>(),
-            Takes { screen: false, formats: true, levels: false, loads: true })
+        uirow::row(&says.iter().map(|s| Asked { rec: &s.rec, plan: &s.plan, shared: false, before: s.before, drawn: s.reads.map(|j| (s.at(), vec![Some(j)])).into_iter().chain((!s.all.is_empty()).then(|| (s.at(), s.all.clone()))).collect(), covered: true }).collect::<Vec<_>>(),
+            Takes { screen: false, formats: true, levels: true, loads: true })
     }
 
     /// The CPU, that may touch the landing buffers and nothing else.
@@ -432,6 +509,82 @@ mod tests {
             assert!(matches!(end, super::super::Landed::Drawn { .. }) && job.as_ref() == Some(&h.jobs[0]), "not the job of a landing by itself");
             let b = go(&c, &[clears.clone(), clears.clone()], How { shape, looks: vec![1, 2], ..WELL });
             assert!(h.jobs[1] == b.jobs[1] && g.jobs[0] == b.jobs[0], "a pass into BGRA8 is another beside RGBA16F");
+        }
+    }
+
+    /// Two levels drawn by the row and a pass that may read both: a group ends before it, the CPU puts the levels together out of the two buffers, and the job holds them as the vendor would have placed them. A
+    /// level the row did not draw comes out of iDroid's copy. A pass that goes on in a picture of the group before finds what was left there.
+    #[test]
+    fn a_reader_of_levels_begins_a_group() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::row::tests::a_reader_of_levels_begins_a_group") { return }
+        let (Some(mut c), Some(mut d)) = (case(100, 36, 128), case(50, 18, 128)) else { return };
+        let (top, small, loads) = (Say::of(&mut c, 2), Say::of(&mut d, 2), Say::of(&mut c, 1));
+        let all = |a: u8, b: u8| [vec![a; 400 * 36], vec![b; 200 * 18]].concat();
+        // The levels lie in the job, placed.
+        let holds = |job: &Words, levels: &[u8]| {
+            let want = crate::uimips::place(levels, 100, 36, 2, 4).unwrap();
+            let want: Vec<u32> = want.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+            job.0.iter().any(|b| b.words.windows(want.len()).step_by(0x400).any(|w| w == want))
+        };
+        let source = top.rec.textures[&3].shared.unwrap().fd;
+        let says = [top.clone(), small.clone().reads(0), top.clone().levels(&[Some(0), Some(1)], None)];
+        let row = planned(&says).unwrap();
+        assert_eq!(row.steps.iter().map(|s| (s.group, s.after.clone())).collect::<Vec<_>>(), [(0, vec![]), (0, vec![0]), (1, vec![])]);
+        let g = go(&c, &says, How { looks: vec![0x11, 0x22, 1, 2, 3], ..WELL });
+        assert!(matches!(&g.end, Landed::Drawn(d) if d.iter().map(|d| d.ours[0]).eq([1, 2, 3])), "{}", told(&g.end));
+        assert_eq!(g.order, format!("fill fill fill wait import {source} import 70 wait kick import 70 import 71 wait kick wait look look import 72 wait kick done Untouched look look look"));
+        assert_eq!((g.behind, g.free), (vec![false, true, false], 4), "the CPU waited, so the GPU does not");
+        assert!(holds(&g.jobs[2], &all(0x11, 0x22)) && !holds(&g.jobs[2], &all(0x22, 0x11)));
+        println!("KIND a row of two groups: {}", g.order);
+
+        // The second level is iOS's, and comes with the copy.
+        let says = [top.clone(), top.clone().levels(&[Some(0), None], Some(all(0x66, 0x77)))];
+        let g = go(&c, &says, How { looks: vec![0x11, 1, 2], ..WELL });
+        assert!(matches!(g.end, Landed::Drawn(_)) && holds(&g.jobs[1], &all(0x11, 0x77)), "{} {}", told(&g.end), g.order);
+        assert_eq!(g.order.matches("look").count(), 3);
+
+        // It goes on in the first picture, a group later.
+        let says = [top.clone(), top.clone(), loads.clone().on(0).levels(&[Some(1), None], Some(all(0x66, 0x77)))];
+        let g = go(&c, &says, How { looks: vec![0x11, 1, 2], ..WELL });
+        assert!(matches!(g.end, Landed::Drawn(_)) && holds(&g.jobs[2], &all(0x11, 0x77)), "{} {}", told(&g.end), g.order);
+        assert_eq!(g.imported.iter().filter(|x| x.0 == 70 && x.1 == RELOCATED_TARGET_VA).count(), 2);
+
+        // By name, before Vulkan is asked.
+        let class = |says: &[Say], row: &Row| { let g = go_in(&c, says, row, WELL, &|seen| Box::new(fake(&seen))); assert!(!g.order.contains("wait"), "{}", g.order); match g.end { Landed::NotDrawn(n) => n.0, e => format!("{e:?}") } };
+        let says = [top.clone(), top.clone().levels(&[Some(0), None], None)];
+        assert_eq!(class(&says, &planned(&says).unwrap()), "row-levels");
+        let says = [top.clone(), small.clone().reads(0), top.clone().levels(&[Some(0), Some(1)], None)];
+        let mut same = planned(&says).unwrap();
+        same.steps[2].group = 0;
+        assert_eq!(class(&says, &same), "row-levels");
+        let mut back = planned(&says).unwrap();
+        back.steps[0].group = 2;
+        assert_eq!(class(&says, &back), "row-order");
+    }
+
+    /// The failure cases between two groups. No job of the second goes, the word is "untouched", and no picture is looked at for the compare.
+    #[test]
+    fn whatever_fails_between_two_groups_leaves_the_row_to_vulkan() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::row::tests::whatever_fails_between_two_groups_leaves_the_row_to_vulkan") { return }
+        let (Some(mut c), Some(mut d)) = (case(100, 36, 128), case(50, 18, 128)) else { return };
+        let (top, small) = (Say::of(&mut c, 2), Say::of(&mut d, 2));
+        let says = [top.clone(), small.reads(0), top.levels(&[Some(0), Some(1)], None)];
+        let row = planned(&says).unwrap();
+        let well = || How { looks: vec![0x11, 0x22, 1], ..WELL };
+        type Turns<'a> = &'a dyn Fn(Seen) -> Box<dyn Turn>;
+        let usual: Turns = &|seen| Box::new(fake(&seen));
+        let leaves: Turns = &|seen| Box::new(Leaves(fake(&seen), 4.into()));
+        let later: Turns = &|seen| Box::new(Leaves(fake(&seen), 5.into()));
+        let f = crate::iosgpu::UNWRITTEN;
+        for (what, how, turn, class, looks) in [("the turn is lost between two groups", well(), leaves, "shared-fence", 0), ("the turn is lost while the levels are placed", well(), later, "shared-job", 2),
+            ("the second group's job is refused", How { stops: 2, ..well() }, usual, "told", 2), ("a level's job was dropped", How { looks: vec![0x11, f, 1], ..well() }, usual, "row-dropped", 2), ("no fence", How { hangs: true, ..well() }, usual, "over", 0)] {
+            let g = go_in(&c, &says, &row, how, turn);
+            let got = match &g.end { Landed::NotDrawn(n) => n.0.as_str(), Landed::Over(_) => "over", Landed::Drawn(_) => "drawn" };
+            assert_eq!(got, class, "{what}: {:?} {}", g.end, g.order);
+            assert_eq!((g.order.matches("kick").count(), g.order.matches("look").count()), (2, looks), "{what}: {}", g.order);
+            assert_eq!(g.ends, [if class == "over" { TurnEnd::Broken } else { TurnEnd::Untouched }], "{what}");
+            assert_eq!(g.free == 4, class != "over", "{what}: {} free", g.free);
+            println!("KIND a row of two groups, {what}: {}", g.order);
         }
     }
 

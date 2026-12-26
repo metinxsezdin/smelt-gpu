@@ -1,5 +1,5 @@
-//! The plan of a whole row in one turn (SHARED-TARGETS.md, 18, step 1): which buffer of ours each pass draws into, what it finds there, what it reads from which buffer, and whom it waits for. No GPU, no
-//! memory, no switch, and nothing calls it yet but its tests and `ui_census --whole`.
+//! The plan of a whole row in one turn (SHARED-TARGETS.md, 18, step 1): which buffer of ours each pass draws into, what it finds there, what it reads from which buffer, and whom it waits for. No GPU and no
+//! memory: `uilive::row` asks it, `uishared::row` draws by it, and `ui_census --whole` counts with it.
 //!
 //! Every picture the row draws (one level of one texture) has one buffer for the whole row, the screen like any other: nothing of iOS's is touched before the row's word. A pass that loads a picture draws on
 //! in its buffer; what the row did not draw was copied there ahead.

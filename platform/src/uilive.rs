@@ -2639,15 +2639,15 @@ pub fn install() {
     #[cfg(feature = "rows")]
     if std::env::var("SMELT_UI_ROW").is_ok_and(|v| v == "1") {
         if !uichain::wanted() || !uisession::on() { say!("rows: off: SMELT_UI_ROW needs SMELT_UI_CHAIN=1 and SMELT_UI_SESSION=1") } else {
-            let takes = |loads, formats, screen| Some(crate::uirow::Takes { loads, screen, formats, levels: false });
-            if let Some(any) = std::env::var("SMELT_UI_ROW_ANY").ok().and_then(|v| match v.as_str() { "1" => takes(false, false, false), "2" => takes(true, false, false), "3" => takes(true, true, false), "4" => takes(true, true, true), _ => None }) && let Some(u) = UI.get() {
+            let takes = |loads, formats, screen, levels| Some(crate::uirow::Takes { loads, screen, formats, levels });
+            if let Some(any) = std::env::var("SMELT_UI_ROW_ANY").ok().and_then(|v| match v.as_str() { "1" => takes(false, false, false, false), "2" => takes(true, false, false, false), "3" => takes(true, true, false, false), "4" => takes(true, true, true, false), "5" => takes(true, true, true, true), _ => None }) && let Some(u) = UI.get() {
                 let most = std::env::var("SMELT_UI_ROW_MOST_US").ok().and_then(|v| v.trim().parse().ok());
                 { let mut s = u.state(); (s.rows.any, s.rows.most_us) = (Some(any), most); }
                 match most {
                     Some(us) => say!("rows: such a row may hold Vulkan for {us} us, by this run's times of its passes (SMELT_UI_ROW_MOST_US)"),
                     None => say!("rows: none of any pictures is asked for: nobody said how long one may hold Vulkan (SMELT_UI_ROW_MOST_US)"),
                 }
-                say!("rows: of any pictures that land, one buffer for each{}{}{} (SMELT_UI_ROW_ANY)", if any.loads { ", passes that load too" } else { "" }, if any.formats { ", BGRA8 and RGBA16F in one row" } else { "" }, if any.screen { ", the screen into a buffer like the others" } else { "" });
+                say!("rows: of any pictures that land, one buffer for each{}{}{}{} (SMELT_UI_ROW_ANY)", if any.loads { ", passes that load too" } else { "" }, if any.formats { ", BGRA8 and RGBA16F in one row" } else { "" }, if any.screen { ", the screen into a buffer like the others" } else { "" }, if any.levels { ", and readers of several levels, each in a group of its own" } else { "" });
             }
             if std::env::var("SMELT_UI_ROW_DONTCARE").is_ok_and(|v| v == "1") && let Some(u) = UI.get() {
                 u.state().rows.dontcare = true;
@@ -4262,15 +4262,16 @@ pub(crate) mod tests {
         let Some((p, mut found)) = fixed() else { return println!("SKIP: no grabs") };
         found.colour0 = Some(0);
         // The pictures: A, B, and S, the one that was there before.
-        const SIZES: [(u64, u64); 3] = [(100, 36), (64, 48), (48, 40)];
+        const SIZES: [(u64, u64); 3] = [(100, 36), (50, 18), (48, 40)];
         const SCREEN_FD: i32 = 95;
         // B in RGBA16F, whose pipeline is another one.
         let halved = { let mut q = (*p).clone(); q.colors[0].1 = RGBA16F; Arc::new(q) };
         // S lies in shared memory, as the screen does; it lands like the others, and that memory is nobody's to touch.
-        for (hangs, both, screen) in [(false, false, false), (true, false, false), (false, true, false), (false, true, true), (true, false, true)] {
+        // The last pass may read two levels of one texture, A and B: it begins a group of its own.
+        for (hangs, both, screen, levels) in [(false, false, false, false), (true, false, false, false), (false, true, false, false), (false, true, true, false), (true, false, true, false), (false, false, true, true), (true, false, false, true)] {
         let format = |of: usize| if both && of == 1 { RGBA16F } else { BGRA8 };
         let bpp = |of: usize| bytes_of(format(of)) as u64;
-        let takes = Takes { loads: true, screen, formats: both, levels: false };
+        let takes = Takes { loads: true, screen, formats: both, levels };
         let size = |of: usize| (780 * bpp(of) * 1740).next_multiple_of(0x10000);
         // Of which picture, whether it loads, and whose it reads: else what `record` has, a texture from outside.
         let pass = |of: usize, load: bool, reads: Option<usize>| {
@@ -4283,15 +4284,27 @@ pub(crate) mod tests {
             if let Some(from) = reads { r.textures.insert(3, texture(format(from), SIZES[from].0, SIZES[from].1)); }
             r
         };
-        let four = || [pass(0, false, None), pass(1, false, Some(0)), pass(0, true, None), pass(2, true, Some(1))];
+        let four = || {
+            let mut four = [pass(0, false, None), pass(1, false, Some(0)), pass(0, true, None), pass(2, true, Some(if levels { 0 } else { 1 }))];
+            if levels {
+                let t = four[3].textures.get_mut(&3).unwrap();
+                t.mipmap_level_count = 2;
+                // Its sampler reads between levels; and the copy of the texture that a pass drawn by itself would have.
+                t.late = Some(late(vec![7; (100 * 36 + 50 * 18) * 4], 400));
+                four[3].cmds.iter_mut().for_each(|c| if let RecCmd::FragmentSampler { filters, .. } = c { *filters = Some([1, 1, 2]) });
+            }
+            four
+        };
         const BEFORES: [Option<usize>; 4] = [None, None, Some(0), None];
         const OF: [usize; 4] = [0, 1, 0, 2];
         let row = |at: u64, afters: &[Late], keep: &Arc<dyn std::any::Any + Send + Sync>, twice: bool| offload::RowRecord { passes: four().into_iter().enumerate().map(|(k, mut r)| {
             let of = OF[k];
             (r.after, r.before) = (afters.get(of).cloned(), None);
             r.textures.get_mut(&1).unwrap().late = None;
-            let drawn = match k { 1 => vec![offload::RowSource { texture: 3, levels: vec![Some(0)] }], 3 => vec![offload::RowSource { texture: 3, levels: vec![Some(1)] }], _ => vec![] };
+            let drawn = match k { 1 => vec![offload::RowSource { texture: 3, levels: vec![Some(0)] }], 3 => vec![offload::RowSource { texture: 3, levels: if levels { vec![Some(2), None] } else { vec![Some(1)] } }], _ => vec![] };
             if !drawn.is_empty() { r.textures.get_mut(&3).unwrap().late = None }
+            // A row with its pictures' copies (`afters`) is one that has its turn, and there iDroid's copy of the texture whose second level the row did not draw is too.
+            if levels && k == 3 && !afters.is_empty() { r.textures.get_mut(&3).unwrap().late = Some(late(vec![7; (100 * 36 + 50 * 18) * 4], 400)) }
             let fd = LANDING_FD + if twice && k == 2 { 3 } else { of as i32 };
             r.landing = Some(Arc::new(offload::RecLanding { memory: offload::LateDmaBuf { id: fd as u64, fd, offset: 0, size: size(of) }, bytes_per_row: 780 * bpp(of), rows: 1740, loaded: of == 2, keep: keep.clone() }));
             offload::RowPass { seq: at + k as u64, record: Arc::new(r), drawn, #[cfg(feature = "pictures")] before: BEFORES[k] }
@@ -4335,7 +4348,7 @@ pub(crate) mod tests {
             ui.state().rows.any = Some(takes);
             assert!(!ask(&ui) && refused("row-long") == 1, "{:?}", ui.state().counts.refused);
             ui.state().rows.most_us = Some(3999);
-            for (off, name) in [(Takes { loads: false, ..takes }, "row-load"), (Takes { formats: false, ..takes }, "row-format"), (Takes { screen: false, ..takes }, "row-screen")] {
+            for (off, name) in [(Takes { loads: false, ..takes }, "row-load"), (Takes { formats: false, ..takes }, "row-format"), (Takes { screen: false, ..takes }, "row-screen"), (Takes { levels: false, ..takes }, "row-levels")] {
                 if off == takes { continue }
                 ui.state().rows.any = Some(off);
                 let was = refused(name);
@@ -4389,6 +4402,8 @@ pub(crate) mod tests {
             let mut slots = gpu.ui_room_changed();
 
             let mut runs = vec![("good", [1, 0, 0], 4), ("a picture that is as it was", [1, 1, 0], 4), ("two buffers for one picture", [1, 1, 0], 0), ("a slot is gone since", [1, 1, 0], 0), ("a picture nobody drew", [1, 1, 1], 4)];
+            // Between two groups the CPU sees that a level is as we filled it: the last pass is not sent, and nothing is compared.
+            if levels { *runs.last_mut().unwrap() = ("a picture nobody drew", [1, 1, 0], 3) }
             if hangs { runs = vec![("no fence", [0, 0, 0], 1)] }
             for (what, want, kicks) in runs {
                 std::thread::sleep(Duration::from_millis(260));
@@ -4430,10 +4445,10 @@ pub(crate) mod tests {
                 // What was drawn is held by nobody any more, but for what a job without an end may still write.
                 if hangs { assert!(Arc::strong_count(&keep) > 1) } else { while Arc::strong_count(&keep) > 1 { assert!(Instant::now() < until, "{what}: held"); std::thread::sleep(Duration::from_millis(5)) } }
                 if !hangs && n == 4 { assert!(!ui.state().rows.times.beyond.is_empty(), "how long it held Vulkan counts for the next") }
-                println!("KIND a row of any pictures{}, {what}: {did}", match (both, screen) { (true, true) => " in both formats, the screen with them", (true, false) => " in both formats", (false, true) => ", the screen with them", _ => "" });
+                println!("KIND a row of any pictures{}, {what}: {did}", match (both, screen) { _ if levels => ", its last a reader of levels", (true, true) => " in both formats, the screen with them", (true, false) => " in both formats", (false, true) => ", the screen with them", _ => "" });
             }
             std::thread::sleep(Duration::from_millis(260));
-            assert!(!ask(&ui), "no row any more");
+            if levels && !hangs { assert_eq!(refused("row-dropped"), 1) } else { assert!(!ask(&ui), "no row any more") }
             *FREE_MB.lock().unwrap() = None;
             BEFORE.lock().unwrap().clear();
         }

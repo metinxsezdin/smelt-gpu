@@ -2,7 +2,7 @@
 //! each clear and draw into another level of one texture. iDroid says which passes are a row and asks once ([`Ui::row_asked`]); then our thread has all of them and their one turn
 //! ([`Worker::row`]). Vulkan draws them whatever comes of it, and each picture of ours is compared with its level.
 //! With `SMELT_UI_ROW_ANY=1` a row may be any passes next to each other whose pictures land, each picture in one buffer (SHARED-TARGETS.md, 18, step 2), those of undefined contents too; with `=2` also passes that
-//! load (step 3), with `=3` also BGRA8 and RGBA16F in one row (step 5). None of them is asked for without `SMELT_UI_ROW_MOST_US`, the longest that one may hold Vulkan ([`Times`]). [`uirow`] says how such a row is drawn. iDroid gives them with `SMELT_SHARED_ROWS_TAKE` (cargo feature `pictures`); until it does, rows are the levels of one texture as before.
+//! load (step 3), with `=3` also BGRA8 and RGBA16F in one row (step 5), with `=4` also the screen (step 4), with `=5` also readers of several levels (step 6). None of them is asked for without `SMELT_UI_ROW_MOST_US`, the longest that one may hold Vulkan ([`Times`]). [`uirow`] says how such a row is drawn. iDroid gives them with `SMELT_SHARED_ROWS_TAKE` (cargo feature `pictures`); until it does, rows are the levels of one texture as before.
 //! With `SMELT_UI_ROW_DONTCARE=1` one of them may leave its target's old contents undefined: it is drawn as a clear to zero, once an equal copy of just these draws had every pixel written.
 
 use super::*;
@@ -320,8 +320,8 @@ impl Ui {
     }
 }
 
-/// Which textures of a pass the row drew, and into which buffer.
-fn drawn_by(s: &uirow::Step) -> BTreeMap<usize, usize> { s.reads.iter().filter_map(|(&i, r)| if let Read::Picture(b) = r { Some((i, *b)) } else { None }).collect() }
+/// Which textures of a pass the row drew, and into which buffer: of several levels the first of them.
+fn drawn_by(s: &uirow::Step) -> BTreeMap<usize, usize> { s.reads.iter().filter_map(|(&i, r)| Some((i, match r { Read::Picture(b) => *b, Read::Levels(all) => all.iter().flatten().copied().next()? }))).collect() }
 
 /// The pass as its job is made of it. `blank`: to be laid out and not drawn, so what is not there yet does not matter.
 fn describe(t: &super::Taken, made: &[uipass::Pipe], drawn: &BTreeMap<usize, usize>, samplers: Vec<Sampler>, blank: bool) -> Result<uipass::Ui, No> {
@@ -461,6 +461,7 @@ impl Worker {
                 let last = |b: usize| t.row.buffers[b].passes.iter().rfind(|j| **j < k);
                 let reads: String = drawn[k].values().filter_map(|&b| last(b)).map(|of| format!(", {k} reads {of}")).collect();
                 let on = match s.begin { uirow::Begin::Clear => String::new(), uirow::Begin::Ahead => ", loads what was copied ahead".into(), uirow::Begin::On => format!(", goes on after {}", last(s.buffer).map_or(0, |j| *j)) };
+                let on = if k > 0 && s.group > t.row.steps[k - 1].group { format!("{on}, and begins group {}: the CPU placed the levels it reads", s.group) } else { on };
                 say!("row: pass {} {}x{} level {} {}: {} draws, {} triangles{reads}{on}", p.seq, q.width, q.height, q.level, q.shape, q.draws.len(), uipass::triangles(&q.draws));
             }
             say!("{what}: turn: {steps}");
