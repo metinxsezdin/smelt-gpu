@@ -441,7 +441,7 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
 }
 
 /// `anew`: past the kept jobs ([`crate::uisession::make_anew`]).
-fn prepare_as(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>, anew: bool) -> Result<Prepared, No> {
+pub(crate) fn prepare_as(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>, anew: bool) -> Result<Prepared, No> {
     let refused = |e: &str| crate::uilive::no_of(e);
     let Laid { kicker, outside, textures, texels } = lay(m, ui, pics, keep)?;
     // What still goes through the job: the texels of what is not mapped.

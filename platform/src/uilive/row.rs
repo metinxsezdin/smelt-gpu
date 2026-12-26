@@ -24,6 +24,12 @@ pub(super) struct Rows {
     /// `SMELT_UI_ROW_MOST_US`: how long such a row may hold Vulkan, by [`Times`]. None: nobody said it, and no such row goes. There is no default: the number is the user's.
     pub most_us: Option<u64>,
     pub times: Times,
+    /// The slots of the last row that found all of its own, or got them.
+    pub room: Option<Ready>,
+    /// As our thread saw it last: [`uisession::Session::room_changed`].
+    pub changed: u32,
+    /// How often slots were made for a row, and when last.
+    rooms: (u32, Option<Instant>),
     /// The [`outline`] of such a pass that kept a row back for want of that copy. Asked for the next time it comes: when a row is asked for, the ends of its passes are over.
     pub look: Option<String>,
     /// Those whose jobs were all sent.
@@ -36,7 +42,7 @@ pub(super) struct Rows {
 }
 
 /// The steps of a job by copies that a pass of a row has too: made, laid, given to the kernel, and drawn. What it copies, looks at and compares a row does not do while Vulkan waits. Not in it, and only in what rows
-/// took beyond it: the reading of the passes' buffers, which here is one with the wait for the copies. A new slot, 7 to 12 ms, is counted by itself ([`Times::there`]).
+/// took beyond it: the reading of the passes' buffers, which here is one with the wait for the copies. A new slot, 7 to 12 ms, is never made then ([`Room`]).
 pub(super) const TAKES_TIME: [&str; 11] = ["samplers", "build", "finish", "check", "slot", "write", "bring", "after", "before-kick", "kick", "gpu"];
 /// So many of the last jobs of a shape count, and so many of the last rows.
 const JOBS: usize = 8;
@@ -50,28 +56,19 @@ pub(super) struct Times {
     pub shapes: BTreeMap<String, std::collections::VecDeque<u64>>,
     /// What each of the last rows held Vulkan beyond that: the asking, the waking, the reading of its buffers.
     pub beyond: std::collections::VecDeque<u64>,
-    /// How many slots there are for jobs into a buffer that is not theirs, as when our thread last looked, and the longest that making a slot took. A row with more passes makes the others while Vulkan waits.
-    pub there: usize,
-    pub slot: u64,
 }
 
 impl Times {
-    /// A job by copies: what it took of [`TAKES_TIME`], and making its slot, if it had to.
-    pub fn job(&mut self, shape: &str, us: u64, slot: u64) {
-        self.slot = self.slot.max(slot);
+    /// A job by copies: what it took of [`TAKES_TIME`].
+    pub fn job(&mut self, shape: &str, us: u64) {
         let v = self.shapes.entry(shape.into()).or_default();
         v.push_back(us);
         if v.len() > JOBS { v.pop_front(); }
     }
 
-    /// The passes and the slots they lack. Err: the place of one whose shape has no time yet.
+    /// The passes alone. Err: the place of one whose shape has no time yet.
     fn passes<'a>(&self, shapes: impl Iterator<Item = &'a str>) -> Result<u64, usize> {
-        let (mut n, mut all) = (0usize, 0u64);
-        for s in shapes {
-            all += self.shapes.get(s).and_then(|v| v.iter().max()).copied().ok_or(n)?;
-            n += 1;
-        }
-        Ok(all + n.saturating_sub(self.there) as u64 * self.slot)
+        shapes.enumerate().map(|(k, s)| self.shapes.get(s).and_then(|v| v.iter().max()).copied().ok_or(k)).sum()
     }
 
     /// A row of such passes, with what the last rows took beyond theirs.
@@ -83,6 +80,53 @@ impl Times {
         self.beyond.push_back(us.saturating_sub(sum));
         if self.beyond.len() > LAST { self.beyond.pop_front(); }
     }
+}
+
+/// How often slots are made for a row in this process, and the time between two.
+const ROOMS: (u32, Duration) = (40, Duration::from_millis(if cfg!(test) { 20 } else { 2000 }));
+
+/// MB that must be free before the first slot of a row is made, and before each; under the second our slots for rows go back. As `picture` has them.
+const FREE: (u64, u64) = (1200, 700);
+
+/// MB that Android says are to be had. None: it does not say.
+fn free_mb() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(f) = &*super::tests::FREE_MB.lock().unwrap_or_else(|p| p.into_inner()) { return Some(f()) }
+    std::fs::read_to_string("/proc/meminfo").ok()?.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse::<u64>().ok().map(|kb| kb / 1024)
+}
+
+/// What of a pass's job says whether a slot takes it: its shape and pipelines, its size and format, and whether it loads.
+type Wanted = (String, Vec<usize>, (u32, u32), u64, bool);
+/// And of its buffer: the memory's bytes, those of a row, and the rows.
+type Lies = (u64, u64, u32);
+
+/// The jobs of a row whose slots were all there at once.
+#[derive(Debug)]
+pub(super) struct Ready {
+    jobs: Vec<Wanted>,
+    lies: Vec<Lies>,
+    /// [`Rows::changed`] then.
+    changed: u32,
+}
+
+fn jobs_of(s: &State, plans: &[Plan]) -> Result<Vec<Wanted>, No> { plans.iter().map(|p| Ok((p.shape.clone(), made_of(s, p)?, (p.width, p.height), p.format, p.load))).collect() }
+
+/// Known only once the row has its turn: iDroid makes the buffers for a row that was asked for.
+fn lies_of(row: &RowRecord) -> Result<Vec<Lies>, No> {
+    row.passes.iter().map(|r| r.record.landing.as_ref().map(|l| (l.memory.size, l.bytes_per_row, l.rows)).ok_or_else(|| No("landing-none".into(), format!("pass {} has no buffer", r.seq)))).collect()
+}
+
+/// A row that lacked nothing but slots: its jobs are made, nothing is sent, and each that finds no slot gets one. So none is made while Vulkan waits ([`uisession::Session::make_none`]).
+/// The first row of its kind had its turn for this alone, to tell how its buffers lie, and let Vulkan go on at once ([`Ui::row_given_as`]).
+pub(super) struct Room {
+    passes: Vec<super::Taken>,
+    row: uirow::Row,
+    jobs: Vec<Wanted>,
+    lies: Vec<Lies>,
+}
+
+impl Room {
+    pub(super) fn name(&self) -> String { format!("slots for a row of {} passes from {}", self.passes.len(), self.passes.first().map_or(0, |p| p.seq)) }
 }
 
 /// A row in our thread's hands.
@@ -153,7 +197,7 @@ impl Ui {
     fn row_of_any(&self, s: &mut State, row: &RowRecord, before: &[Option<usize>], plans: &[Plan], takes: Takes) -> Result<bool, No> {
         let n = row.passes.len();
         let Some(most) = s.rows.most_us else { return no("row-long", "nobody said how long a row may hold Vulkan (SMELT_UI_ROW_MOST_US)") };
-        if n > uisession::slots() { return no("row-slots", format!("{n} passes, and SMELT_UI_SLOTS lets {} jobs go at once", uisession::slots())) }
+        if n > uisession::ROOM_MOST { return no("row-slots", format!("{n} passes, and at most {} jobs go at once", uisession::ROOM_MOST)) }
         let drawing = planned(row, before, plans, takes)?;
         for (k, ((pass, p), step)) in row.passes.iter().zip(plans).zip(&drawing.steps).enumerate() {
             crate::turn::wanted_sources_but(&pass.record, p, &step.reads.keys().map(|&i| (i, 0)).collect())?;
@@ -171,7 +215,24 @@ impl Ui {
                 return Ok(false);
             }
         }
-        Ok(s.turn == Turn::Idle && !s.compiles.iter().any(|(_, c)| matches!(c, Compile::Asked(_))))
+        if s.turn != Turn::Idle || s.compiles.iter().any(|(_, c)| matches!(c, Compile::Asked(_))) { return Ok(false) }
+        // Last, for they are made for a row that lacks nothing else. One whose slots are not there is asked for now and then all the same: its turn tells how its buffers lie, and ends there.
+        let jobs = jobs_of(s, plans)?;
+        if s.rows.room.as_ref().is_some_and(|r| r.changed == s.rows.changed && r.jobs == jobs) { return Ok(true) }
+        let (many, last) = s.rows.rooms;
+        if many < ROOMS.0 && last.is_none_or(|at| at.elapsed() >= ROOMS.1) { return Ok(true) }
+        s.unproved("slots for its jobs");
+        Ok(false)
+    }
+
+    /// Has our thread make the slots that this row lacks. No turn is given until it has, for Vulkan would wait behind that.
+    fn ask_room(&self, s: &mut State, row: &RowRecord, plans: &[Plan], drawing: uirow::Row) -> Result<(), No> {
+        s.rows.rooms = (s.rows.rooms.0 + 1, Some(Instant::now()));
+        let (jobs, lies) = (jobs_of(s, plans)?, lies_of(row)?);
+        let passes = row.passes.iter().zip(plans).map(|(p, plan)| Ok(super::Taken { seq: p.seq, record: Arc::clone(&p.record), pipes: made_of(s, plan)?, plan: plan.clone(), buffers: Ok(vec![]) })).collect::<Result<Vec<_>, No>>()?;
+        if !self.send(Message::Room(Box::new(Room { passes, row: drawing, jobs, lies }))) { return no("ui-worker", "its thread ended") }
+        (s.turn, s.vulkan_waits) = (Turn::Taken, false);
+        Ok(())
     }
 
     /// Whether we take the whole row, on the guest's thread. `Ok(false)`: not now.
@@ -231,6 +292,19 @@ impl Ui {
             if !row.passes.last().is_some_and(|p| matches!(s.turn, Turn::Row(n, _) if n == p.seq)) { return }
             s.turn = Turn::Taken;
             let takes = s.rows.any.unwrap_or(LEVELS);
+            // The slots for a row of any pictures were made before, or this one's turn ends here.
+            if s.rows.any.is_some() && !s.rows.room.as_ref().is_some_and(|r| r.changed == s.rows.changed && lies_of(&row).is_ok_and(|l| l == r.lies) && row.passes.iter().map(|p| plan(&p.record, self.sampled)).collect::<Result<Vec<_>, No>>().and_then(|p| jobs_of(&s, &p)).is_ok_and(|j| j == r.jobs)) {
+                // Vulkan goes on; it waited as long as it takes to say so.
+                drop(turn);
+                s.unproved("slots for its jobs");
+                s.rows.last = None;
+                let asked = row.passes.iter().map(|p| plan(&p.record, self.sampled)).collect::<Result<Vec<_>, No>>().and_then(|plans| { let d = planned(&row, before, &plans, takes)?; self.ask_room(&mut s, &row, &plans, d) });
+                if let Err(why) = asked {
+                    (s.turn, s.vulkan_waits) = (Turn::Idle, false);
+                    s.refuse(why);
+                }
+                return;
+            }
             row.passes.iter().map(|p| plan(&p.record, self.sampled)).collect::<Result<Vec<_>, No>>().and_then(|plans| {
                 let drawing = planned(&row, before, &plans, takes)?;
                 let passes = row.passes.into_iter().zip(plans).map(|(p, plan)| Ok(super::Taken { seq: p.seq, record: p.record, pipes: made_of(&s, &plan)?, plan, buffers: Ok(vec![]) })).collect::<Result<Vec<_>, No>>()?;
@@ -246,6 +320,18 @@ impl Ui {
     }
 }
 
+/// Which textures of a pass the row drew, and into which buffer.
+fn drawn_by(s: &uirow::Step) -> BTreeMap<usize, usize> { s.reads.iter().filter_map(|(&i, r)| if let Read::Picture(b) = r { Some((i, *b)) } else { None }).collect() }
+
+/// The pass as its job is made of it. `blank`: to be laid out and not drawn, so what is not there yet does not matter.
+fn describe(t: &super::Taken, made: &[uipass::Pipe], drawn: &BTreeMap<usize, usize>, samplers: Vec<Sampler>, blank: bool) -> Result<uipass::Ui, No> {
+    let (rec, p) = (&t.record, &t.plan);
+    let buffers = crate::turn::buffers(rec, p, false)?;
+    if let Some(one) = p.one.filter(|_| !blank) { uichain::check(one, &p.draws, |i| fragment(&p.pipelines[i]), &buffers)? }
+    Ok(uipass::Ui { depth: None, width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| made[i].clone()).collect(),
+        draws: p.draws.clone(), buffers, textures: crate::turn::textures_as(rec, p, drawn, blank)?, samplers })
+}
+
 /// What a picture of ours says beside Vulkan's.
 enum Said {
     Equal(usize),
@@ -255,6 +341,64 @@ enum Said {
 }
 
 impl Worker {
+    /// The slots a row lacks, one after the other, as long as memory allows it. Nobody waits.
+    pub(super) fn room(&mut self, t: Room) -> Result<(), No> {
+        let (n, exec, began) = (t.passes.len(), Arc::clone(&self.kicker.exec), Instant::now());
+        let Room { passes: taken, row, jobs, lies } = t;
+        let short = |least: u64| free_mb().filter(|f| *f < least);
+        if let Some(f) = short(FREE.0) { return no("row-memory", format!("{f} MB free, and {} are wanted before slots for a row are made", FREE.0)) }
+        let wants = {
+            for (j, i) in taken.iter().flat_map(|p| p.pipes.iter().enumerate()) {
+                let Some(at) = &mut self.used[*i] else { return no("ui-room", format!("pipeline {j} made room for others since")) };
+                *at = Instant::now();
+            }
+            let samplers = taken.iter().map(|p| p.plan.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()).collect::<Result<Vec<_>, No>>()?;
+            let format = uipass::target_format(taken[0].plan.format).ok_or_else(|| No(format!("ui-target-format:{}", taken[0].plan.format), "no such target".into()))?;
+            let kicker = self.kicker.on(uipass::target_for(taken[0].plan.width, taken[0].plan.height), format);
+            let m = Maker { kicker: &kicker, base: &self.base, pipes: &self.pipes, reload: self.reload.as_ref(), rings: false };
+            let places = row.buffers.iter().map(|b| {
+                let l = taken[b.passes[0]].record.landing.as_ref().ok_or_else(|| No("landing-none".into(), "a pass has no buffer".into()))?;
+                Ok((Buffer { fd: l.memory.fd, offset: l.memory.offset, size: l.memory.size, bytes_per_row: l.bytes_per_row, rows: l.rows, loaded: l.loaded }, l.memory.id))
+            }).collect::<Result<Vec<_>, No>>()?;
+            let passes: Vec<Pass> = taken.iter().map(|p| Pass { rec: &p.record, plan: &p.plan, covered: p.plan.undefined }).collect();
+            let made = &self.made;
+            // What its buffers hold by now is as good as anything: only how the job lies in memory counts.
+            crate::uishared::row::wants(&m, &row, &passes, &places, &mut |k| describe(&taken[k], made, &drawn_by(&row.steps[k]), samplers[k].clone(), true))?
+        };
+        // iDroid gets its buffers back before the slow part.
+        drop(taken);
+        exec.ui_room_for(n);
+        let mut may = || match short(FREE.1) { Some(f) => Err(format!("refused: row-memory: {f} MB free, and {} are kept", FREE.1)), None => Ok(()) };
+        let mut trial = uisession::Trial { may: &mut may, clear: vec![], taken: vec![], made: 0 };
+        for w in &wants {
+            trial.clear.clone_from(&w.clear);
+            if let Err(e) = exec.ui_make_room((&w.desc, &w.snap), &mut trial) {
+                if !e.unsent() { self.ui.state().end(format!("slots for a row: {e:?}"), true) }
+                return no("row-room", format!("{} of {n} jobs have a slot, {} of them made now: {e:?}", trial.taken.len(), trial.made));
+            }
+        }
+        let changed = exec.ui_room_changed();
+        say!("row: slots for {n} jobs, {} of them made now, in {} us, and nobody waited; free {:?} MB", trial.made, began.elapsed().as_micros(), free_mb());
+        let mut s = self.ui.state();
+        (s.rows.changed, s.rows.room) = (changed, Some(Ready { jobs, lies, changed }));
+        Ok(())
+    }
+
+    /// After each thing our thread did: whether the slots for a row are still those, and memory for them.
+    pub(super) fn room_kept(&mut self) {
+        if self.ui.state().rows.any.is_none() { return }
+        let exec = &self.kicker.exec;
+        let have = self.ui.state().rows.room.is_some();
+        if have && let Some(f) = free_mb().filter(|f| *f < FREE.1) {
+            match exec.ui_give_back_room() {
+                Ok(n) => say!("row: {f} MB free: {n} slots for rows go back"),
+                Err(e) => self.ui.state().end(format!("slots for rows: {e:?}"), true),
+            }
+        }
+        let changed = exec.ui_room_changed();
+        self.ui.state().rows.changed = changed;
+    }
+
     /// Draws the row in its turn, lets Vulkan go on, and compares.
     pub(super) fn row(&mut self, t: &Taken) -> Result<(), No> {
         let (ui, n) = (Arc::clone(&self.ui), t.passes.len());
@@ -289,15 +433,9 @@ impl Worker {
         // Asked again: a copy since then may have shown a pixel left out.
         let covered: Vec<bool> = { let s = ui.state(); t.passes.iter().map(|p| p.plan.undefined && s.whole.get(&outline(&p.plan)).is_some_and(|w| w.0)).collect() };
         let passes: Vec<Pass> = t.passes.iter().zip(&covered).map(|(p, &covered)| Pass { rec: &p.record, plan: &p.plan, covered }).collect();
-        let drawn: Vec<BTreeMap<usize, usize>> = t.row.steps.iter().map(|s| s.reads.iter().filter_map(|(&i, r)| if let Read::Picture(b) = r { Some((i, *b)) } else { None }).collect()).collect();
+        let drawn: Vec<BTreeMap<usize, usize>> = t.row.steps.iter().map(drawn_by).collect();
         // In the turn: the commit has brought the buffers up to date, and only now the level a draw names is what the GPU will read.
-        let mut describe = |k: usize| {
-            let (rec, p) = (&t.passes[k].record, &t.passes[k].plan);
-            let buffers = crate::turn::buffers(rec, p, false)?;
-            if let Some(one) = p.one { uichain::check(one, &p.draws, |i| fragment(&p.pipelines[i]), &buffers)? }
-            Ok(uipass::Ui { depth: None, width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.passes[k].pipes.iter().map(|&i| made[i].clone()).collect(),
-                draws: p.draws.clone(), buffers, textures: crate::turn::textures_but(rec, p, &drawn[k])?, samplers: samplers[k].clone() })
-        };
+        let mut describe = |k: usize| describe(&t.passes[k], made, &drawn[k], samplers[k].clone(), false);
         // Counted here and said later: a line of the log takes 0.16 ms on the phone, and Vulkan waits.
         let (mut went, mut last) = (0, 0);
         let mut count = |k: usize, _: &Prepared| {
@@ -308,7 +446,10 @@ impl Worker {
             (went, last) = (went + 1, s.counts.submitted);
             Ok(())
         };
+        // Rows of any pictures had their slots made before ([`Room`]); if one is gone since, the row is Vulkan's.
+        let was = ui.state().rows.any.is_some().then(|| self.kicker.exec.ui_make_none(true));
         let end = crate::turn::land_row(&m, &t.row, &passes, &places, &mut describe, &*t.turn, self.cpu, &mut count);
+        if let Some(was) = was { self.kicker.exec.ui_make_none(was); }
         let (steps, waited) = crate::turn::steps();
         drop(passes);
         drop(places);
@@ -327,7 +468,6 @@ impl Worker {
             s.turns.waits.entry("row").or_default().push(waited);
             // One that broke off says nothing of a whole one.
             if went as usize == n { s.rows.times.held(t.passes.iter().map(|p| p.plan.shape.as_str()), waited) }
-            s.rows.times.there = self.kicker.exec.ui_slots_for_others();
         }
         let ours = match end {
             Landed::NotDrawn(why) => {

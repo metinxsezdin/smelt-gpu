@@ -80,6 +80,65 @@ pub(crate) fn grid(at: &Buffer, (w, h): (u32, u32), bpp: u64) -> Vec<u64> {
     axis(h).into_iter().flat_map(|y| axis(w).into_iter().map(move |x| (x, y))).map(|(x, y)| y * at.bytes_per_row + x * bpp).collect()
 }
 
+/// The numbers of memories that stand for copies nobody made yet.
+const STAND_IN: u64 = 1 << 60;
+
+/// Pass `k`'s job, into its buffer and out of the others of the row. `at`: where a buffer lies, and its number. `blank`: to be laid out and not sent: past the kept jobs, and where a copy is not there yet something
+/// stands for its memory.
+fn job<'p>(m: &Maker, row: &Row, p: &Pass, k: usize, at: &dyn Fn(usize) -> (&'p Buffer, u64), mut ui: Ui, blank: bool) -> Result<Prepared, No> {
+    let s = &row.steps[k];
+    let place = at(s.buffer).0;
+    let format = uipass::target_format(p.plan.format).ok_or_else(|| No(format!("ui-target-format:{}", p.plan.format), "no such target".into()))?;
+    let full = (format != m.kicker.desc.target.format).then(|| m.kicker.on(uipass::TARGET, format));
+    let full = full.as_ref().unwrap_or(m.kicker);
+    let kicker = full.beside(place.target(&full.desc, (p.plan.width, p.plan.height))?);
+    let m = &Maker { kicker: &kicker, base: m.base, pipes: m.pipes, reload: m.reload, rings: false };
+    let drawn: BTreeMap<usize, usize> = s.reads.iter().filter_map(|(&i, r)| if let Read::Picture(b) = r { Some((i, *b)) } else { None }).collect();
+    let mut pics = pictures_but(p.rec, p.plan, &drawn)?;
+    // As a landing by itself (`uishared::land`): what the draws cover to the last pixel, over a clear to zero.
+    if p.plan.undefined { (ui.undefined, ui.clear) = (false, [0; 2]) }
+    if ui.load != p.plan.load { return no("row-load", format!("pass {k} is described as another than it was planned")) }
+    if ui.pipes.iter().any(|p| p.vert.is_some()) { return no("shared-vert", "a vertex program of ours draws beside Vulkan's picture only") }
+    for (&i, &b) in &drawn {
+        let (from, (there, id), t) = (&row.buffers[b], at(b), ui.textures.get_mut(i).ok_or_else(|| No("ui-texture".into(), "no such texture".into()))?);
+        let bpp = uipass::texel_bytes(from.format as u32).ok_or_else(|| No("ui-texture-format".into(), format!("{}", from.format)))? as u64;
+        // One picture in rows, whichever level of iOS's it stands for: asked for a further level, the GPU gives the only one there is (lodpic2 [phone]).
+        (t.format, t.width, t.height, t.levels, t.bytes) = (from.format as u32, from.size.0, from.size.1, 1, Arc::default());
+        pics.textures.insert(i, Picture { id: COPIES | id, fd: there.fd, size: there.size, row: (there.bytes_per_row / bpp) as u32, width: t.width, height: t.height, format: from.format, offset: 0 });
+    }
+    if blank {
+        for (i, t) in ui.textures.iter().enumerate().filter(|(_, t)| t.levels <= 1 && t.bytes.is_empty()) {
+            let bpp = uipass::texel_bytes(t.format).ok_or_else(|| No("ui-texture-format".into(), format!("{}", t.format)))? as u64;
+            pics.textures.entry(i).or_insert(Picture { id: STAND_IN | (k as u64) << 16 | i as u64, fd: -1, size: (t.width as u64 * bpp * t.height as u64).next_multiple_of(0x1_0000), row: t.width, width: t.width, height: t.height, format: t.format as u64, offset: 0 });
+        }
+    }
+    if let Some(i) = (0..p.plan.textures.len()).find(|i| !pics.textures.contains_key(i) && p.rec.textures[&p.plan.textures[*i].0].late.is_none()) {
+        return no("shared-copy", format!("texture {i} of pass {k} is not in shared memory"));
+    }
+    let job = super::prepare_as(m, &ui, &Pictures { target: no("shared-none", "it lands"), ..pics }, p.rec, blank)?;
+    if job.desc.layout.image_size != place.size {
+        return no("landing-length", format!("job {k} was laid for a target of {:#x} bytes, the buffer has {:#x}", job.desc.layout.image_size, place.size));
+    }
+    Ok(job)
+}
+
+/// What a job wants of its slot, and nothing of iDroid's.
+pub struct Wants {
+    pub desc: smelt_cmd::desc::Desc,
+    pub snap: smelt_cmd::snap::Snapshot,
+    /// Where its pictures and texels will lie: address and bytes.
+    pub clear: Vec<(u64, u64)>,
+}
+
+/// The row's jobs as [`land`] will make them, of which nothing is sent: for their slots ([`crate::uisession::Session::make_room`]). `places`: each buffer and its number.
+pub fn wants(m: &Maker, row: &Row, passes: &[Pass], places: &[(Buffer, u64)], make: &mut dyn FnMut(usize) -> Result<Ui, No>) -> Result<Vec<Wants>, No> {
+    passes.iter().enumerate().map(|(k, p)| {
+        let job = job(m, row, p, k, &|b| (&places[b].0, places[b].1), make(k)?, true)?;
+        let clear = job.textures.iter().map(|t| (t.0, t.1.len() as u64)).chain(job.texels.iter().map(|t| (t.va, (t.bytes.len() as u64).next_multiple_of(0x1000)))).collect();
+        Ok(Wants { desc: job.desc, snap: job.snap, clear })
+    }).collect()
+}
+
 /// Draws the row while Vulkan waits. `make(k)` describes pass `k`; it is asked when the pictures are ours, in order, and what it says of a texture the row drew does not count. `submit(k, ..)`
 /// right before job `k` goes. `m`'s kicker is of the full target; a pass into another format than it has gets one of its own.
 #[allow(clippy::too_many_arguments)]
@@ -99,36 +158,12 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
         }
         for (k, (p, s)) in passes.iter().zip(&row.steps).enumerate() {
             let place = &places[s.buffer];
-            let format = uipass::target_format(p.plan.format).ok_or_else(|| No(format!("ui-target-format:{}", p.plan.format), "no such target".into()))?;
-            let full = (format != m.kicker.desc.target.format).then(|| m.kicker.on(uipass::TARGET, format));
-            let full = full.as_ref().unwrap_or(m.kicker);
-            let kicker = full.beside(place.at.target(&full.desc, (p.plan.width, p.plan.height))?);
-            let m = &Maker { kicker: &kicker, base: m.base, pipes: m.pipes, reload: m.reload, rings: false };
-            let drawn: BTreeMap<usize, usize> = s.reads.iter().filter_map(|(&i, r)| if let Read::Picture(b) = r { Some((i, *b)) } else { None }).collect();
-            let mut pics = pictures_but(p.rec, p.plan, &drawn)?;
-            let mut ui = make(k)?;
-            // As a landing by itself (`uishared::land`): what the draws cover to the last pixel, over a clear to zero.
-            if p.plan.undefined { (ui.undefined, ui.clear) = (false, [0; 2]) }
-            if ui.load != p.plan.load { return Err(No("row-load".into(), format!("pass {k} is described as another than it was planned")).into()) }
-            if ui.pipes.iter().any(|p| p.vert.is_some()) { return Err(No("shared-vert".into(), "a vertex program of ours draws beside Vulkan's picture only".into()).into()) }
-            for (&i, &b) in &drawn {
-                let (from, there, t) = (&row.buffers[b], &places[b], ui.textures.get_mut(i).ok_or_else(|| No("ui-texture".into(), "no such texture".into()))?);
-                let bpp = uipass::texel_bytes(from.format as u32).ok_or_else(|| No("ui-texture-format".into(), format!("{}", from.format)))? as u64;
-                // One picture in rows, whichever level of iOS's it stands for: asked for a further level, the GPU gives the only one there is (lodpic2 [phone]).
-                (t.format, t.width, t.height, t.levels, t.bytes) = (from.format as u32, from.size.0, from.size.1, 1, Arc::default());
-                pics.textures.insert(i, Picture { id: COPIES | there.id, fd: there.at.fd, size: there.at.size, row: (there.at.bytes_per_row / bpp) as u32, width: t.width, height: t.height, format: from.format, offset: 0 });
-            }
-            if let Some(i) = (0..p.plan.textures.len()).find(|i| !pics.textures.contains_key(i) && p.rec.textures[&p.plan.textures[*i].0].late.is_none()) {
-                return Err(No("shared-copy".into(), format!("texture {i} of pass {k} is not in shared memory")).into());
-            }
-            let job = prepare(m, &ui, &Pictures { target: no("shared-none", "it lands"), ..pics }, p.rec)?;
-            if job.desc.layout.image_size != place.at.size {
-                return Err(No("landing-length".into(), format!("job {k} was laid for a target of {:#x} bytes, the buffer has {:#x}", job.desc.layout.image_size, place.at.size)).into());
-            }
+            let at = |b: usize| (&places[b].at, places[b].id);
+            let job = job(m, row, p, k, &at, make(k)?, false)?;
             // The jobs wait for each other on the GPU. All other jobs of this session go on as its settings say.
             let was = exec.ui_fences(true);
             waited.get_or_insert(was);
-            if exec.ui_slots() < passes.len() { return Err(No("row-slots".into(), format!("{} passes, and {} jobs at once", passes.len(), exec.ui_slots())).into()) }
+            if exec.ui_others_at_once() < passes.len() { return Err(No("row-slots".into(), format!("{} passes, and {} jobs at once", passes.len(), exec.ui_others_at_once())).into()) }
             submit(k, &job)?;
             let after: Vec<u64> = s.after.iter().map(|&j| sent[j]).collect();
             // The buffer's first job, or one that goes on in what the last left there.

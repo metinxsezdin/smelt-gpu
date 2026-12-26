@@ -914,6 +914,9 @@ enum Message {
     Pass(Box<Taken>),
     #[cfg(feature = "rows")]
     Row(Box<row::Taken>),
+    /// Slots for a row that was not asked for, for want of them.
+    #[cfg(feature = "rows")]
+    Room(Box<row::Room>),
 }
 
 impl Message {
@@ -1795,9 +1798,14 @@ impl Worker {
                     }
                 }
                 #[cfg(feature = "rows")]
-                Message::Row(t) => { let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.row(&t))); ui.finished(&t.name(), r) }
+                Message::Row(t) => { let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.row(&t))); self.room_kept(); ui.finished(&t.name(), r) }
+                #[cfg(feature = "rows")]
+                Message::Room(r) => { let (name, r) = (r.name(), std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.room(*r)))); self.room_kept(); ui.finished(&name, r) }
                 Message::Pass(t) => {
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.pass(&t)));
+                    // Before the next row is asked for, which is as soon as nobody has the turn.
+                    #[cfg(feature = "rows")]
+                    self.room_kept();
                     ui.finished(&format!("pass {}", t.seq), r);
                 }
             }
@@ -2064,12 +2072,7 @@ impl Worker {
         lap("compare");
         if bare > 0 { say!("submit {n}: {bare} of {count} pixels of a pass with undefined contents are covered by no draw: not compared") }
         #[cfg(feature = "rows")]
-        {
-            let there = self.kicker.exec.ui_slots_for_others();
-            let mut s = ui.state();
-            s.rows.times.job(&p.shape, uisession::took(&row::TAKES_TIME), uisession::took(&["new-slot"]));
-            s.rows.times.there = there;
-        }
+        ui.state().rows.times.job(&p.shape, uisession::took(&row::TAKES_TIME));
         if let Some(l) = uisession::line() { say!("submit {n}: {l}") }
         // What the pass changed. A pass that loads and changed nothing comes out equal although the GPU drew nothing.
         let earlier = before.as_deref().filter(|b| laid.is_none() && b.len() == theirs.len());
@@ -2767,6 +2770,9 @@ pub(crate) mod tests {
     /// The first landing buffer of the two tests that have any, and the bytes "the GPU" wrote into each. (Such a test is alone in its process.)
     #[cfg(feature = "turn")]
     const LANDING_FD: i32 = 70;
+    /// What the phone would say of its memory, if a test says it.
+    #[cfg(feature = "rows")]
+    pub(super) static FREE_MB: Mutex<Option<Box<dyn Fn() -> u64 + Send>>> = Mutex::new(None);
     #[cfg(feature = "turn")]
     static LANDED: Mutex<Vec<(usize, u8)>> = Mutex::new(Vec::new());
     /// How often a buffer was filled, which a landing does before it waits for its turn.
@@ -4001,7 +4007,7 @@ pub(crate) mod tests {
         for r in [record(&p, 100, 36, vec![]), { let mut r = record(&p, 34, 36, vec![]); let t = r.textures.get_mut(&1).unwrap(); (t.width, t.height, t.mipmap_level_count) = (68, 72, 4); r.level = 1; r }, { let mut r = record(&p, 100, 36, vec![]); r.colors[0].load = LOAD; r }] {
             let q = plan(&r, sampled).unwrap();
             ui.state().equal(&q.shape, &[0], &[SHOWN]);
-            ui.state().rows.times.job(&q.shape, 1000, 0);
+            ui.state().rows.times.job(&q.shape, 1000);
         }
         ui.state().rows.any = Some(crate::uirow::Takes { loads: true, screen: false, formats: false, levels: false });
         ui.state().rows.most_us = Some(u64::MAX);
@@ -4037,11 +4043,21 @@ pub(crate) mod tests {
             (3, loads(0x50), vec![(0, Clear, vec![]), (1, Clear, vec![0]), (0, On, vec![0, 1]), (2, Ahead, vec![1])], 9, [0, 3, 0]), (4, row(0x60), plain, 1, [0, 3, 1])] {
             let shade = passes[0].shade.unwrap();
             std::thread::sleep(Duration::from_millis(260));
-            { let mut l = seen.lock().unwrap(); l.order.clear(); l.behind.clear(); }
             SHADE.store(shade, Ordering::SeqCst);
             WRONG.store(wrong, Ordering::SeqCst);
-            kit.commit(&passes).finish();
             let until = Instant::now() + Duration::from_secs(60);
+            // The first of its kind finds no slots: its turn tells how iDroid's buffers lie, it is Vulkan's, and has the slots made. Its like goes.
+            let slots = |ui: &Ui| ui.state().turns.unproved.get("slots for its jobs").copied().unwrap_or(0);
+            loop {
+                { let mut l = seen.lock().unwrap(); l.order.clear(); l.behind.clear(); }
+                let was = slots(&ui);
+                kit.commit(&passes).finish();
+                if slots(&ui) == was { break }
+                assert!(Instant::now() < until, "{n}: {:?}", ui.state().counts.refused);
+                while ui.state().turn != Turn::Idle { assert!(Instant::now() < until); std::thread::sleep(Duration::from_millis(5)) }
+                assert!(seen.lock().unwrap().order.iter().all(|o| o != "kick"), "{n}: slots are made, and nothing is sent");
+                std::thread::sleep(Duration::from_millis(30));
+            }
             loop {
                 let (idle, sum, said) = { let s = ui.state(); (s.turn == Turn::Idle, s.rows.good + s.rows.nothing + s.rows.different, format!("{:?} {:?} {:?}", s.rows, s.counts.refused, s.turns.unproved)) };
                 if idle && sum == n { break }
@@ -4227,7 +4243,7 @@ pub(crate) mod tests {
         use crate::uirow::Takes;
         use crate::uishared::tests::kicker;
         use std::sync::atomic::{AtomicU32, Ordering};
-        if !uisession::tests::as_on_the_phone_with("uilive::tests::a_row_of_any_pictures_goes_the_whole_way", &[("SMELT_UI_SLOTS", "6")]) { return }
+        if !uisession::tests::as_on_the_phone_with("uilive::tests::a_row_of_any_pictures_goes_the_whole_way", &[("SMELT_UI_SLOTS", "3")]) { return }
         /// Vulkan draws the whole row once it may go on, and its copies are ready then: rows without gaps.
         struct Events { on: AtomicU32, after: Vec<(Late, Vec<u8>, usize)> }
         impl offload::TurnEvents for Events {
@@ -4289,6 +4305,7 @@ pub(crate) mod tests {
             let (k, seen) = kicker(&dir, &base, &[0, 1, 2, 0].iter().enumerate().map(|(i, &of)| (LANDING_FD + i as i32, size(of))).collect::<Vec<_>>(), hangs);
             seen.lock().unwrap().open = Some(Default::default());
             HALF_ALONE.store(false, std::sync::atomic::Ordering::Relaxed);
+            let gpu = Arc::clone(&k.exec);
             let settings = Settings { most: 60, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: both };
             let (mut exec, ui) = start_with(k, base, found.clone(), settings, Pipes::default(), Some(Reload([((BGRA8, 0), vec![1; 19])].into())));
             let (mut seq, keep) = (0, Arc::new(0u8) as Arc<dyn std::any::Any + Send + Sync>);
@@ -4305,13 +4322,12 @@ pub(crate) mod tests {
                 // Its job has left a time.
                 let shape = plan(&four()[0], sampled).unwrap().shape;
                 assert!(ui.state().rows.times.shapes[&shape].iter().all(|us| *us > 0) && !ui.state().rows.times.shapes[&shape].is_empty());
-                assert!(ui.state().rows.times.slot > 0 && ui.state().rows.times.there == 0, "a slot was made, and with a target of its own");
             }
             ui.state().rows.times = Default::default();
             let prove = |r: &PassRecord| { let p = plan(r, sampled).unwrap(); let i = (p.format == RGBA16F) as usize; ui.state().equal(&p.shape, &[i], &[SHOWN]) };
             prove(&four()[0]);
-            // The rows of one texture's levels, which are all there is without the switch, have a rule of their own against each.
-            assert!(!ask(&ui) && refused(if both { "row-format" } else { "row-reader" }) == 1, "off by default: {:?}", ui.state().counts.refused);
+            // The rows of one texture's levels, which are all there is without the switch, share the three slots with everything else.
+            assert!(!ask(&ui) && refused("row-slots") == 1, "off by default: {:?}", ui.state().counts.refused);
             // No number, no row.
             ui.state().rows.any = Some(takes);
             assert!(!ask(&ui) && refused("row-long") == 1, "{:?}", ui.state().counts.refused);
@@ -4331,7 +4347,7 @@ pub(crate) mod tests {
             }
             // Proved, but nobody knows how long they take; then a microsecond too long; then the user's number changed for it.
             assert!(!ask(&ui) && refused("row-long") == 1 && ui.state().turns.unproved.contains_key("a time of its shape"));
-            for r in four() { let p = plan(&r, sampled).unwrap(); let mut s = ui.state(); s.rows.times.shapes.remove(&p.shape); [400, 1000, 700].into_iter().for_each(|us| s.rows.times.job(&p.shape, us, 0)) }
+            for r in four() { let p = plan(&r, sampled).unwrap(); let mut s = ui.state(); s.rows.times.shapes.remove(&p.shape); [400, 1000, 700].into_iter().for_each(|us| s.rows.times.job(&p.shape, us)) }
             assert!(!ask(&ui) && refused("row-long") == 2 && ui.state().turn == Turn::Idle, "{:?}", ui.state().counts.refused);
             ui.state().rows.most_us = Some(u64::MAX);
             let mut other = row(9000, &[], &keep, false);
@@ -4339,7 +4355,37 @@ pub(crate) mod tests {
             assert!(!ui.row_asked_as(&other, &BEFORES[..1]) && refused("row-short") == 1 && ui.state().turn == Turn::Idle);
             drop(other);
 
-            let mut runs = vec![("good", [1, 0, 0], 4), ("a picture that is as it was", [1, 1, 0], 4), ("two buffers for one picture", [1, 1, 0], 0), ("a picture nobody drew", [1, 1, 1], 4)];
+            // Four passes, and three slots for all: theirs are made before, one at a time, while memory allows it, and nothing is sent. The row's turn tells how its buffers lie, and Vulkan goes on
+            // at once; it is not asked to wait while slots are made, for no turn is given then.
+            let (sent, mut left) = (seen.lock().unwrap().order.len(), Vec::new());
+            let made = |mbs: Vec<u64>| {
+                let n = AtomicU32::new(0);
+                *FREE_MB.lock().unwrap() = Some(Box::new(move || mbs[(n.fetch_add(1, Ordering::SeqCst) as usize).min(mbs.len() - 1)]));
+                std::thread::sleep(Duration::from_millis(260));
+                let was = gpu.ui_room_changed();
+                let r = row(9000, &[], &keep, false);
+                assert!(ui.row_asked_as(&r, &BEFORES), "{:?}", ui.state().counts.refused);
+                assert!(!ask(&ui), "one row at a time");
+                let events = Arc::new(Events { on: Default::default(), after: vec![] });
+                let (turns, id) = (offload::Turns::new(Duration::from_secs(60), true), Arc::new(0u8) as offload::TurnBufferId);
+                let turn = turns.give(9003, &r.passes[3].record, (false, true), &id, &|| Ok(events.clone() as _), &|_, _, _| Some(offload::TurnKind::Instead)).expect("a turn");
+                turn.cell().encoded();
+                ui.row_given_as(r, &BEFORES, turn);
+                let until = Instant::now() + Duration::from_secs(60);
+                // iDroid says it to Vulkan from a thread of its own.
+                while events.on.load(Ordering::SeqCst) == 0 { assert!(Instant::now() < until, "Vulkan goes on"); std::thread::sleep(Duration::from_millis(1)) }
+                while ui.state().turn != Turn::Idle { assert!(!ui.state().vulkan_waits && Instant::now() < until); std::thread::sleep(Duration::from_millis(2)) }
+                gpu.ui_room_changed() - was
+            };
+            left.push((made(vec![1199]), refused("row-memory"), refused("row-room")));
+            left.push((made(vec![1200, 700, 700, 699]), refused("row-memory"), refused("row-room")));
+            left.push((made(vec![1200]), refused("row-memory"), refused("row-room")));
+            // The two that the second time made are used by the third.
+            assert_eq!(left, [(0, 1, 0), (2, 1, 1), (2, 1, 1)]);
+            assert!(seen.lock().unwrap().order.len() == sent && !ui.state().turns.waits.contains_key("row"), "nothing is sent");
+            let mut slots = gpu.ui_room_changed();
+
+            let mut runs = vec![("good", [1, 0, 0], 4), ("a picture that is as it was", [1, 1, 0], 4), ("two buffers for one picture", [1, 1, 0], 0), ("a slot is gone since", [1, 1, 0], 0), ("a picture nobody drew", [1, 1, 1], 4)];
             if hangs { runs = vec![("no fence", [0, 0, 0], 1)] }
             for (what, want, kicks) in runs {
                 std::thread::sleep(Duration::from_millis(260));
@@ -4351,6 +4397,8 @@ pub(crate) mod tests {
                 seq += 4;
                 let r = row(seq - 3, &afters, &keep, what == "two buffers for one picture");
                 assert!(ui.row_asked_as(&r, &BEFORES), "{what}: {:?}", ui.state().counts.refused);
+                assert_eq!(gpu.ui_room_changed(), slots, "{what}: every row before found its slots");
+                if what == "a slot is gone since" { assert_eq!(gpu.ui_give_back_room().unwrap(), 4); gpu.ui_room_for(4) }
                 let limit = Duration::from_millis(if hangs { 400 } else { 60_000 });
                 let (turns, id) = (offload::Turns::new(limit, true), Arc::new(0u8) as offload::TurnBufferId);
                 let turn = turns.give(seq, &r.passes[3].record, (false, true), &id, &|| Ok(events.clone() as _), &|_, _, _| Some(offload::TurnKind::Instead)).expect("a turn");
@@ -4367,13 +4415,22 @@ pub(crate) mod tests {
                 let (rows, over, bad) = { let s = ui.state(); ([s.rows.good, s.rows.nothing, s.rows.different], s.over.clone(), s.counts.refused.clone()) };
                 assert_eq!((rows, over.is_some()), (want, hangs), "{what}: {over:?} {bad:?}");
                 if what == "two buffers for one picture" { assert_eq!(refused("row-landing"), 1) }
+                // None is made while Vulkan waits: the row is Vulkan's.
+                if what == "a slot is gone since" {
+                    assert_eq!((gpu.ui_room_changed(), refused("shared-job")), (slots + 4, 1), "{bad:?}");
+                    // They are made again: asked before the first and before each, said in the log, and then memory is short: all four go back. And again.
+                    assert_eq!((made(vec![1200, 700, 700, 700, 700, 700, 699]), gpu.ui_give_back_room().unwrap()), (8, 0));
+                    assert_eq!(made(vec![1200]), 4);
+                    slots = gpu.ui_room_changed();
+                }
                 // What was drawn is held by nobody any more, but for what a job without an end may still write.
                 if hangs { assert!(Arc::strong_count(&keep) > 1) } else { while Arc::strong_count(&keep) > 1 { assert!(Instant::now() < until, "{what}: held"); std::thread::sleep(Duration::from_millis(5)) } }
-                if !hangs && n == 4 { assert!(!ui.state().rows.times.beyond.is_empty() && ui.state().rows.times.there >= n as usize, "how long it held Vulkan counts for the next") }
+                if !hangs && n == 4 { assert!(!ui.state().rows.times.beyond.is_empty(), "how long it held Vulkan counts for the next") }
                 println!("KIND a row of any pictures{}, {what}: {did}", if both { " in both formats" } else { "" });
             }
             std::thread::sleep(Duration::from_millis(260));
             assert!(!ask(&ui), "no row any more");
+            *FREE_MB.lock().unwrap() = None;
             BEFORE.lock().unwrap().clear();
         }
         }
@@ -4386,19 +4443,12 @@ pub(crate) mod tests {
         let mut t = row::Times::default();
         let of = |t: &row::Times, v: &[&str]| t.row(v.iter().copied());
         assert_eq!(of(&t, &["a"]), Err(0));
-        [900, 100, 200].into_iter().for_each(|us| t.job("a", us, 0));
-        t.job("b", 50, 0);
+        [900, 100, 200].into_iter().for_each(|us| t.job("a", us));
+        t.job("b", 50);
         assert_eq!((of(&t, &["a", "b", "a"]), of(&t, &["a", "c"])), (Ok(1850), Err(1)));
         // What was long ago does not count for ever.
-        (0..8).for_each(|_| t.job("a", 300, 0));
+        (0..8).for_each(|_| t.job("a", 300));
         assert_eq!(of(&t, &["a", "b"]), Ok(350));
-        // The slots it lacks are made while Vulkan waits; what a row took of that does not count again when they are there.
-        t.job("a", 300, 9000);
-        t.there = 1;
-        assert_eq!((of(&t, &["a", "b"]), of(&t, &["a"])), (Ok(9350), Ok(300)));
-        t.held(["a", "b"].into_iter(), 9400);
-        t.there = 2;
-        assert_eq!(of(&t, &["a", "b"]), Ok(400));
         t.held(["a", "b"].into_iter(), 1350);
         t.held(["a", "b"].into_iter(), 200);
         assert_eq!(of(&t, &["b"]), Ok(1050));

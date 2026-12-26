@@ -265,6 +265,20 @@ pub struct Job<'a> {
     pub beside: Beside<'a>,
 }
 
+/// Jobs that are to go at once, tried one after the other ([`Session::make_room`]).
+pub struct Trial<'a> {
+    /// Asked before each slot that is made. An error: it is not, and nothing is over.
+    pub may: &'a mut dyn FnMut() -> Result<(), String>,
+    /// Where what the next one reads will lie in its address space: address and bytes.
+    pub clear: Vec<(u64, u64)>,
+    /// The slots that are taken, by their numbers, and how many were made.
+    pub taken: Vec<u32>,
+    pub made: usize,
+}
+
+/// The most slots for jobs that bring their target.
+pub const ROOM_MOST: usize = 32;
+
 /// Asked right before a kick whether the job may go. An error: it is not sent.
 pub type Ask<'a> = dyn Fn() -> Result<(), String> + 'a;
 
@@ -496,6 +510,12 @@ pub struct Session {
     kicks: std::collections::VecDeque<(u64, u64)>,
     /// A tool said that its kicks may wait for another driver ([`Session::let_kicks_wait_for_others`]).
     others: bool,
+    /// Slots for jobs that bring their target, and as many as this beside the others: [`Session::make_room`]. 0: they share `Settings::slots` with the others, first come, first served.
+    room: usize,
+    /// No more of them are made: [`Session::make_none`].
+    full: bool,
+    /// How often one of them came or went.
+    changed: u32,
     /// [`Session::let_one_be_dropped`].
     dropped: Option<u64>,
     /// [`Session::let_pixels_wait`].
@@ -529,7 +549,7 @@ impl Session {
 
     pub fn with(limits: Limits, settings: Settings) -> Session {
         eprintln!("smelt-hybrid: ui session: on, {settings:?}");
-        Session { slots: Vec::new(), limits, settings, rest: Arc::default(), tickets: 0, ended_ns: 0, over: None, made: 0, kicks: Default::default(), others: false, pixels: false, dropped: None }
+        Session { slots: Vec::new(), limits, settings, rest: Arc::default(), tickets: 0, ended_ns: 0, over: None, made: 0, kicks: Default::default(), others: false, pixels: false, dropped: None, room: 0, full: false, changed: 0 }
     }
 
     /// Whether every slot still believes what jobs say of where they wrote, and how many jobs the busiest had.
@@ -571,7 +591,36 @@ impl Session {
         }
     }
 
-    pub fn slots_for_others(&self) -> usize { self.slots.iter().filter(|s| s.target.is_none()).count() }
+    /// How many jobs that bring their target go at once.
+    pub fn others_at_once(&self) -> usize { if self.room > 0 { self.room } else { self.settings.slots } }
+
+    /// From now on up to `n` slots are for jobs that bring their target (at most [`ROOM_MOST`]), whatever the others have.
+    pub fn room_for(&mut self, n: usize) { self.room = self.room.max(n.min(ROOM_MOST)) }
+
+    /// Finds the slot that `job` would get, or makes it and writes the job there; **nothing is sent.** So when its like comes in a turn the slot is there. For several jobs that are to go at once the same `t`.
+    pub fn make_room(&mut self, open: &Open, (desc, snap): (&Desc, &Snapshot), t: &mut Trial) -> Result<(), ExecError> {
+        if self.room == 0 { return Err(ExecError::Region("no room was asked for".into())) }
+        self.lay_or_try(open, &Job { desc, snap, fill: None, before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside::default() }, Some(t)).map(drop)
+    }
+
+    /// While this is said, a job that brings its target and finds no slot is refused as `row-room`, and none is made. Returns what was said before.
+    pub fn make_none(&mut self, on: bool) -> bool { std::mem::replace(&mut self.full, on) }
+
+    /// How often a slot for jobs that bring their target came or went: what [`Session::make_room`] found holds as long as this stands still.
+    pub fn room_changed(&self) -> u32 { self.changed }
+
+    /// Gives those slots back that no job is in, with their memory, and how many. The others go on as before [`Session::room_for`].
+    pub fn give_back_room(&mut self) -> Result<usize, ExecError> {
+        if self.over.is_some() { return Ok(0) }
+        self.room = 0;
+        let mut n = 0;
+        while let Some(i) = self.slots.iter().position(|s| s.target.is_none() && matches!(s.state, State::Free)) {
+            let s = self.slots.remove(i);
+            (n, self.changed) = (n + 1, self.changed + 1);
+            if let Err(e) = s.close() { return self.end(kmd(e)) }
+        }
+        Ok(n)
+    }
 
     /// Lays the job into a free slot and gives it to the kernel. Its number.
     pub fn submit(&mut self, open: &Open, j: &Job) -> Result<u64, ExecError> {
@@ -581,7 +630,10 @@ impl Session {
     }
 
     /// Lays the job into a free slot. [`kick`](Self::kick) gives it to the kernel: in the order of the numbers, so none waits for one that comes later.
-    pub fn lay(&mut self, open: &Open, j: &Job) -> Result<u64, ExecError> {
+    pub fn lay(&mut self, open: &Open, j: &Job) -> Result<u64, ExecError> { self.lay_or_try(open, j, None) }
+
+    /// `trial`: only as far as its slot ([`make_room`](Self::make_room)), and the number means nothing.
+    fn lay_or_try(&mut self, open: &Open, j: &Job, mut trial: Option<&mut Trial>) -> Result<u64, ExecError> {
         if self.over.is_some() {
             return Err(ExecError::Hung);
         }
@@ -618,7 +670,7 @@ impl Session {
         if onto.as_ref().is_some_and(|o| into.is_some() || d.layout.image_size > o.len() as u64 || source.as_ref().is_some_and(|s| Arc::ptr_eq(&s.2, o))) {
             return Err(ExecError::Region("another job's target is too small, is sampled too, or is not the only one".into()));
         }
-        let own = into.is_none() && onto.is_none();
+        let own = into.is_none() && onto.is_none() && trial.is_none();
         if !own && (j.fill.is_some() || j.before.is_some()) {
             return Err(ExecError::Region("another's target is not this job's to fill".into()));
         }
@@ -649,6 +701,7 @@ impl Session {
             }
             textures.push(job::Tex { va: h.va, ptr: std::ptr::null_mut(), len: h.memory.len() as u64, dmabuf: None });
         }
+        if let Some(t) = &trial { textures.extend(t.clear.iter().map(|&(va, len)| job::Tex { va, ptr: std::ptr::null_mut(), len, dmabuf: None })) }
         if let Some(why) = job::lost(&d, j.snap, &textures) {
             return Err(ExecError::Overlap(why));
         }
@@ -708,7 +761,7 @@ impl Session {
             let lent = |s: &Slot| s.target.as_ref().is_some_and(|t| self.slots.iter().any(|o| {
                 matches!(o.state, State::Laid(..) | State::Flying(..)) && o.source.as_ref().is_some_and(|x| Arc::ptr_eq(&x.1, t)) || !matches!(o.state, State::Free) && o.onto.as_ref().is_some_and(|x| Arc::ptr_eq(x, t))
             }));
-            let free = |s: &Slot| matches!(s.state, State::Free) && !lent(s);
+            let free = |s: &Slot| matches!(s.state, State::Free) && !lent(s) && !trial.as_ref().is_some_and(|t| t.taken.contains(&s.number));
             let fit = (0..self.slots.len()).filter(|&i| free(&self.slots[i]) && fits(&self.slots[i]));
             #[cfg(feature = "hybrid")]
             let kept = crate::uikeep::on();
@@ -729,12 +782,18 @@ impl Session {
             for s in self.slots.iter().filter(|s| matches!(s.state, State::Free)) {
                 eprintln!("smelt-hybrid: ui session: slot {} does not take the job: {}", s.number, s.changes(j.snap).unwrap_or_else(|| "another target, or too much memory".into()));
             }
-            if self.slots.len() < self.settings.slots {
+            if !own && self.full && trial.is_none() { return Err(ExecError::Region("refused: row-room: no slot takes this job, and none is made while others wait".into())) }
+            // With room of their own the two kinds do not take each other's.
+            let with = |s: &Slot| self.room == 0 || s.target.is_some() == own;
+            if self.slots.iter().filter(|s| with(s)).count() < if own { self.settings.slots } else { self.others_at_once() } {
                 break None;
             }
             // No slot is right: the one unused for longest makes room, or the oldest job's when it is done and its picture was taken.
-            if let Some(i) = (0..self.slots.len()).filter(|&i| free(&self.slots[i])).min_by_key(|&i| self.slots[i].used) {
-                let s = self.slots.swap_remove(i);
+            if let Some(i) = (0..self.slots.len()).filter(|&i| free(&self.slots[i]) && with(&self.slots[i])).min_by_key(|&i| self.slots[i].used) {
+                if let Some(t) = &mut trial { (t.may)().map_err(ExecError::Region)? }
+                // With room in their order: who looks for a slot takes the first that fits, and is to find the one it was tried with.
+                let s = if self.room == 0 { self.slots.swap_remove(i) } else { self.slots.remove(i) };
+                self.changed += s.target.is_none() as u32;
                 eprintln!("smelt-hybrid: ui session: slot {} of {} jobs makes room", s.number, s.jobs);
                 if let Err(e) = s.close() {
                     return self.end(kmd(e));
@@ -744,6 +803,8 @@ impl Session {
             return Err(ExecError::Region("every slot has a job whose picture was not released or is still read".into()));
         };
         lap("slot");
+        let found = i.is_some();
+        if let (None, Some(t)) = (i, &mut trial) { (t.may)().map_err(ExecError::Region)? }
         let i = match i {
             Some(i) => i,
             None => {
@@ -754,11 +815,19 @@ impl Session {
                     Err(e) => return self.end(e),
                 }
                 self.made += 1;
+                self.changed += !own as u32;
                 eprintln!("smelt-hybrid: ui session: slot {} made in {} us, {} held", self.made, began.elapsed().as_micros(), self.slots.len());
                 lap("new-slot");
                 self.slots.len() - 1
             }
         };
+        if let Some(t) = trial {
+            // Its programs are in it then, and the job's like finds nothing new there.
+            if !found { if let Err(e) = self.slots[i].prepare(j.snap, false, None, &clear) { return self.end(e) } }
+            t.taken.push(self.slots[i].number);
+            t.made += !found as usize;
+            return Ok(0);
+        }
         // What is mapped of others' already stays, if it is the same: a wrap goes through all its pages.
         let s = &mut self.slots[i];
         let same = |a: Option<&Arc<HostRegion>>, b: Option<&Arc<HostRegion>>| match (a, b) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), _ => false };
@@ -3223,6 +3292,50 @@ pub(crate) mod tests {
             drop(s);
             assert!(buffer.next().is_none(), "a late job may still write");
         }
+    }
+
+    /// Slots are made for jobs that will bring their target, and nothing is sent. Each of those that go at once has its own; tried again they find the same ones; the other jobs neither take them nor lose theirs;
+    /// what may not be made is not; and while it is said, none is made for a job that finds nothing.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn slots_are_made_before_anybody_waits() {
+        let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        let [a, b] = [0, 1].map(|i| (&jobs[i].0, &jobs[i].1));
+        let (w, open) = world();
+        let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails: true, look: true, append: false, timelines: false, fences: false });
+        let mut left = 9;
+        let mut go = |s: &mut Session, row: &[(&Desc, &Snapshot)], may: usize| -> (Vec<u32>, usize, bool) {
+            left = may;
+            let mut ask = || { if left == 0 { return Err("no memory".into()) } left -= 1; Ok(()) };
+            let mut t = Trial { may: &mut ask, clear: vec![(0x80_3000_0000, 0x4000)], taken: vec![], made: 0 };
+            let ok = row.iter().all(|j| s.make_room(&open, *j, &mut t).is_ok());
+            (t.taken, t.made, ok)
+        };
+        assert!(!go(&mut s, &[a], 9).2, "no room was asked for");
+        s.room_for(3);
+        // One slot for its own target, whatever the others have.
+        let own = |s: &mut Session| { let t = s.submit(&open, &Job { desc: a.0, snap: a.1, fill: Some(0x5a), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside::default() }).unwrap(); s.wait(t).unwrap(); s.release(t) };
+        own(&mut s);
+        assert_eq!(go(&mut s, &[a, a, b], 2), (vec![2, 3], 2, false), "the third may not be made");
+        assert_eq!(go(&mut s, &[a, a, b], 1), (vec![2, 3, 4], 1, true));
+        assert_eq!(go(&mut s, &[a, a, b], 0), (vec![2, 3, 4], 0, true), "nothing is made twice");
+        own(&mut s);
+        let (kicks, connections) = { let w = w.lock().unwrap(); (w.kicks.len(), w.connections) };
+        assert_eq!((s.room_changed(), kicks, connections), (3, 2, 4));
+        assert_eq!(go(&mut s, &[a, a, a, a], 9), (vec![2, 3, 5], 1, false), "three at once, and the fourth finds no room");
+        // A job that brings its target finds no slot: none is made while that is said.
+        assert!(!s.make_none(true));
+        let fd = 77;
+        let mut target = vec![0u64; a.0.layout.image_size as usize / 8 + 512];
+        w.lock().unwrap().dmabufs.insert(fd, ((target.as_mut_ptr() as usize).next_multiple_of(0x1000), a.0.layout.image_size as usize));
+        let into = |s: &mut Session, j: (&Desc, &Snapshot)| s.lay(&open, &Job { desc: j.0, snap: j.1, fill: None, before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside { into: Some(fd), ..Beside::default() } });
+        assert!(matches!(into(&mut s, b), Err(ExecError::Region(e)) if e.starts_with("refused: row-room")) && !s.ended());
+        let t = into(&mut s, a).unwrap();
+        s.kick(t, None).unwrap();
+        s.wait(t).unwrap();
+        s.release(t);
+        assert!(s.make_none(false));
+        assert_eq!((s.give_back_room().unwrap(), s.slots.len(), s.others_at_once()), (3, 1, 1), "the slot with a target of its own stays");
     }
 
     /// Memory of the process's own under a job that was cut out of it: at the kick the job reads there what the process wrote last, in `ask` too; it is mapped once for all jobs that name it, and

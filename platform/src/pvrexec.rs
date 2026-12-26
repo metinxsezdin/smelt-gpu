@@ -1893,9 +1893,38 @@ impl PvrExecutor {
         self.state.lock().ui.as_ref().map_or(1, |u| u.settings.slots)
     }
 
-    /// How many slots there are whose jobs bring their target: another driver's image, or a landing.
-    pub fn ui_slots_for_others(&self) -> usize {
-        self.state.lock().ui.as_ref().map_or(0, |u| u.slots_for_others())
+    /// How many jobs that bring their target (another driver's image, or a landing) go at once.
+    pub fn ui_others_at_once(&self) -> usize { self.state.lock().ui.as_ref().map_or(1, |u| u.others_at_once()) }
+
+    /// See [`Session::room_for`](crate::uisession::Session::room_for).
+    pub fn ui_room_for(&self, n: usize) {
+        if let Some(ui) = self.state.lock().ui.as_mut() { ui.room_for(n) }
+    }
+
+    /// See [`Session::make_room`](crate::uisession::Session::make_room). The lock is held for this one slot.
+    pub fn ui_make_room(&self, job: (&Desc, &Snapshot), t: &mut crate::uisession::Trial) -> Result<(), ExecError> {
+        let mut st = self.state.lock();
+        if st.hung { return Err(ExecError::Hung) }
+        let st = &mut *st;
+        let Some(ui) = st.ui.as_mut() else { return Err(ExecError::Region("no session yet".into())) };
+        let r = ui.make_room(&self.transport, job, t);
+        Self::ui_ended(st);
+        r
+    }
+
+    /// See [`Session::make_none`](crate::uisession::Session::make_none).
+    pub fn ui_make_none(&self, on: bool) -> bool { self.state.lock().ui.as_mut().is_some_and(|u| u.make_none(on)) }
+
+    /// See [`Session::room_changed`](crate::uisession::Session::room_changed).
+    pub fn ui_room_changed(&self) -> u32 { self.state.lock().ui.as_ref().map_or(0, |u| u.room_changed()) }
+
+    /// See [`Session::give_back_room`](crate::uisession::Session::give_back_room).
+    pub fn ui_give_back_room(&self) -> Result<usize, ExecError> {
+        let mut st = self.state.lock();
+        let Some(ui) = st.ui.as_mut() else { return Ok(0) };
+        let r = ui.give_back_room();
+        Self::ui_ended(&mut st);
+        r
     }
 
     /// From now on the session makes up to `n` slots, whatever `SMELT_UI_SLOTS` says: for `uilive::picture`, once all its jobs are known.

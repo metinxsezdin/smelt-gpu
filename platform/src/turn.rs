@@ -261,13 +261,17 @@ pub fn textures(rec: &PassRecord, plan: &Plan) -> Result<Vec<Texture>, No> {
 }
 
 /// The same, but nothing of those that an earlier pass of its row drew: `uishared::row` says what they are.
-pub fn textures_but(rec: &PassRecord, plan: &Plan, drawn: &std::collections::BTreeMap<usize, usize>) -> Result<Vec<Texture>, No> {
+pub fn textures_but(rec: &PassRecord, plan: &Plan, drawn: &std::collections::BTreeMap<usize, usize>) -> Result<Vec<Texture>, No> { textures_as(rec, plan, drawn, false) }
+
+/// `blank`: of a pass that is not drawn, only laid out ([`crate::uishared::row::wants`]). Nobody asked for its copies: one of one level has no texels here, and a stand-in for its memory there; one of several has zeros.
+pub fn textures_as(rec: &PassRecord, plan: &Plan, drawn: &std::collections::BTreeMap<usize, usize>, blank: bool) -> Result<Vec<Texture>, No> {
     plan.textures.iter().zip(&plan.levels).enumerate().map(|(i, (&(id, word, swizzle), &levels))| {
         let Some(t) = rec.textures.get(&id) else { return no("ui-texture", "not recorded") };
         if drawn.contains_key(&i) { return Ok(Texture { format: t.pixel_format as u32, swizzle, width: 0, height: 0, word, levels: 1, bytes: Arc::default() }) }
         let Some(p) = Picture::of(t)? else {
-            let Some(late) = &t.late else { return no("shared-copy", format!("texture {id} is not in shared memory")) };
             let (format, width, height) = (t.pixel_format as u32, t.width as u32, t.height as u32);
+            if blank && levels <= 1 { return Ok(Texture { format, swizzle, width, height, word, levels, bytes: Arc::default() }) }
+            let Some(late) = &t.late else { return no("shared-copy", format!("texture {id} is not in shared memory")) };
             let Some(bpp) = crate::uipass::texel_bytes(format) else { return no("ui-texture-format", format!("{format}")) };
             if Picture::of_copy(t, levels).is_some() {
                 // Mapped, not read (`uishared::pictures`).
@@ -277,6 +281,7 @@ pub fn textures_but(rec: &PassRecord, plan: &Plan, drawn: &std::collections::BTr
                 return Ok(Texture { format, swizzle, width, height, word, levels, bytes: Arc::default() });
             }
             let bytes = match levels > 1 {
+                _ if blank => Ok(vec![0; (0..levels.max(1)).map(|l| (crate::uimips::extent(width, l) * crate::uimips::extent(height, l) * bpp) as usize).sum()]),
                 true => crate::uilive::wait_levels(late, (width, height, levels, bpp), std::time::Instant::now()),
                 false => rows_of(late, (width * bpp) as usize, height as usize),
             };
