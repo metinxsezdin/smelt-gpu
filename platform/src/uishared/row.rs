@@ -51,6 +51,8 @@ impl From<No> for Stop {
 }
 
 fn step(e: crate::pvrexec::ExecError) -> Stop {
+    // What the session refuses by a name of its own keeps it: `row-room` is not to stand in the log as any job's trouble.
+    if let crate::pvrexec::ExecError::Region(why) = &e && why.starts_with("refused: ") { return Stop::Refused(crate::uilive::no_of(why)) }
     if e.unsent() { Stop::Refused(No("shared-job".into(), format!("{e:?}"))) } else { Stop::Fault(format!("{e:?}")) }
 }
 
