@@ -55,6 +55,8 @@ rows = ["landing", "levels"]
 timing = ["rows"]
 # Rows of passes into any pictures (`SMELT_UI_ROW_ANY=1`, `=2` with loads). Needs the iDroid change of `$PVRSP/landing` that gives `RowPass::before` (`SMELT_SHARED_ROWS_TAKE`) in the tree above.
 pictures = ["rows"]
+# For the tests alone: rows whose passes load RGBA16F, against an iDroid with `Takes::loads_half` (`$PVRSP/landing`, diff (e), `SMELT_SHARED_ROWS_TAKE=..,loads-half`). Our side needs no word for it: it goes by the buffer's rows.
+loads_half = ["pictures"]
 
 [build-dependencies]
 # build.rs: the translator's name for the compiles kept on disk (src/uicache.rs).

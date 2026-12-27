@@ -106,6 +106,8 @@ fn levels_of(row: &Row, places: &[Place], cpu: &dyn Cpu, k: usize, t: &RecTextur
         let from = rows_bytes(w, h, l, bpp) as usize;
         out[from..from + rows.len()].copy_from_slice(&rows);
     }
+    #[cfg(test)]
+    { *tests::PLACED.lock().unwrap() = out.clone(); }
     Ok(out)
 }
 
@@ -270,7 +272,10 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    /// The levels the CPU put together last, for a test that is alone in its process.
+    pub(crate) static PLACED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
     use super::super::tests::{Case, Fake, Hands, Seen, case, kicker};
     use super::*;
     use crate::uirow::{self, Asked, Takes};
@@ -585,6 +590,25 @@ mod tests {
             assert_eq!(g.ends, [if class == "over" { TurnEnd::Broken } else { TurnEnd::Untouched }], "{what}");
             assert_eq!(g.free == 4, class != "over", "{what}: {} free", g.free);
             println!("KIND a row of two groups, {what}: {}", g.order);
+        }
+    }
+
+    /// An RGBA16F picture drawn on within a row, and one that was there before it: taken where the buffer has the full target's rows, which is how such a load was captured, and refused by name in rows of the
+    /// pass's own. So a row whose BGRA8 pictures have rows of their own may hold it, if iDroid makes this one buffer a full one.
+    #[test]
+    fn a_row_goes_on_in_rgba16f_in_full_rows() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::row::tests::a_row_goes_on_in_rgba16f_in_full_rows") { return }
+        let Some(mut c) = case(100, 36, 128) else { return };
+        let (clears, half, on) = (Say::of(&mut c, 2), Say::half(&mut c, 2), Say::half(&mut c, 1));
+        for (what, says, looks, want) in [("drawn on", vec![half.clone(), clears.clone().reads_as(0, uipass::RGBA16F), on.clone().on(0)], vec![1, 2], vec![(100 * 8 * 36, None), (100 * 4 * 36, None)]),
+            ("there before", vec![on.clone(), clears.clone().reads_as(0, uipass::RGBA16F)], vec![7, 1, 2], vec![(100 * 8 * 36, Some(true)), (100 * 4 * 36, None)])] {
+            let g = go(&c, &says, How { looks, ..WELL });
+            assert!(matches!(&g.end, Landed::Drawn(d) if d.iter().map(|d| (d.ours.len(), d.changed)).collect::<Vec<_>>() == want), "{what}: {} {}", told(&g.end), g.order);
+            // Its own length, and going on is another job than beginning.
+            assert!(g.imported.iter().filter(|x| x.0 == 70).all(|x| x.2 == 0xa6_0000) && (says.len() < 3 || g.jobs[2] != g.jobs[0]), "{what}: {:x?}", g.imported);
+            println!("KIND a row with RGBA16F {what}: {}", g.order);
+            let g = go(&c, &says, How { shape: (512, 0x10000), ..WELL });
+            assert!(matches!(&g.end, Landed::NotDrawn(n) if n.0 == "landing-row-load") && !g.order.contains("wait"), "{what}: {:?}", g.end);
         }
     }
 

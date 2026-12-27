@@ -1163,6 +1163,8 @@ pub(crate) mod tests {
         pub(crate) behind: Vec<bool>,
         /// How many fences were merged into another, for a job that waits for more than one.
         pub(crate) merged: u32,
+        /// Bytes of dma-bufs that a test learned of only later.
+        pub(crate) sizes: HashMap<i32, u64>,
         /// Descriptor whose mapping was taken down, and what had happened last in `order`.
         gone: Vec<(i32, String)>,
     }
@@ -1182,7 +1184,7 @@ pub(crate) mod tests {
                 (11, 0) => {
                     let fd = i32_at(offset_of!(InImportDmaBuf, fd));
                     log.order.push(format!("import {fd}"));
-                    let size = *self.1.get(&fd).ok_or(22)?;
+                    let size = log.sizes.get(&fd).or(self.1.get(&fd)).copied().ok_or(22)?;
                     self.0.bridge(call, input, output)?;
                     output[8..16].copy_from_slice(&size.to_le_bytes());
                     self.3.borrow_mut().insert(u64::from_le_bytes(output[16..24].try_into().unwrap()), fd);
@@ -1294,7 +1296,7 @@ pub(crate) mod tests {
         let mut rec = record(&p, w as u64, h as u64, vec![0x5a; (w * h * 4) as usize]);
         rec.textures.get_mut(&1).unwrap().shared = Some(picture(100, TARGET_FD, 44, w, h, row, 4));
         rec.textures.get_mut(&3).unwrap().shared = Some(picture(101, SOURCE_FD, 97, 40, 20, 48, 8));
-        Some(Case { dir, base, pipes, rec, pipe, reload: Reload([((BGRA8, 0), vec![1; 19])].into()) })
+        Some(Case { dir, base, pipes, rec, pipe, reload: Reload([((BGRA8, 0), vec![1; 19]), ((uipass::RGBA16F, 0), vec![3; 15])].into()) })
     }
 
     impl Case {

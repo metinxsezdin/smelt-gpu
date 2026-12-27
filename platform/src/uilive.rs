@@ -2783,6 +2783,10 @@ pub(crate) mod tests {
     #[cfg(feature = "turn")]
     static SHADES: Mutex<BTreeMap<i32, u8>> = Mutex::new(BTreeMap::new());
 
+    /// The same for a buffer of RGBA16F: its pixels, all alike.
+    #[cfg(feature = "turn")]
+    static HALVES: Mutex<BTreeMap<i32, [u8; 8]>> = Mutex::new(BTreeMap::new());
+
     /// What landing buffers held before a row, by descriptor: one byte everywhere, or (None) just what they hold behind it.
     #[cfg(feature = "turn")]
     static BEFORE: Mutex<BTreeMap<i32, Option<u8>>> = Mutex::new(BTreeMap::new());
@@ -2796,6 +2800,7 @@ pub(crate) mod tests {
             let mut all = vec![crate::iosgpu::UNWRITTEN; n as usize];
             if (LANDING_FD..LANDING_FD + 3).contains(&fd) { LANDED.lock().unwrap().iter().for_each(|&(at, v)| all[at] = v) }
             if let Some(shade) = SHADES.lock().unwrap().get(&fd) { all.fill(*shade) }
+            if let Some(pixel) = HALVES.lock().unwrap().get(&fd) { all.chunks_exact_mut(8).for_each(|p| p.copy_from_slice(pixel)) }
             Some(all)
         }
         fn mark(&self, _: i32, _: u64, _: &[u64]) -> bool { true }
@@ -4076,6 +4081,177 @@ pub(crate) mod tests {
         SHADES.lock().unwrap().clear();
         kit.over();
         let _ = rowkit::LEVELS;
+    }
+
+    /// `x` as Vulkan clears an RGBA16F pixel to it in every channel: the nearest half.
+    #[cfg(feature = "pictures")]
+    fn half_pixel(x: f32) -> [u8; 8] {
+        let e = x.log2().floor() as i32;
+        let h = if x == 0.0 { 0 } else { (((e + 15) as u16) << 10) + ((x / 2f32.powi(e) - 1.0) * 1024.0).round_ties_even() as u16 };
+        [h.to_le_bytes(); 4].concat().try_into().unwrap()
+    }
+
+    /// Rows of every kind but one with iDroid's real half (`rowkit`): BGRA8 and RGBA16F in one; a pass that may read all levels of a chain of which the row draws two, the others out of iDroid's real copy; and,
+    /// by our rules alone, for no shared picture can be made on a Mac, the screen: read where it lies before the row draws it, and out of our buffer after. With `loads_half` also a row that loads two RGBA16F
+    /// pictures, one that it drew and one from before it, in buffers with the full target's rows (SHARED-TARGETS.md, 18, "The two halves held against each other").
+    #[cfg(all(feature = "pictures", feature = "half"))]
+    #[test]
+    fn both_halves_of_a_row_of_every_kind() {
+        use crate::uirow::Begin::{Ahead, Clear, On};
+        use crate::uishared::tests::{kicker, picture};
+        use reims_vgpu_vulkan::rt_platform::rowkit::{Kit, Pass};
+        use std::sync::atomic::{AtomicU8, Ordering};
+        type Planned = Vec<(usize, crate::uirow::Begin, Vec<usize>, usize)>;
+        let vulkan = format!("{}/Android/sdk/emulator/lib64/vulkan", std::env::var("HOME").unwrap_or_default());
+        let icd = format!("{vulkan}/MoltenVK_icd.json");
+        if !Path::new(&icd).exists() { return println!("SKIP: no MoltenVK") }
+        if !uisession::tests::as_on_the_phone_with("uilive::tests::both_halves_of_a_row_of_every_kind", &[("SMELT_HYBRID", "shadow"), ("VK_DRIVER_FILES", &icd), ("DYLD_LIBRARY_PATH", &vulkan)]) { return }
+        let (Some((dir, base)), Some((p, mut found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        found.colour0 = Some(0);
+        const SCREEN_FD: i32 = 95;
+        const SCREEN: [u32; 2] = [48, 40];
+        let halved = { let mut q = (*p).clone(); q.colors[0].1 = RGBA16F; Arc::new(q) };
+        let (k, seen) = kicker(&dir, &base, &[(SCREEN_FD, 0x2000)], false);
+        seen.lock().unwrap().open = Some(Default::default());
+        HALF_ALONE.store(false, Ordering::Relaxed);
+        let settings = Settings { most: 90, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: true };
+        let (mut exec, ui) = start_with(k, base, found, settings, Pipes::default(), Some(Reload([((BGRA8, 0), vec![1; 19]), ((RGBA16F, 0), vec![3; 15])].into())));
+        // Both pipelines are made, in this order.
+        let mut seq = 0;
+        assert_eq!(offer(&mut exec, &mut seq, &record(&p, 100, 36, vec![crate::iosgpu::UNWRITTEN; 100 * 36 * 4])), Ok(None));
+        let first = { let mut r = record(&halved, 64, 48, vec![]); r.after = Some(late(vec![crate::iosgpu::UNWRITTEN; 64 * 48 * 8], 64 * 8)); r.textures.insert(1, texture(RGBA16F, 64, 48)); r };
+        assert_eq!(offer(&mut exec, &mut seq, &first), Ok(None));
+        // The hook's row with the draws of a recorded pass: its pictures, levels, numbers, copies and what it says of who drew what stay. The 48x40 picture lies in shared memory, for Smelt's eyes.
+        let graft = move |row: &offload::RowRecord| offload::RowRecord { passes: row.passes.iter().map(|x| {
+            let c0 = x.record.colors.iter().find(|c| c.index == 0).expect("colour 0");
+            let seen = |id: u64| {
+                let mut t = x.record.textures[&id].clone();
+                if [t.width as u32, t.height as u32] == SCREEN { t.shared = Some(picture(SCREEN_FD as u64, SCREEN_FD, 44, SCREEN[0], SCREEN[1], SCREEN[0], 4)) }
+                t
+            };
+            let t = seen(c0.texture);
+            let mut r = record(if t.pixel_format == RGBA16F { &halved } else { &p }, (t.width >> x.record.level).max(1), (t.height >> x.record.level).max(1), vec![]);
+            r.colors[0].load = c0.load;
+            let reads = x.record.cmds.iter().find_map(|c| if let RecCmd::FragmentTexture { texture, .. } = c { *texture } else { None }).expect("it samples something");
+            // Who reads a texture with levels reads between them.
+            if x.record.textures[&reads].mipmap_level_count > 1 { r.cmds.iter_mut().for_each(|c| if let RecCmd::FragmentSampler { filters, .. } = c { *filters = Some([1, 1, 2]) }) }
+            r.textures.insert(1, t);
+            r.textures.insert(3, seen(reads));
+            (r.after, r.landing, r.level, r.before) = (x.record.after.clone(), x.record.landing.clone(), x.record.level, None);
+            offload::RowPass { seq: x.seq, record: Arc::new(r), before: x.before, drawn: x.drawn.iter().map(|d| { assert_eq!(d.texture, reads); offload::RowSource { texture: 3, levels: d.levels.clone() } }).collect() }
+        }).collect() };
+        ui.state().rows.any = Some(crate::uirow::Takes { screen: false, ..crate::uirow::Takes::ALL });
+        ui.state().rows.most_us = Some(u64::MAX);
+        // What each pass of the row clears to; the pass whose picture of ours is another; what was planned; and of the last pass what it was told of the levels it reads, and whether their copy was there.
+        static SAID: Mutex<Vec<Option<u8>>> = Mutex::new(Vec::new());
+        static WRONG: AtomicU8 = AtomicU8::new(99);
+        static YES: AtomicU8 = AtomicU8::new(0);
+        static PLANNED: Mutex<Planned> = Mutex::new(Vec::new());
+        static LEVELS: Mutex<(Vec<Option<usize>>, bool, bool)> = Mutex::new((Vec::new(), false, false));
+        let copy = |r: &offload::RowRecord| r.passes.last().is_some_and(|x| x.record.textures[&3].late.is_some());
+        let ask = { let (ui, graft) = (ui.clone(), graft.clone()); move |row: &offload::RowRecord| {
+            let row = graft(row);
+            let plans: Vec<_> = row.passes.iter().map(|x| plan(&x.record, sampled).unwrap()).collect();
+            // As if each had been drawn by copies and was equal.
+            for q in &plans { let mut s = ui.state(); s.equal(&q.shape, &[(q.format == RGBA16F) as usize], &[SHOWN]); s.rows.times.job(&q.shape, 1000) }
+            if let Ok(d) = row::planned(&row, &row::befores(&row), &plans, crate::uirow::Takes::ALL) { *PLANNED.lock().unwrap() = d.steps.iter().map(|s| (s.buffer, s.begin, s.after.clone(), s.group)).collect() }
+            { let mut l = LEVELS.lock().unwrap(); (l.0, l.1) = (row.passes.last().and_then(|x| x.drawn.first()).map(|d| d.levels.clone()).unwrap_or_default(), copy(&row)) }
+            let yes = ui.row_asked(&row);
+            YES.fetch_add(yes as u8, Ordering::SeqCst);
+            yes
+        } };
+        // How the buffers of the row's passes lie: bytes of a row, rows, and whether they hold something.
+        static LIES: Mutex<Vec<(u64, u32, bool)>> = Mutex::new(Vec::new());
+        let give = { let (ui, log) = (ui.clone(), seen.clone()); move |row: offload::RowRecord, turn: Arc<offload::SharedTurn>| {
+            let row = graft(&row);
+            for (k, x) in row.passes.iter().enumerate() {
+                let (l, half) = (x.record.landing.as_ref().expect("a landing for each"), x.record.textures[&1].pixel_format == RGBA16F);
+                let off = (WRONG.load(Ordering::SeqCst) == k as u8) as u8;
+                // Who loads leaves the picture as it is: what a pass before it drew, or what it was before the row.
+                let shade = match SAID.lock().unwrap()[k] { Some(s) => s - off, None if l.loaded => 5, None => continue };
+                let (mut s, mut h) = (SHADES.lock().unwrap(), HALVES.lock().unwrap());
+                (s.remove(&l.memory.fd), h.remove(&l.memory.fd));
+                if half { h.insert(l.memory.fd, half_pixel(shade as f32 / 255.0)); } else { s.insert(l.memory.fd, shade); }
+            }
+            // The fake kernel learns how long iDroid's buffers are.
+            for l in row.passes.iter().filter_map(|x| x.record.landing.as_ref()) { log.lock().unwrap().sizes.insert(l.memory.fd, l.memory.size); }
+            *LIES.lock().unwrap() = row.passes.iter().map(|x| x.record.landing.as_ref().map_or((0, 0, false), |l| (l.bytes_per_row, l.rows, l.loaded))).collect();
+            LEVELS.lock().unwrap().2 = copy(&row);
+            ui.row_given(row, turn)
+        } };
+        // Its word `screen` would say nothing here: it is of pictures that iDroid itself has in shared memory.
+        let takes = offload::Takes { pictures: true, loads: true, formats: true, #[cfg(feature = "loads_half")] loads_half: true, ..Default::default() };
+        let Some(mut kit) = Kit::with(Some(takes), Box::new(exec), Box::new(ask), Arc::new(give), Some(LANDING_FD)) else { return println!("SKIP: no device") };
+        let (a, h, s, g) = (kit.add([100, 36], 1, BGRA8), kit.add([64, 48], 1, RGBA16F), kit.add(SCREEN, 1, BGRA8), kit.add([40, 20], 1, RGBA16F));
+        let pass = |into: usize, level: u8, shade: Option<u8>, reads: usize| Pass { into, level, shade, reads: vec![reads] };
+        // In command buffers before: the second RGBA16F picture, the screen, and the chain's last two levels, which Vulkan alone draws.
+        kit.commit(&[pass(g, 0, Some(5), 0)]).finish();
+        kit.commit(&[pass(s, 0, Some(5), 0)]).finish();
+        kit.commit(&[pass(1, 2, Some(0xa2), 0)]).finish();
+        kit.commit(&[pass(1, 3, Some(0xa3), 0)]).finish();
+        let formats = |shade: u8| vec![pass(a, 0, Some(shade), 0), pass(h, 0, Some(shade + 1), a), pass(a, 0, None, h)];
+        let levels = vec![pass(1, 0, Some(0x51), 0), pass(1, 1, Some(0x52), 0), pass(a, 0, Some(0x53), 1)];
+        let screen = vec![pass(a, 0, Some(0x61), s), pass(s, 0, None, a), pass(h, 0, Some(0x63), s)];
+        let both = vec![(0, Clear, vec![], 0), (1, Clear, vec![0], 0), (0, On, vec![0, 1], 0)];
+        let refused = |c: &str| ui.state().counts.refused.get(c).map_or(0, |x| x.0);
+        // Without its switch the screen keeps a row from us, by name, and nothing is sent.
+        std::thread::sleep(Duration::from_millis(260));
+        kit.commit(&screen).finish();
+        assert!(refused("row-screen") > 0 && seen.lock().unwrap().order.iter().all(|o| !o.starts_with(&format!("import {LANDING_FD}"))), "{:?}", ui.state().counts.refused);
+        ui.state().rows.any = Some(crate::uirow::Takes::ALL);
+        let mut rows = vec![(1u32, "both formats", formats(0x40), both.clone(), 99u8, [0u32, 1, 0]),
+            (2, "a reader of all levels", levels, vec![(0, Clear, vec![], 0), (1, Clear, vec![], 0), (2, Clear, vec![], 1)], 99, [0, 2, 0]),
+            (3, "the screen", screen, vec![(0, Clear, vec![], 0), (1, Ahead, vec![0], 0), (2, Clear, vec![1], 0)], 99, [0, 3, 0]), (4, "both formats, one step off in RGBA16F", formats(0x70), both, 1, [0, 3, 1])];
+        if cfg!(feature = "loads_half") {
+            let loads = vec![pass(h, 0, Some(0x31), 0), pass(a, 0, Some(0x32), h), pass(h, 0, None, a), pass(g, 0, None, a)];
+            let last = rows.pop().unwrap();
+            rows.push((4, "loads of RGBA16F", loads, vec![(0, Clear, vec![], 0), (1, Clear, vec![0], 0), (0, On, vec![0, 1], 0), (2, Ahead, vec![1], 0)], 99, [0, 4, 0]));
+            rows.push((5, last.1, last.2, last.3, last.4, [0, 4, 1]));
+        }
+        for (n, what, passes, planned, wrong, want) in rows {
+            *SAID.lock().unwrap() = passes.iter().map(|p| p.shade).collect();
+            WRONG.store(wrong, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(260));
+            let until = Instant::now() + Duration::from_secs(60);
+            let slots = || ui.state().turns.unproved.get("slots for its jobs").copied().unwrap_or(0);
+            // The first of its kind has its slots made, and its like goes.
+            loop {
+                { let mut l = seen.lock().unwrap(); (l.order, l.behind, l.imported) = Default::default(); }
+                let was = (slots(), YES.load(Ordering::SeqCst));
+                kit.commit(&passes).finish();
+                // Asked, taken, and not for its slots alone. While any copy is awaited iDroid gives no turn, and asks nobody.
+                if slots() == was.0 && YES.load(Ordering::SeqCst) != was.1 { break }
+                assert!(Instant::now() < until, "{what}: no turn: {:?}; the hook: {:?}", ui.state().counts.refused, kit.said());
+                while ui.state().turn != Turn::Idle { assert!(Instant::now() < until, "{what}"); std::thread::sleep(Duration::from_millis(5)) }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            loop {
+                let (idle, sum, said) = { let s = ui.state(); (s.turn == Turn::Idle, s.rows.good + s.rows.nothing + s.rows.different, format!("{:?} {:?} {:?}", s.rows, s.counts.refused, s.turns.unproved)) };
+                if idle && sum == n { break }
+                assert!(Instant::now() < until, "{what}: {said}; the hook: {:?}", kit.said());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(*PLANNED.lock().unwrap(), planned, "{what}");
+            let (did, behind, imported) = { let l = seen.lock().unwrap(); (l.order.join(" "), l.behind.clone(), l.imported.clone()) };
+            assert!(did.matches("kick").count() == planned.len() && behind == planned.iter().map(|s| !s.2.is_empty()).collect::<Vec<_>>(), "{what}: {did}; {behind:?}");
+            let (rows, over) = { let s = ui.state(); ([s.rows.good, s.rows.nothing, s.rows.different], s.over.clone()) };
+            assert_eq!((rows, over), (want, None), "{what}");
+            if what == "loads of RGBA16F" { assert_eq!(*LIES.lock().unwrap(), [(6240, 1740, false), (512, 36, false), (6240, 1740, false), (6240, 1740, true)], "a full buffer for each RGBA16F picture that is loaded") }
+            if what == "a reader of all levels" {
+                // Who drew which, and that iDroid's copy of the rest is there with the turn and not before.
+                assert_eq!(*LEVELS.lock().unwrap(), (vec![Some(0), Some(1), None, None], false, true));
+                let placed = crate::uishared::row::tests::PLACED.lock().unwrap().clone();
+                for (l, shade) in [0x51, 0x52, 0xa2, 0xa3].into_iter().enumerate() {
+                    let rows = uimips::level_rows(&placed, 68, 72, l as u32, 4).unwrap();
+                    assert!(!rows.is_empty() && rows.iter().all(|b| *b == shade), "level {l}: {:x?}, not {shade:x}", &rows[..4]);
+                }
+            }
+            let of_the_screen: Vec<_> = imported.iter().filter(|x| x.0 == SCREEN_FD).collect();
+            assert!(of_the_screen.len() == (what == "the screen") as usize && of_the_screen.iter().all(|x| x.1 != crate::iosgpu::RELOCATED_TARGET_VA), "{what}: read once where it lies, never a target: {of_the_screen:x?}");
+            println!("KIND both halves, {what}: {did}; the hook: {:?}", kit.said());
+        }
+        (SHADES.lock().unwrap().clear(), HALVES.lock().unwrap().clear());
+        kit.over();
     }
 
     /// Three levels of a texture as one row, as iDroid gives it: not before each pass was proved by copies, not two so close together. One wait for Vulkan, three jobs, Vulkan goes on once, and

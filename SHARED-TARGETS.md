@@ -958,6 +958,28 @@ Not looked at: what the firmware writes into the kick's sync primitives, and its
 - **What fails between two groups:** the turn is lost while the CPU waits, or while it places the levels; a job of the second group is refused; a fence does not come. Each time no further job goes, the word is "not drawn" (or "broken" without a fence), and no picture is compared. **And one thing is seen here that nowhere else in a row is:** a level whose job was dropped still holds our filling, so the row ends as `row-dropped` before anybody reads it. Not where the picture was loaded.
 - *What it costs is not measured:* the CPU's wait at each group (some 250 us, `plug`), the reading of the buffers, whole as they are (a level in rows of the full target's length is 5.3 MB, some 6 ms; in rows of its own a few KB to 1.6 MB, which `SMELT_LANDING_ROWS=own` gives), and the levels through the job's memory. All of it while Vulkan waits; in the forecast it shows only in what the last rows took beyond their passes, so **the first row with groups may take longer than the forecast says**.
 
+**The two halves held against each other** (2026-12-26; ours at `=3` to `=5` with aac's diffs (b) to (d), by reading `landing/wd`, by run1 and by the kit, `both_halves_of_a_row_of_every_kind`)
+| ours needs | iDroid gives | |
+|---|---|---|
+| BGRA8 and RGBA16F in one row (`=3`) | word `formats` | fits, for RGBA16F that clears |
+| **RGBA16F that LOADS** | never in a row: `Takes::admits` has `!kind.half` | **missing, below** |
+| levels the row did not draw, for a reader of several (`=5`) | one copy ahead of the texture, all levels one behind the other, if NO pass of the row draws one of them; there with the turn, not when it asks | fits |
+| a level that only a LATER pass of the row draws, read by an earlier pass | no copy (it counts as drawn); ours refuses it as `row-levels` | does not happen in run1: of 1,878 readers of several levels (813 in Settings) every one had all levels drawn before it |
+| the screen (`=4`) | word `screen`, BGRA8 alone | fits by reading; no shared picture on a Mac |
+| a row of up to 32 passes | 32 | fits: 31 rows of run1 are longer, none of Settings' |
+
+**What is missing, and what it costs** (`$PVRSP/landing/wholerow/seam.py`, rows as they go from event to event):
+| | turns for Settings' 411 rows | its passes | rows whole | all of run1: rows whole of 1,125 |
+|---|---|---|---|---|
+| step 6 with RGBA16F loads | 411 | 6,342 of 6,342 | **411** | 854 |
+| step 6 without, as (d) is | 905 | 4,424 (70 %) | **4** | 152 |
+(This count takes the planner's word from the census and has some more passes than `ui_census --whole`; the difference between the lines is what counts.) So the whole row stands or falls with it.
+**What ours takes today,** seen by a test of ours (`a_row_goes_on_in_rgba16f_in_full_rows`): such a pass in a buffer with the FULL target's rows (6,240 bytes, 1,740 rows, 0xa60000 bytes), going on in the row's picture or finding what was copied ahead. In rows of the pass's own it stays refused (`landing-row-load`: never captured). So the diff that is wanted, and nothing more:
+1. `Takes::admits` lets a pass in that loads a half, with `loads` and `formats` (or a word of its own).
+2. A picture of RGBA16F that ANY pass of the row loads gets a landing in full rows, whatever `SMELT_LANDING_ROWS` says; its `RecLanding` says so (`bytes_per_row`, `rows`, `memory.size`). All other pictures keep rows of their own. Which pictures those are is known when the row is given, before its landings are made.
+3. The copy ahead into it goes in those rows, as into every landing.
+Its price: 10.4 MB for each such picture; at the median 3 in a row of Settings (31 MB), at most 7 in run1 (73 MB), out of the 128 MB that iDroid allows itself for all landings, those of a row still being compared among them. A capture of an RGBA16F load in longer rows than the pass (three lengths, section 17) would do away with it.
+
 **Not shown on the phone:** a job of ours that waits for TWO others. The fences are merged by the kernel first; the vendor does so with each of its jobs (GFX-NOTES), our logs have not one. It is the usual case here (who draws on waits for who drew and who read). picture1 has such jobs.
 
 ## Not proven
