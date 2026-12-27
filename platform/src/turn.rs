@@ -112,7 +112,10 @@ fn known_apart(_: &reims_vgpu_vulkan::offload::RecBuffer) -> bool { false }
 #[cfg(test)]
 thread_local!(pub(crate) static APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 #[cfg(test)]
-fn known_apart(_: &reims_vgpu_vulkan::offload::RecBuffer) -> bool { APART.get() }
+fn known_apart(_: &reims_vgpu_vulkan::offload::RecBuffer) -> bool { APART.get() || all_ahead() }
+/// A process of the tests in which every row is laid ahead as far as it can be: iDroid's word on the buffers is that they are apart, and nobody sees Vulkan come before that.
+#[cfg(test)]
+pub(crate) fn all_ahead() -> bool { std::env::var("SMELT_TEST_ALL_AHEAD").is_ok_and(|v| v == "1") }
 
 impl Turn for Held<'_> {
     fn vulkan_drew(&self) -> bool {
@@ -448,6 +451,8 @@ impl Turn for Fresh<'_> {
     }
     fn came(&self) -> bool {
         if self.came.load(Ordering::Relaxed) { return true }
+        #[cfg(test)]
+        if all_ahead() { return false }
         // Its shortest look: with no time at all iDroid does not ask the GPU.
         if self.held.side.take(Duration::from_micros(20)).is_err() { return false }
         self.came.store(true, Ordering::Relaxed);
@@ -455,7 +460,17 @@ impl Turn for Fresh<'_> {
         crate::uisession::mark();
         true
     }
-    fn committed(&self, most: Duration) -> Option<bool> { self.held.side.committed(most) }
+    /// Vulkan is not kept waiting for a word that nobody says: once it is there, there is none.
+    fn committed(&self, most: Duration) -> Option<bool> {
+        const STEP: Duration = Duration::from_millis(2);
+        let until = std::time::Instant::now() + most;
+        loop {
+            let asked = std::time::Instant::now();
+            if let Some(word) = self.held.side.committed(STEP) { return Some(word) }
+            // One that says no at once has no such word.
+            if asked.elapsed() < STEP / 2 || self.came() || std::time::Instant::now() >= until { return None }
+        }
+    }
     fn done(&self, end: TurnEnd) {
         self.held.done(end)
     }
@@ -887,6 +902,40 @@ mod tests {
         bare.textures.get_mut(&3).unwrap().shared = None;
         assert!(all_there(&rec, &plan) && !all_there(&bare, &plan));
         EARLY.set(false);
+    }
+
+    /// A row waits for the word at the commit no longer than Vulkan takes to come: then there is none, and the pictures are ours already.
+    #[test]
+    fn vulkan_does_not_wait_for_a_word_that_nobody_says() {
+        /// Vulkan comes at the ask numbered `.0`, if ever, and the word at the one numbered `.1`.
+        struct Slow(Cell<u32>, Cell<u32>, Cell<u32>);
+        impl Side for Slow {
+            fn vulkan_drew(&self) -> bool { false }
+            fn committed(&self, most: Duration) -> Option<bool> {
+                self.1.set(self.1.get().saturating_sub(1));
+                if self.1.get() == 0 { return Some(true) }
+                std::thread::sleep(most);
+                None
+            }
+            fn take(&self, _: Duration) -> Result<(), String> {
+                self.0.set(self.0.get().saturating_sub(1));
+                if self.0.get() > 0 { return Err("not yet".into()) }
+                self.2.set(self.2.get() + 1);
+                Ok(())
+            }
+            fn holds(&self) -> Result<(), String> { Ok(()) }
+            fn end(&self, _: TurnEnd) -> bool { true }
+        }
+        let long = Duration::from_millis(60);
+        for (comes, word, want, taken, waits) in [(3, 9999, None, 1, false), (9999, 4, Some(true), 0, false), (9999, 9999, None, 0, true)] {
+            let side = Slow(comes.into(), word.into(), 0.into());
+            let t = Fresh { held: Held::new(&side, true), came: AtomicBool::new(false) };
+            let began = std::time::Instant::now();
+            assert_eq!((t.committed(long), side.2.get()), (want, taken), "{comes} {word}");
+            assert_eq!(began.elapsed() >= long, waits, "{:?}", began.elapsed());
+            // It is taken once.
+            if taken == 1 { assert!(t.came() && t.wait(long).is_ok() && side.2.get() == 1) }
+        }
     }
 
     /// Into a landing buffer: only a job that ended while the turn was ours has a picture to compare. Late, it is not looked at, and the next one may be sent; a hang is Broken, and nothing is

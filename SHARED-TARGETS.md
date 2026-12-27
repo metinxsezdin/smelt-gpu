@@ -993,6 +993,62 @@ Its price: 10.4 MB for each such picture; at the median 3 in a row of Settings (
 - **The first run is prepared, dry:** `$PVRSP/landing/whole1`, three stages (`SMELT_UI_ROW_ANY` 2, 3, 5), each on the user's word and with the user's own number. In Settings stage 1 gives the same rows as 2, and 4 those of 5: 823 runs of 3 to 6 passes at 2, 823 of 4 to 8 at 3, 411 whole rows of 15 at 5.
 - Not known: how much memory a slot takes beside iOS; how long a whole row holds Vulkan (a guess: 15 to 45 ms); how long the proofs of all its shapes take.
 
+### 20. A row's jobs made before Vulkan is held (2026-12-27; step 1 written, off, dry, not on the phone)
+**[P]** measured on the phone, **[C]** counted in the recording run1 (411 rows of Settings, 6,342 passes), **[R]** reckoned, **[S]** supposed. Scripts, the expectation and their output: `$PVRSP/hybrid/sources/rowahead` (`known.py`, `times.py`, `sim.py`, `EXPECT.txt`).
+
+**The order of things, by the code** (iDroid with diffs (a) to (f)): the row's last pass ends; iDroid chooses the landing buffers and asks Smelt; it opens the turn, chooses where each copied source and each loaded picture is to lie, and records the copies, the signal and the wait; **the row is given to our thread**; the rest of the command buffer is recorded; **the commit, with the word whether the buffers' bytes are final**; Vulkan comes; we send; Vulkan goes on.
+
+| of a pass | known when | made or laid before Vulkan comes? |
+|---|---|---|
+| its calls, pipelines, sizes, samplers | at its end | yes |
+| its landing buffer, and those it reads: memory, rows, size | with the row | yes |
+| its slot | before the row (f5559a5) | yes |
+| what its buffers hold | at the commit, if the word says final and no shared picture lies over them | yes, from then on |
+| a picture in shared memory that it samples | its place at its end; the job does not name its texels | yes |
+| a copied source of one level | **its place when the turn is recorded**, but iDroid tells Smelt only once the copy ran | only with a word more from iDroid (step 2) |
+| what a loaded picture was before | its place with the row, the texels in the turn; the job does not name them | yes |
+| levels that the row drew and one pass reads together | their place could be known; their texels only when the group before is done | the job yes, if the texels are written later (step 3) |
+| whether the row goes at all, the kicks, the waits | in the turn | never |
+
+**How the 15 passes of the usual row fall [C]:** 11 (90 %: 12) need nothing but the commit. 4 sample a copied source of one level, two of them the large passes and one of those the very first; 2 read several levels (one of 512x224 with six, 0.6 MB, one of 104x32 with three, 17 KB). Some passes need both. The recording does not say which of iOS's textures are shared on the phone: here all but surfaces count as copied, so 11 is the lower end.
+
+**What a job costs [P],** medians of land5, landrows and land68b, us: reading the buffers 233 to 371, making and checking 391 (1 draw), 768 (2 to 5), 814 (6 to 15), 1,484 (16 to 40), 4,338 (more), finding its slot 46 to 67, writing it 172 to 372, bringing in its pictures 3 to 65. **A usual row: 19.6 ms (90 %: 22.7) [R].** Of it the 11 passes 10.6, those with a copied source and no levels 6.4, the readers of levels 2.7.
+
+**How long before Vulkan our thread has the turn [P]:** 4.9 ms at the median of 120 landings (10 %: 1.7, 90 %: 9.9). For turns into iOS's own image 2.2 (515 turns). Where in that time the commit lies was never logged: step 1 logs it (`committed`).
+
+**What a row holds Vulkan [R],** ms at 396 MHz, median (90 % of the rows), by that time. The GPU's own time for 15 passes is 4.5 of it [R, from `row`'s 355 us a pass and G10], and that work Vulkan would be spared if our picture were used:
+| | 1.7 ms before | 4.9 | 9.9 | needs |
+|---|---|---|---|---|
+| as built | 24.9 (28.1) | 24.9 | 24.9 | |
+| **1. what is known is laid ahead** | 23.2 (26.4) | **20.9 (23.1)** | 18.0 (20.2) | nothing of iDroid |
+| 2. and passes with a copied source | 23.2 (26.4) | 20.0 (23.2) | 15.9 (18.2) | iDroid: `Late` says where its copy will lie |
+| 3. and the readers of levels | 23.2 (26.4) | 20.0 (23.2) | 15.9 (18.2) | nothing |
+| kept jobs alone | 17.4 (18.9) | 17.4 | 17.4 | `cpu1b` not wrong |
+| 1 to 3 with kept jobs | 15.7 (17.2) | 12.5 (14.0) | 9.4 (11.6) | the same |
+| and buffers in place | 12.9 (13.8) | 9.7 (10.6) | 8.5 (9.5) | `cpu2` not wrong |
+| **4. and the levels placed by the GPU** | 9.9 (10.8) | **6.7 (7.6)** | 6.2 (6.9) | a program of ours |
+Supposed in it: a kept job costs a quarter (the Mac's figure), large passes are never kept, placing levels takes 3 ms a MB, the first kick with its asking 1.1 ms (that one is [P], `row`).
+
+**How to read the 6.7:** it is reckoned, nothing of it was measured on a whole row; it holds only with every step together (1 to 4, kept jobs and buffers in place), and with 4.9 ms before Vulkan. And **the hold is not the pace.** The hold says how long Vulkan stands still for one row, so how late a picture is. The pace is set by what the GPU has to do for a picture and by what our thread has to do for it, each of which must stay under 8.3 ms; making something ahead takes nothing off either.
+
+**Read from it**
+1. **Making ahead is not enough by itself.** There are some 5 ms before Vulkan comes and some 20 ms to make. Steps 1 to 3 take off what fits into those 5 and no more; what a row holds comes under 8.3 only when the making itself is cheap, that is with kept jobs and buffers in place, and when the CPU no longer places levels in the middle.
+2. **So the order matters less than that all of it comes.** Kept jobs bring the most of any one step (7.5 ms), and then every pass must be able to go ahead (steps 2 and 3), or the time before Vulkan stays unused.
+3. **"Well under 8.3" is not reached at 396 MHz on these figures:** 6.7 of which 4.5 are the GPU's drawing. What the CPU adds then is some 2 ms. For the pace not the hold counts but the GPU's whole picture and our thread's whole work, each under 8.3; the hold counts for how late a picture is.
+4. **What is left after that is the large pass** (5 ms, not kept): a second thread for it, or a start at each pass's own end rather than the row's. Both only if the phone says so.
+
+**The plan.** Each step has a switch of its own, off by default, and is tested alone.
+1. **`SMELT_UI_ROW_AHEAD=1`: what is known at the commit is made and laid before Vulkan comes** (written). `=2`: some rows with and some without, inside one run. Numbers are set aside for the row's jobs, so they may be laid out of order and still go in order; each job gets the slot it was tried with. When Vulkan comes meanwhile, making stops, the first job that can go goes, and the rest is made in the turn as before. Without the word, or with "not final", everything is as before. **Test:** the same jobs word for word, in the same order, behind the same ones; whatever ends the row leaves nothing laid. **Brings** the time before Vulkan, some 4 ms at the median [R].
+2. **The place of a copied source.** iDroid: one method, `Late` answering where the copy will lie once it is recorded (the state `Recorded` has it already, nothing new is computed), and Smelt behind a feature of its own. **Brings** 1 ms by itself, 2.7 with kept jobs [R]. **Test:** the job made from the place is the one made after the copy ran.
+3. **Readers of levels laid ahead.** Their texels become memory of the slot's own that is written between the groups. The session needs one more call, to write such a place of a job that is laid and not sent. **Brings** nothing at the median while the time before Vulkan is full without it, up to the two readers' 2.7 ms where there is more; the placing itself stays.
+4. **The levels placed by the GPU:** a pass of ours that samples the levels in rows and draws them in the vendor's order into memory in rows. Then nobody waits in the middle and the row is one group. Nothing of the vendor's layout is guessed: it is `uimips::place`'s, which is measured. **Brings** some 3 ms: two waits and 0.6 MB read, placed and written by the CPU. Needs a program of ours; its picture can be held against `uimips::place` byte for byte with iOS off.
+5. **Kept jobs and buffers in place in rows,** once `cpu1b` and `cpu2` were not wrong. Kept jobs need nothing new: with the slot by its number the same job comes back to the slot that had it last. Buffers in place are off in rows today (`rings: false`).
+
+**What would end the plan:** the commit so late that under 1 ms is left before Vulkan (then 1 to 3 bring nothing; the making would have to begin at each pass's end); the word "final" seldom given in Settings; kept jobs over half the price of new ones on the phone (then a row's thread stays over 8.3 ms, whatever is made when); a row of ours longer on the GPU than 8.3 ms (`picture1`).
+**What a run must say, and does with step 1:** `committed`, `laid`, `comes` in the row's line, `row-laid-ahead` (how many), and by name why none was (`row-ahead-none`, `-no-word`, `-not-final`).
+
+**Expected and come out:** expected 11 to 13 passes that need nothing but the commit: 11. 10 to 20 ms a row: 19.6. The time before Vulkan 1.5 to 2.5 ms: **wrong, 4.9 for landings.** 5 ms less by step 1: 4.0, for the first, large pass is not among those that are known, and the GPU stands idle until it is made. The levels 0.3 to 1 MB: 0.6. The sum after all steps 5 to 6 ms: 6.7.
+
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).

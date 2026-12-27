@@ -3949,6 +3949,8 @@ pub(crate) mod tests {
             }
             ui.row_given(graft(&row), turn)
         } };
+        #[cfg(feature = "commit")]
+        if crate::turn::all_ahead() { crate::turn::commits::hear() }
         let Some(kit) = rowkit::Kit::new(true, Box::new(exec), Box::new(ask), Arc::new(give), Some(LANDING_FD)) else { return println!("SKIP: no device") };
         for (n, shade, wrong, want) in [(1u32, 0x20u8, 9u8, [0u32, 1, 0]), (2, 0x40, 9, [0, 2, 0]), (3, 0x60, 2, [0, 2, 1])] {
             std::thread::sleep(Duration::from_millis(260));
@@ -4034,6 +4036,8 @@ pub(crate) mod tests {
             }
             ui.row_given(graft(&row), turn)
         } };
+        #[cfg(feature = "commit")]
+        if crate::turn::all_ahead() { crate::turn::commits::hear() }
         let Some(mut kit) = Kit::with(Some(offload::Takes { pictures: true, loads: true, ..Default::default() }), Box::new(exec), Box::new(ask), Arc::new(give), Some(LANDING_FD)) else { return println!("SKIP: no device") };
         let (a, b) = (kit.add([100, 36], 1, BGRA8), kit.add([64, 48], 1, BGRA8));
         use crate::uirow::Begin::{Ahead, Clear, On};
@@ -4181,6 +4185,8 @@ pub(crate) mod tests {
         } };
         // Its word `screen` would say nothing here: it is of pictures that iDroid itself has in shared memory.
         let takes = offload::Takes { pictures: true, loads: true, formats: true, #[cfg(feature = "loads_half")] loads_half: true, ..Default::default() };
+        #[cfg(feature = "commit")]
+        if crate::turn::all_ahead() { crate::turn::commits::hear() }
         let Some(mut kit) = Kit::with(Some(takes), Box::new(exec), Box::new(ask), Arc::new(give), Some(LANDING_FD)) else { return println!("SKIP: no device") };
         let (a, h, s, g) = (kit.add([100, 36], 1, BGRA8), kit.add([64, 48], 1, RGBA16F), kit.add(SCREEN, 1, BGRA8), kit.add([40, 20], 1, RGBA16F));
         let pass = |into: usize, level: u8, shade: Option<u8>, reads: usize| Pass { into, level, shade, reads: vec![reads] };
@@ -4387,6 +4393,8 @@ pub(crate) mod tests {
             turn.cell().encoded();
             let just = dontcare.map(|k| outline(&plan(&r.passes[k as usize].record, sampled).unwrap()));
             if n == 5 { ui.state().whole.insert(just.clone().unwrap(), (false, 2)); }
+            #[cfg(feature = "commit")]
+            if crate::turn::all_ahead() { crate::turn::commits::told(&[seq], true) }
             ui.row_given(r, turn);
             let until = Instant::now() + Duration::from_secs(60);
             while ui.state().turn != Turn::Idle || Arc::strong_count(&keep) > 1 {
@@ -4622,6 +4630,8 @@ pub(crate) mod tests {
                 let (turns, id) = (offload::Turns::new(limit, true), Arc::new(0u8) as offload::TurnBufferId);
                 let turn = turns.give(seq, &r.passes[3].record, (false, true), &id, &|| Ok(events.clone() as _), &|_, _, _| Some(offload::TurnKind::Instead)).expect("a turn");
                 turn.cell().encoded();
+                #[cfg(feature = "commit")]
+                if crate::turn::all_ahead() { crate::turn::commits::told(&[seq], true) }
                 ui.row_given_as(r, &BEFORES, turn);
                 let until = Instant::now() + Duration::from_secs(60);
                 while ui.state().turn != Turn::Idle && ui.state().over.is_none() || events.on.load(Ordering::SeqCst) == 0 {
@@ -4653,6 +4663,25 @@ pub(crate) mod tests {
             *FREE_MB.lock().unwrap() = None;
             BEFORE.lock().unwrap().clear();
         }
+        }
+    }
+
+    /// The rows above once more, each laid before Vulkan comes as far as it can be (`SMELT_UI_ROW_AHEAD=1`), with iDroid's real word at the commit where its real half is there: the same pictures, refusals and
+    /// ends, and jobs go one right behind the other, with nothing mapped between them.
+    #[cfg(all(feature = "rows", feature = "commit"))]
+    #[test]
+    fn rows_laid_ahead_go_the_whole_way() {
+        for (name, there) in [("both_halves_of_a_row", true), ("a_row_goes_the_whole_way", true), ("a_row_of_any_pictures_goes_the_whole_way", true), ("both_halves_of_a_row_of_any_pictures", cfg!(feature = "pictures")),
+            ("both_halves_of_a_row_of_every_kind", cfg!(all(feature = "pictures", feature = "half")))] {
+            if !there { continue }
+            let name = format!("uilive::tests::{name}");
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &name, "--nocapture"]).envs([("SMELT_UI_ROW_AHEAD", "1"), ("SMELT_TEST_ALL_AHEAD", "1")]).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{name}: {said}\n{}", String::from_utf8_lossy(&out.stderr).lines().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
+            said.lines().filter(|l| l.starts_with("SKIP")).for_each(|l| println!("{l}"));
+            let rows: Vec<_> = said.lines().filter(|l| l.starts_with("KIND")).collect();
+            rows.iter().for_each(|l| println!("AHEAD {l}"));
+            assert!(rows.is_empty() || rows.iter().any(|l| l.contains("kick kick")), "{name}: nothing was laid ahead");
         }
     }
 
