@@ -985,6 +985,14 @@ Its price: 10.4 MB for each such picture; at the median 3 in a row of Settings (
 
 **Not shown on the phone:** a job of ours that waits for TWO others. The fences are merged by the kernel first; the vendor does so with each of its jobs (GFX-NOTES), our logs have not one. It is the usual case here (who draws on waits for who drew and who read). picture1 has such jobs.
 
+### 19. Whole rows of any pictures, iDroid's side: ready, not applied, not on the phone (2026-12-27)
+- Six diffs, (a) to (f), `$PVRSP/landing/diff-row-*`, each with its tests and counter-tests; as one package `$PVRSP/landing/apply-row-f`, with the way back, both gone on a copy of iDroid (19,732 files the same as they must be). Off by default.
+- What each is for: (a) a cut by time waits while a row may go on; (b) any pictures, one landing buffer for each; (c) BGRA8 pictures that are loaded, copied ahead; (d) the screen; (e) RGBA16F pictures that are loaded; (f) below.
+- **(f) cures a fault of (d), found by reading:** a pass into a shared picture was offered a turn of its own at its end even as part of a row. Smelt takes one for every proved pass (`SMELT_UI_TURN=beside`), it is recorded behind the pass, and the row ends there. With the screen in the row not one whole row of Settings would have come. The Mac has no shared picture, so no test of rows could show it.
+- **What the forecast said before it was changed:** Smelt asks for a row only if its forecast is under the user's number. Reckoned from single cold copies a Settings row of 15 passes came to 70 to 125 ms, and to some 200 in runs with landings, where most copies had to make their slot. Now the row's own making is measured, a slot's making is left out, and a kind that went before is taken at what it held. The first row of its kind then comes to 43 to 75 ms by those runs, 51 to 113 by six others (`$PVRSP/landing/whole1/forecast.py`, `stagefc.py`; estimates).
+- **The first run is prepared, dry:** `$PVRSP/landing/whole1`, three stages (`SMELT_UI_ROW_ANY` 2, 3, 5), each on the user's word and with the user's own number. In Settings stage 1 gives the same rows as 2, and 4 those of 5: 823 runs of 3 to 6 passes at 2, 823 of 4 to 8 at 3, 411 whole rows of 15 at 5.
+- Not known: how much memory a slot takes beside iOS; how long a whole row holds Vulkan (a guess: 15 to 45 ms); how long the proofs of all its shapes take.
+
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).
