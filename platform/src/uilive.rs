@@ -2635,7 +2635,7 @@ pub fn install() {
     #[cfg(feature = "turn")]
     offload::set_turns(|n, r, aside| UI.get().and_then(|u| u.turned(n, r, aside)));
     #[cfg(feature = "commit")]
-    if crate::ways::EARLY.ever() || crate::uirings::ever() { crate::turn::commits::hear() }
+    if crate::ways::EARLY.ever() || crate::ways::ROW_AHEAD.ever() || crate::uirings::ever() { crate::turn::commits::hear() }
     #[cfg(feature = "rows")]
     if std::env::var("SMELT_UI_ROW").is_ok_and(|v| v == "1") {
         if !uichain::wanted() || !uisession::on() { say!("rows: off: SMELT_UI_ROW needs SMELT_UI_CHAIN=1 and SMELT_UI_SESSION=1") } else {

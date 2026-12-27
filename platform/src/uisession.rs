@@ -363,6 +363,10 @@ pub struct Beside<'a> {
     pub pixels: bool,
     /// Memory of this process that the job reads where it lies. For a tool (examples/ui_inplace.rs): no pass of iOS's has any.
     pub host: Option<Host<'a>>,
+    /// Its number, one of those that [`Session::numbers`] set aside: it may be laid before one that goes before it.
+    pub number: Option<u64>,
+    /// The slot it was tried with ([`Session::make_room`]), if that is free and takes it still. Jobs that are not laid in their order would else take each other's.
+    pub slot: Option<u32>,
 }
 
 /// Texels that never change, by a number that stands for them alone (`uishared::PLACED`).
@@ -501,6 +505,8 @@ pub struct Session {
     /// What every job has beside its own buffers, always the same: it goes into a slot when that is made.
     pub rest: Arc<Vec<Buf>>,
     tickets: u64,
+    /// Numbers that were set aside and no job has yet ([`Session::numbers`]).
+    aside: std::collections::BTreeSet<u64>,
     /// When the last finished job ended (the kernel's clock, ns).
     ended_ns: u64,
     /// Why it runs nothing more.
@@ -549,7 +555,7 @@ impl Session {
 
     pub fn with(limits: Limits, settings: Settings) -> Session {
         eprintln!("smelt-hybrid: ui session: on, {settings:?}");
-        Session { slots: Vec::new(), limits, settings, rest: Arc::default(), tickets: 0, ended_ns: 0, over: None, made: 0, kicks: Default::default(), others: false, pixels: false, dropped: None, room: 0, full: false, changed: 0 }
+        Session { slots: Vec::new(), limits, settings, rest: Arc::default(), tickets: 0, aside: Default::default(), ended_ns: 0, over: None, made: 0, kicks: Default::default(), others: false, pixels: false, dropped: None, room: 0, full: false, changed: 0 }
     }
 
     /// Whether every slot still believes what jobs say of where they wrote, and how many jobs the busiest had.
@@ -629,6 +635,28 @@ impl Session {
         Ok(t)
     }
 
+    /// Sets aside `n` numbers that follow each other, for jobs that are to go in this order and are not laid in it ([`Beside::number`]); the first of them. None of them goes before each one ahead of it
+    /// was laid and sent. To be ended by [`clear`](Self::clear).
+    pub fn numbers(&mut self, n: usize) -> u64 {
+        let first = self.tickets + 1;
+        self.tickets += n as u64;
+        self.aside.extend(first..=self.tickets);
+        first
+    }
+
+    /// Of the `n` numbers from `first` on none is set aside any more, and what was laid of them and not sent is let go: its slot is free, and nothing of another driver's is mapped in it. How many.
+    pub fn clear(&mut self, first: u64, n: usize) -> usize {
+        let of = first..first + n as u64;
+        self.aside.retain(|t| !of.contains(t));
+        if self.over.is_some() { return 0 }
+        let mut gone = 0;
+        for s in self.slots.iter_mut().filter(|s| matches!(&s.state, State::Laid(t, _) if of.contains(t))) {
+            (s.state, s.into, s.onto, s.landing) = (State::Free, None, None, None);
+            gone += 1;
+        }
+        gone
+    }
+
     /// Lays the job into a free slot. [`kick`](Self::kick) gives it to the kernel: in the order of the numbers, so none waits for one that comes later.
     pub fn lay(&mut self, open: &Open, j: &Job) -> Result<u64, ExecError> { self.lay_or_try(open, j, None) }
 
@@ -639,6 +667,9 @@ impl Session {
         }
         if j.beside.pixels && !self.pixels {
             return Err(ExecError::Region("refused: kick-3d-fence-unproven: no job of ours has shown that the GPU holds back a 3D alone".into()));
+        }
+        if let Some(t) = j.beside.number.filter(|t| !self.aside.contains(t)) {
+            return Err(ExecError::Region(format!("number {t} was not set aside, or a job has it")));
         }
         // Everything that can be refused comes before the first call. The unused buffers are the slot's, wherever this job's Desc has them.
         let mut d = j.desc.clone();
@@ -767,7 +798,8 @@ impl Session {
             let kept = crate::uikeep::on();
             #[cfg(not(feature = "hybrid"))]
             let kept = false;
-            let i = if kept {
+            let tried = j.beside.slot.and_then(|n| fit.clone().find(|&i| self.slots[i].number == n));
+            let i = if tried.is_some() { tried } else if kept {
                 // Where the same kept job was last, only its patches differ. Else where nothing was for longest: what the others hold may be asked for again.
                 let last = |s: &Slot| s.last.as_ref().zip(j.changes.as_ref()).is_some_and(|(a, b)| (a.stamp, &a.wrote) == (b.stamp, &b.wrote));
                 let fit: Vec<usize> = fit.collect();
@@ -861,7 +893,7 @@ impl Session {
             return self.end(e);
         }
         lap("target");
-        let named = self.tickets + 1;
+        let named = j.beside.number.unwrap_or(self.tickets + 1);
         if let Err(e) = self.slots[i].bring(&textures, j.beside.texels, j.beside.textures, into, named) {
             return self.end(e);
         }
@@ -874,8 +906,9 @@ impl Session {
         }
         self.slots[i].landing = j.beside.landing.map(|l| { l.used.store(true, Relaxed); l.memory.clone() });
         lap("bring");
-        self.tickets += 1;
-        let t = self.tickets;
+        if j.beside.number.is_none() { self.tickets += 1 }
+        self.aside.remove(&named);
+        let t = named;
         if let Some(target) = self.slots[i].region().cloned() {
             self.slots.iter_mut().filter(|s| s.target.as_ref().is_some_and(|x| Arc::ptr_eq(x, &target))).for_each(|s| s.drawn = t);
         }
@@ -929,6 +962,9 @@ impl Session {
         let Some((_, i)) = first.filter(|f| f.0 == t) else {
             return Err(ExecError::Region(format!("job {t} is not the next to be sent, {first:?}")));
         };
+        if let Some(a) = self.aside.first().filter(|a| **a < t) {
+            return Err(ExecError::Region(format!("job {t} is not the next to be sent: {a} is not laid yet")));
+        }
         if matches!(&self.slots[i].state, State::Laid(_, l) if l.asks && ask.is_none()) {
             return Err(ExecError::Region(format!("job {t} is to be asked for before it is sent")));
         }
@@ -3250,6 +3286,53 @@ pub(crate) mod tests {
             }
             assert_eq!((w.lock().unwrap().calls, s.ended()), (calls, false));
         }
+    }
+
+    /// Jobs whose numbers were set aside are laid in any order and go in that of the numbers, each behind those it names, though they were not laid yet when it named them. None goes before each number ahead of
+    /// it has gone; a number is one job's. A job gets the slot it asks for by its number, if that is free. What did not go is let go at once: its slot and its landing buffer are free, and the next job goes.
+    #[test]
+    fn jobs_with_numbers_set_aside_are_laid_in_any_order() {
+        let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        let (w, open) = world();
+        let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 4, tails: true, look: true, append: false, timelines: false, fences: true });
+        lend(&w, &jobs[0].0, 70..74);
+        let mut buffers: Vec<LandingBuffer> = (70..74).map(|fd| LandingBuffer::made(fd, Arc::new(()))).collect();
+        let mut next = || -> Vec<Landing> { buffers.iter_mut().map(|b| b.next().expect("free")).collect() };
+        fn job<'a>((desc, snap): (&'a Desc, &'a Snapshot), landing: &'a Landing, after: &'a [u64], number: Option<u64>, slot: Option<u32>) -> Job<'a> {
+            Job { desc, snap, fill: None, before: None, after, anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside { landing: Some(landing), number, slot, ..Beside::default() } }
+        }
+        let of = (&jobs[0].0, &jobs[0].1);
+        let refused = |r: Result<u64, ExecError>| matches!(r, Err(ExecError::Region(_)));
+        let l = next();
+        let a = s.numbers(3);
+        assert!(refused(s.lay(&open, &job(of, &l[0], &[], Some(a + 3), None))), "nobody set it aside");
+        s.lay(&open, &job(of, &l[2], &[a + 1], Some(a + 2), None)).unwrap();
+        s.lay(&open, &job(of, &l[1], &[a], Some(a + 1), None)).unwrap();
+        assert!(refused(s.lay(&open, &job(of, &l[3], &[], Some(a + 1), None))), "another has it");
+        assert!(refused(s.kick(a + 1, None).map(|()| 0)), "the first is not laid");
+        s.lay(&open, &job(of, &l[0], &[], Some(a), None)).unwrap();
+        assert!(refused(s.kick(a + 1, None).map(|()| 0)), "the first has not gone");
+        for t in a..a + 3 { s.kick(t, None).unwrap() }
+        assert_eq!(w.lock().unwrap().kicks.iter().map(|k| k.after.len()).collect::<Vec<_>>(), [0, 1, 1]);
+        for t in a..a + 3 { s.wait(t).unwrap(); s.release(t) }
+        assert_eq!(s.clear(a, 3), 0);
+        drop(l);
+        // The slot it asks for, whatever comes first; and one that is not free is no reason to refuse it.
+        let l = next();
+        let a = s.numbers(3);
+        let slot = |s: &Session, t: u64| s.slots.iter().find(|x| matches!(x.state, State::Laid(n, _) if n == t)).unwrap().number;
+        let last = s.slots.last().unwrap().number;
+        s.lay(&open, &job(of, &l[2], &[], Some(a + 2), Some(last))).unwrap();
+        s.lay(&open, &job(of, &l[1], &[], Some(a + 1), Some(last))).unwrap();
+        assert!(slot(&s, a + 2) == last && slot(&s, a + 1) != last);
+        // The first is never laid: the two others go nowhere, and a job after them is not held up.
+        assert_eq!((s.clear(a, 3), s.clear(a, 3)), (2, 0));
+        assert!(refused(s.kick(a + 1, None).map(|()| 0)));
+        drop(l);
+        let l = next();
+        let t = s.submit(&open, &job(of, &l[0], &[], None, None)).unwrap();
+        s.wait(t).unwrap();
+        assert!(t > a + 2 && w.lock().unwrap().kicks.len() == 4 && !s.ended());
     }
 
     /// A landing buffer is given again only when neither the job nor the reader of its picture holds it any more, whoever of them ends first; and never after a job that did not end.

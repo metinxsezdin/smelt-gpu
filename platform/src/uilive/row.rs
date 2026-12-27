@@ -8,7 +8,7 @@
 use super::*;
 use crate::uirow::{self, Asked, Read, Takes};
 use crate::uishared::row::{Drawn, Landed, Pass, Place};
-use crate::uishared::{Buffer, Maker, Prepared};
+use crate::uishared::{Buffer, Maker};
 use offload::{RowRecord, RowSource, SharedTurn};
 use std::collections::VecDeque;
 
@@ -131,6 +131,8 @@ pub(super) struct Ready {
     lies: Vec<Lies>,
     /// [`Rows::changed`] then.
     changed: u32,
+    /// The number of each job's slot, by pass.
+    slots: Vec<u32>,
     /// How long our thread took to make all its jobs, one after the other, for their slots: once, so as cold as a row's first time. In microseconds.
     pub making: u64,
 }
@@ -421,7 +423,7 @@ impl Worker {
         let changed = exec.ui_room_changed();
         say!("row: slots for {n} jobs, {} of them made now, in {} us, {making} of it for the jobs, and nobody waited; free {free:?} MB before, {:?} after", trial.made, began.elapsed().as_micros(), free_mb());
         let mut s = self.ui.state();
-        (s.rows.changed, s.rows.room) = (changed, Some(Ready { jobs, lies, changed, making }));
+        (s.rows.changed, s.rows.room) = (changed, Some(Ready { jobs, lies, changed, slots: trial.taken, making }));
         Ok(())
     }
 
@@ -479,7 +481,7 @@ impl Worker {
         let mut describe = |k: usize| describe(&t.passes[k], made, &drawn[k], samplers[k].clone(), false);
         // Counted here and said later: a line of the log takes 0.16 ms on the phone, and Vulkan waits.
         let (mut went, mut last) = (0, 0);
-        let mut count = |k: usize, _: &Prepared| {
+        let mut count = |k: usize| {
             let mut s = ui.state();
             if s.over.is_some() || s.counts.submitted >= ui.settings.most { return no("shared-over", "no submit left") }
             *s.shapes.entry(t.passes[k].plan.shape.clone()).or_default() += 1;
@@ -489,7 +491,8 @@ impl Worker {
         };
         // Rows of any pictures had their slots made before ([`Room`]); if one is gone since, the row is Vulkan's.
         let was = ui.state().rows.any.is_some().then(|| self.kicker.exec.ui_make_none(true));
-        let end = crate::turn::land_row(&m, &t.row, &passes, &places, &mut describe, &*t.turn, self.cpu, &mut count);
+        let slots = { let s = ui.state(); s.rows.room.as_ref().filter(|r| s.rows.any.is_some() && r.slots.len() == n).map(|r| r.slots.clone()).unwrap_or_default() };
+        let end = crate::turn::land_row(&m, &t.row, &passes, &places, &mut describe, &slots, &*t.turn, self.cpu, &mut count);
         if let Some(was) = was { self.kicker.exec.ui_make_none(was); }
         let (steps, waited) = crate::turn::steps();
         drop(passes);

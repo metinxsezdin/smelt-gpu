@@ -26,6 +26,8 @@ pub static HINT: Way = Way { var: "SMELT_UI_HINT", name: "with-hint", by: By::Ti
 /// `SMELT_UI_EARLY` (`turn::early`) and `SMELT_UI_RINGS` (`uirings`), out of step, so that what each does can be told apart.
 pub static EARLY: Way = Way { var: "SMELT_UI_EARLY", name: "with-early", by: By::Time(1), says: OnceLock::new() };
 pub static RINGS: Way = Way { var: "SMELT_UI_RINGS", name: "with-rings", by: By::Time(0), says: OnceLock::new() };
+/// `SMELT_UI_ROW_AHEAD` (`turn::land_row`): by row, for each has a turn of its own.
+pub static ROW_AHEAD: Way = Way { var: "SMELT_UI_ROW_AHEAD", name: "with-row-ahead", by: By::Job(2), says: OnceLock::new() };
 
 thread_local!(static JOB: Cell<u64> = const { Cell::new(0) });
 // The next job was picked already ([`ahead`]).
@@ -76,7 +78,7 @@ pub fn ahead() {
 pub fn next_job() -> impl Iterator<Item = (&'static str, bool)> {
     if !PICKED.get() { ahead() }
     PICKED.set(false);
-    [&FAST, &KEEP, &CPU, &HINT, &EARLY, &RINGS].into_iter().filter(|w| w.says() == 2).map(|w| (w.name, w.on()))
+    [&FAST, &KEEP, &CPU, &HINT, &EARLY, &RINGS, &ROW_AHEAD].into_iter().filter(|w| w.says() == 2).map(|w| (w.name, w.on()))
 }
 
 #[cfg(test)]

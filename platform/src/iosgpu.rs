@@ -471,7 +471,7 @@ mod gpu {
                 let own = into.is_none() && landing.is_none();
                 let fill = own.then_some(UNWRITTEN);
                 let before = before.filter(|_| own).map(|(rows, row)| (rows, row, desc.target.bytes_per_pixel() as usize * desc.row_pixels() as usize));
-                let r = self.exec.run_ui_beside(desc, job, fill, before, crate::uisession::Beside { ta: &ta, textures, texels, into, landing, ask, pixels: false, host: None });
+                let r = self.exec.run_ui_beside(desc, job, fill, before, crate::uisession::Beside { ta: &ta, textures, texels, into, landing, ask, pixels: false, ..Default::default() });
                 return self.answer(unsent(r)?, start, Instant::now());
             }
             if landing.is_some() {

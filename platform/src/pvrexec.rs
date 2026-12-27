@@ -1786,6 +1786,17 @@ impl PvrExecutor {
         Ok(t)
     }
 
+    /// See [`Session::numbers`](crate::uisession::Session::numbers).
+    pub fn ui_numbers(&self, n: usize) -> Result<u64, ExecError> {
+        let limits = crate::uisession::Limits { wait_ms: self.wait_ms, hang_us: self.hang_us, total_us: self.total_us };
+        let mut st = self.state.lock();
+        if st.hung { return Err(ExecError::Hung) }
+        Ok(st.ui.get_or_insert_with(|| crate::uisession::Session::new(limits)).numbers(n))
+    }
+
+    /// See [`Session::clear`](crate::uisession::Session::clear).
+    pub fn ui_clear(&self, first: u64, n: usize) -> usize { self.state.lock().ui.as_mut().map_or(0, |u| u.clear(first, n)) }
+
     /// Gives the oldest job that is laid out to the kernel, if `ask` lets it go ([`Session::kick`](crate::uisession::Session::kick)).
     pub fn ui_kick(&self, t: u64, ask: Option<&crate::uisession::Ask>) -> Result<(), ExecError> {
         let mut st = self.state.lock();

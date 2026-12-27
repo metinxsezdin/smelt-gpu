@@ -667,6 +667,10 @@ pub trait Turn {
     fn vulkan_drew(&self) -> bool;
     /// Waits until all of Vulkan's work before the turn is done and it has handed the pictures over.
     fn wait(&self, most: Duration) -> Result<(), String>;
+    /// Whether it has, asked in passing: if so, the pictures are ours, and [`wait`](Self::wait) says so too.
+    fn came(&self) -> bool { false }
+    /// Waits until the turn's command buffer was committed, and says whether the bytes of the buffers it reads are final. None: nobody said so.
+    fn committed(&self, _: Duration) -> Option<bool> { None }
     /// Our end of it: Vulkan takes the pictures back and goes on. Called once, whatever happened.
     fn done(&self, end: TurnEnd);
 }
