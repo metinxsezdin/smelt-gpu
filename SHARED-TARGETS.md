@@ -993,6 +993,14 @@ Its price: 10.4 MB for each such picture; at the median 3 in a row of Settings (
 - **The first run is prepared, dry:** `$PVRSP/landing/whole1`, three stages (`SMELT_UI_ROW_ANY` 2, 3, 5), each on the user's word and with the user's own number. In Settings stage 1 gives the same rows as 2, and 4 those of 5: 823 runs of 3 to 6 passes at 2, 823 of 4 to 8 at 3, 411 whole rows of 15 at 5.
 - Not known: how much memory a slot takes beside iOS; how long a whole row holds Vulkan (a guess: 15 to 45 ms); how long the proofs of all its shapes take.
 
+**(g) and (h), for rows whose jobs are made ahead** (2026-12-29; `$PVRSP/landing/diff-row-g`, `-h`, packages `apply-row-g`, `-h`; not applied, not on the phone; section 20 on branch `row-ahead` says what for)
+- **(g)** `Late::place()`: where a copy lies or will lie, once it is recorded. It says nothing of the contents, has no address for the CPU, and never waits. `LateBytes::is_at` says, once the bytes are there, whether they lie where the job was made for.
+- **What a dry row never had: the word "bytes final" at its commit.** Behind each dry row Vulkan's pictures are copied for the comparison, in the same command buffer, and that copy counted as a write into a buffer of the app's. Copies ahead of a turn never counted.
+- **(h)** leaves out exactly the buffers the hook makes for its copies: block and buffer are made in one call of the runtime, the block's only handle is let go there, and without one a block's number places nothing. Everything else counts as before. `SMELT_SHARED_OWN_COPIES=1`, off by default. The Mac exports no memory, so the exported kind is compiled for Android and not run.
+- **What stands behind (h) if it is wrong** (a7648, branch row-ahead): the first 20 rows of a kind are held byte for byte, what was read at the commit against what is there when the row goes; and every dry row's pictures are compared with Vulkan's. After those 20 it does not see a picture that a later pass of the row draws over, nor rows of one colour.
+- **Shown from outside** by a7648 with iDroid's real word: four rows in one process, with the switch on made ahead but for the first (nothing was watched yet) and the one with a fill of the app's behind it; with the switch off none.
+- **cpu2 is not held up by it** (by the code of 2104e64 and three logs): without landings there are no such copies, and no turn is given while copies are awaited. What counts there is a source copied behind a pass that had no kept copy: 95 to 211 in a run. How often iOS's own work denies the word nobody has measured: no run had it yet.
+
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).
