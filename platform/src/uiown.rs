@@ -699,7 +699,7 @@ fn until_end(program: &[u32]) -> &[u32] {
 const ID: usize = 8;
 
 /// The fragment side of a pipeline: its function with the constants, and all of the colour state.
-fn side(p: &RecPipeline) -> String {
+pub(crate) fn side(p: &RecPipeline) -> String {
     let f = p.fragment.as_ref().map(|f| (f.library_hash, &f.name, &f.constants));
     hex(&Sha256::digest(format!("{f:?} {:?} {:?} {:?}", p.colors, p.blends, p.write_masks)).into())
 }
@@ -1283,7 +1283,7 @@ pub(crate) mod tests {
     }
 
     /// The pass again from the recorded one, with our programs where they fit (`own`) or as it was. The pipelines are placed in `order`.
-    fn again(p: &Pass, own: Option<Own>, order: &[usize]) -> (Pipes, Ui) {
+    pub(crate) fn again(p: &Pass, own: Option<Own>, order: &[usize]) -> (Pipes, Ui) {
         again_as(p, own, None, order, true)
     }
     /// What the phone's cache has of a pipeline ($PVRSP/uicache3).

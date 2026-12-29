@@ -164,3 +164,28 @@ fn not_captured_stays_refused() {
     let load = Attachment { load: LoadOp::Load, ..ios[0] };
     assert!(pass_ok(&Desc::with_rows(big, 800), &[load]).is_err());
 }
+
+/// A level of an image as colour 0 (capui1 `g_*`, uncompressed, cleared): the 3D command of a target in the texture unit's order, word for word, where one in rows has two others. The end-of-tile program names the
+/// level's address and has the bits of a target in rows.
+#[test]
+fn a_target_in_the_texture_units_order() {
+    let Some(sp) = data().filter(|d| d.join("capui1/out/g_256x112_1of6.log").is_file()) else { return };
+    let size = |off: usize| matches!(off, 0x68..=0x88 | 0xf8..=0x10c);
+    for (run, w, h) in [("g_256x112_1of6", 256, 112), ("g_128x56_2of6", 128, 56), ("g_16x7_5of6", 16, 7), ("g_52x16_1of3", 52, 16), ("g_112x168_1of4", 112, 168)] {
+        let t = Snapshot::load_capture(&sp.join("capui1/out"), run).unwrap();
+        let d = Desc::in_texture_order(w, h);
+        let (ours, rows) = (build::d3(&d).words, build::d3(&Desc::new(d.target)).words);
+        let differ = |a: &[u32]| (0..a.len()).filter(|&i| size(4 * i) && a[i] != t.parts["3D"][i]).map(|i| 4 * i).collect::<Vec<_>>();
+        // 52 and 112 are no powers of two: +0x10c has the rounded width, and such a target is refused.
+        let wide: &[usize] = if w.is_power_of_two() { &[] } else { &[0x10c] };
+        assert_eq!(differ(&ours), wide, "{run}");
+        assert_eq!(differ(&rows), [&[0xf8][..], if h > 128 { &[0xfc] } else { &[] }, wide].concat(), "{run}: what makes the difference to rows");
+        if w.is_power_of_two() { assert_eq!(t.parts["3D"][0x10c / 4], w - 1, "{run}") }
+        assert_eq!(Desc { force: true, ..d }.check().is_err(), !w.is_power_of_two(), "{run}");
+    }
+    let mut d = Desc::in_texture_order(64, 64);
+    d.target.format = Format::Rgba16f;
+    assert!(d.check().unwrap_err().to_string().contains("texture unit's order"), "RGBA16F was never captured so");
+    // The last pixel of 512x448 lies behind the 512 * 448th: the memory is that of the rounded sides.
+    assert_eq!((Desc::in_texture_order(512, 448).layout.image_size, Desc::in_texture_order(128, 64).layout.image_size), (0x10_0000, 0x8000));
+}

@@ -391,3 +391,37 @@ pixels printed have the colour of the last draw. My prediction "every job: PASS"
 - The background's program is another than 542's, for loads and for clears; not taken apart.
 
 **For us:** a pass into this set needs the layout above (`uilive::plan`, `passes`) and nothing that is not known. 20 of 298,645 passes; no code yet. Whether iOS's 20 have a depth buffer the refusal does not say; both are captured.
+
+## 24. A chain of levels put into this order by the GPU (2026-12-29, on the Mac; off, in no row, NOT on the phone; `platform/src/uilevels.rs`)
+For SHARED-TARGETS.md 18 (groups): where a pass reads several levels that its own row drew, the CPU waits, reads, places (`uimips::place`) and writes them while Vulkan waits.
+
+**One picture.** The levels lie one behind the other, each a power of two long, and a square of 2^m by 2^m at a multiple of 4^m has the same inner order wherever it lies. So the whole chain is ONE picture in the texture unit's
+order, and each level is one rectangle of it or a few. A pass that copies those rectangles into a target of that order writes `place`'s bytes. No program has to know the order, and one pass does all levels.
+
+**The target.** Held word for word against the 5 captures of a level as colour 0 (section 7, `g_*`): cleared and uncompressed, its job is the one into rows but for the 3D command's +0xf8 and +0xfc: log2 of the width (bits 24 to 27)
+and of the height (bits 29 to 32), both rounded up, and bit 22. +0x10c is the rounded width less one, which rows have too where the width is a power of two; other widths are refused. 5 widths and 5 heights captured
+(`Desc::in_texture_order`, `tests/capshare.rs`). Its memory is that of both sides rounded up, so that no order the GPU could take leaves it.
+
+**The program.** None of ours: iOS's own pipeline for a picture as it is, opaque (`70bf2a68`), with the nearest texel. Our compiler lacks nothing for it.
+
+**What is needed** [rec, run1: 1,887 readings of a chain that the row itself drew, 127 chains, all levels read, 3 of them with a level that something else drew]
+| | readings | |
+|---|---|---|
+| BGRA8 | 1,882, 123 chains | taken: 3 to 21 rectangles, targets of 32 to 512 by up to 1,504 |
+| of them 104x32 with 3 levels, 512x224 with 6 | 434, 411 | the two of every row of Settings: 12 rectangles each |
+| RGBA16F | 5, 4 chains | refused, `levels-format`: as a target it was captured in rows and compressed, never uncompressed in this order. The CPU's way stays for them |
+
+**Drawn straight into this order by the row's own passes?** Not as cheap. The words are there for a level that clears, but iDroid's copy into iOS's image and the compare need every level in rows, and one job writes one target: it would
+take a job for each level to bring them back (3 to 6), where this takes one for the chain. A level that loads was never captured so either.
+
+**What it costs** [reckoned, 396 MHz, a busy queue]: a job 58 to 108 us (`plug`), a tile cleared and stored 0.153 us (`sizes`), a pixel 0.4 to 1.5 ns (a guess). 104x32: 60 to 115 us; 512x224: 158 to 376. Both together 0.2 to 0.5 ms of
+the GPU, against some 3 ms reckoned for the CPU's way, all of it while Vulkan waits.
+
+**On the Mac:** the finished job of each of the 123 chains, drawn by its own words (target, order, corners, entries, sampler; the two programs are iOS's and are not run), is `place`'s bytes, zeros included; the levels as pictures of the
+job, or in landing buffers with rows of 3,120 bytes or their own. Faults that must be seen and are: a level one texel off, a rectangle one pixel off, two levels exchanged, a level or a rectangle missing, the linear filter, bit 22,
+the logarithms, the sizes, the address.
+
+**A dropped job.** In a row nobody fills the target, for that would be the CPU again. `Order::witness` names a word that no level covers: the pass always writes zero there, so another word put there first shows a drop.
+
+**What ends the plan:** a byte that is not `place`'s in the package `levelpic` (`pvr/sh/genlevelpic.py`: 8 chains, one of them a control in rows; frozen, not run); or both chains of a Settings row over 3 ms of the GPU.
+**Not shown by it:** the job in a row, behind the jobs that drew its levels and before its reader.

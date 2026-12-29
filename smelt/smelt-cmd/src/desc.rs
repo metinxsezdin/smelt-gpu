@@ -356,6 +356,8 @@ pub struct Desc {
     pub fit_only: bool,
     /// Pixels a row of a linear target is long, when that is more than its width (`Desc::with_rows`); None: the width.
     pub row: Option<u32>,
+    /// The target's pixels lie in the texture unit's order and not in rows, uncompressed ([`Desc::in_texture_order`]).
+    pub morton: bool,
 }
 
 impl Desc {
@@ -378,6 +380,7 @@ impl Desc {
             force: false,
             fit_only: false,
             row: None,
+            morton: false,
         }
     }
 
@@ -387,6 +390,16 @@ impl Desc {
     /// capshare2 at_rgba8_*, at_rgba16f_*, and ap3_* with iOS's 3 attachments].
     pub fn with_rows(target: Target, row: u32) -> Desc {
         Desc { layout: Layout::vendor_rows(&target, row), row: Some(row), ..Desc::new(target) }
+    }
+
+    /// A cleared BGRA8 target that the texture unit reads as it is: the bits of x and y in turn, x first, the longer side's rest above, for the sides rounded up to powers of two (UICAP-NOTES 7), uncompressed. It is the job of a target in rows but for two
+    /// words: 3D +0xf8 and +0xfc name the logarithm of both sides, and bit 22. +0x10c is the rounded width less one, which is a row's where the width is a power of two, and no other width is taken here
+    /// [meas capui1 g_*, a level of an image as colour 0: 256x112, 128x56, 16x7, 52x16, 112x168, held word for word against the same job in rows: `tests/capshare.rs`].
+    pub fn in_texture_order(width: u32, height: u32) -> Desc {
+        let mut d = Desc { morton: true, ..Desc::new(Target { width, height, tiling: Tiling::Linear, format: Format::Bgra8 }) };
+        // All of the rounded sides: a height between two powers of two leaves holes, and its last pixel lies behind those of a target in rows.
+        d.layout.image_size = page(4 * width.next_power_of_two() as u64 * height.next_power_of_two() as u64);
+        d
     }
 
     /// Pixels from one row of a linear target to the next.
@@ -461,6 +474,9 @@ impl Desc {
         let (w, h) = (self.width(), self.height());
         if w == 0 || h == 0 || w > 4096 || h > 4096 {
             return Err(Error::Size { width: w, height: h });
+        }
+        if self.morton && !(self.target.linear() && self.target.format == Format::Bgra8 && self.row.is_none() && w.is_power_of_two()) {
+            return Err(Error::Unmeasured(format!("{:?} {w}x{h} in the texture unit's order: captured uncompressed for BGRA8 alone, and taken in widths that are powers of two", self.target.format)));
         }
         if self.target.format == Format::Rgba16f {
             let lin = self.target.linear();
