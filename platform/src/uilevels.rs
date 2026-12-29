@@ -118,6 +118,8 @@ pub fn textures(w: u32, h: u32, levels: u32) -> Vec<Texture> {
 pub fn ui(order: &Order, pipe: &Pipe, sampler: Sampler, levels: Vec<Texture>) -> Result<Ui, String> {
     let n = order.quads.iter().map(|q| q.level + 1).max().unwrap_or(0) as usize;
     if levels.len() != n || levels.iter().any(|t| t.format as u64 != BGRA8 || t.levels != 1) { return Err(format!("refused: levels-source: {} pictures for {n} levels", levels.len())) }
+    // The nearest texel, held to the edge, coordinates from 0 to 1: any other mixes texels.
+    if sampler.word != 0 || sampler.entries[0][1] & 0xffff != 0x4000 { return Err(format!("refused: levels-sampler: {:08x?}, word {}", sampler.entries[0], sampler.word)) }
     let mut buffers: Vec<Arc<Vec<u8>>> = vec![];
     let mut bind = |v: Vec<u8>| { buffers.push(Arc::new(v)); Bind { buffer: buffers.len() - 1, offset: 0 } };
     let floats = |x: &[f32], n: usize| { let mut v: Vec<u8> = x.iter().flat_map(|x| x.to_le_bytes()).collect(); v.resize(n.max(v.len()), 0); v };
@@ -361,6 +363,9 @@ mod tests {
             ("the linear filter", &|_, u| u.samplers[0].entries.iter_mut().for_each(|e| e[1] |= 0x500)),
         ];
         for (what, edit) in faults { assert!(!make(512, 224, 6, edit).is_ok_and(|out| right(512, 224, 6, &out)), "{what}: not seen") }
+        let mut linear = l.sampler;
+        linear.entries[0][1] |= 0x500;
+        assert!(ui(&Order::of(BGRA8, 104, 32, 3).unwrap(), &l.pipe, linear, textures(104, 32, 3)).unwrap_err().contains("levels-sampler"));
         // Faults of the target: rows, the sides' logarithms, the address.
         let order = Order::of(BGRA8, 512, 224, 6).unwrap();
         let u = ui(&order, &l.pipe, l.sampler, pictures(&rows(512, 224, 6), 512, 224, 6)).unwrap();
