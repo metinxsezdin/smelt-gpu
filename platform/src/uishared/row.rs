@@ -291,6 +291,8 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
     let mut beside = vec![Vec::new(); passes.len()];
     let theirs = |job: &Prepared, k: usize| -> Vec<(usize, u64)> { job.texels.iter().filter(|x| x.id >> 16 == (LEVELS >> 16 | k as u64)).map(|x| ((x.id & 0xffff) as usize, x.va)).collect() };
     let room = || match exec.ui_others_at_once() { n if n < passes.len() => Err(No("row-slots".into(), format!("{} passes, and {n} jobs at once", passes.len()))), _ => Ok(()) };
+    // Those that no kept job served though they are on (`SMELT_UI_KEEP`): what a kept job costs beyond a patch comes when nobody waits.
+    let (mut again, quick) = (Vec::new(), crate::uikeep::quick());
     let made = (|| -> Result<(), Stop> {
         wanted(row, passes, places)?;
         // Before Vulkan waits: the buffers are nobody else's. What one is to hold ahead comes with the turn.
@@ -312,12 +314,14 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
                     // From then on the first job that can go goes first.
                     if turn.came() { break }
                     let job = job(m, row, &passes[k], k, &at, make(k)?, how, false)?;
+                    if !crate::uikeep::served() { again.push(k) }
                     beside[k] = theirs(&job, k);
-                    lay(&exec, row, &places[row.steps[k].buffer], k, &job, &|j| from + j as u64, Some(from + k as u64), a.slots.get(k).copied())?;
-                    laid[k] = true;
+                    let r = lay(&exec, row, &places[row.steps[k].buffer], k, &job, &|j| from + j as u64, Some(from + k as u64), a.slots.get(k).copied());
                     #[cfg(test)]
                     tests::saw(k, &job);
                     crate::uisession::done(job.snap);
+                    r?;
+                    laid[k] = true;
                     lap("laid");
                 }
                 crate::uisession::say("row-laid-ahead", laid.iter().filter(|l| **l).count() as u64);
@@ -349,6 +353,7 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
                     let mut ui = make(k)?;
                     if how == Levels::Inside { with_levels(p.rec, p.plan, s, &mut ui, &mut |t, all| levels_of(row, places, cpu, k, t, all))? }
                     let job = job(m, row, p, k, &at, ui, how, false)?;
+                    if !crate::uikeep::served() { again.push(k) }
                     gpu(&mut waited);
                     room()?;
                     // With levels to be written it is laid first, and asked for once they are there.
@@ -382,6 +387,7 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
     drop(held);
     lap("ends");
     crate::uisession::mark_end();
+    drop(quick);
     // What was laid and did not go: nobody waits for that any more.
     drop(first);
     match end {
@@ -399,6 +405,15 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
         Some(Drawn { ours: p.at.rows(&all, bytes(of.format).ok()? as usize * of.size.0 as usize, of.size.1), changed })
     }).collect();
     lap("look");
+    if crate::uikeep::on() {
+        // Nothing of this is sent, and a pass that is refused now is made anew next time as well.
+        let inside = |k: usize| how == Levels::Inside && row.steps[k].reads.values().any(|r| matches!(r, Read::Levels(_)));
+        again.retain(|&k| !inside(k));
+        crate::uisession::say("row-not-kept", again.len() as u64);
+        crate::turn::as_one("kept-for-later", || for k in again {
+            if let Ok(j) = make(k).and_then(|ui| job(m, row, &passes[k], k, &at, ui, how, false)) { crate::uisession::done(j.snap) }
+        });
+    }
     ours.map_or_else(|| Landed::Over("the CPU cannot read a landing buffer".into()), Landed::Drawn)
 }
 
@@ -409,7 +424,9 @@ pub(crate) mod tests {
 
     // What this thread's rows laid, by pass.
     thread_local!(static SAW: std::cell::RefCell<BTreeMap<usize, Words>> = const { std::cell::RefCell::new(BTreeMap::new()) });
-    pub(super) fn saw(k: usize, p: &Prepared) { SAW.with_borrow_mut(|s| s.insert(k, (p.snap.bufs.clone(), p.snap.parts.clone(), p.ta.clone()))); }
+    // How many of them a kept job served.
+    thread_local!(static SERVES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    pub(super) fn saw(k: usize, p: &Prepared) { SERVES.set(SERVES.get() + crate::uikeep::served() as u32); SAW.with_borrow_mut(|s| s.insert(k, (p.snap.bufs.clone(), p.snap.parts.clone(), p.ta.clone()))); }
 
     use super::super::tests::{Case, Fake, Hands, Seen, case, kicker};
     use super::*;
@@ -514,6 +531,7 @@ pub(crate) mod tests {
         let end = {
             let turn = turn(seen.clone());
             land(&c.maker(&k), row, &passes, &places, &mut |k| Ok(says[k].ui.clone()), how.levels, how.ahead.then_some(&Ahead { may: &|k| k != how.not, slots: &[] }), &*turn, &Ours(Hands { seen: Some(seen.clone()), looks: how.looks.into(), ..Hands::default() }), &mut |k| {
+                assert!(crate::uikeep::is_quick(), "Vulkan waits");
                 if k == how.stops { return no("told", "to stop") }
                 went.push(k);
                 Ok(())
@@ -818,6 +836,40 @@ pub(crate) mod tests {
             }
         }
         println!("KIND a row with levels laid ahead: {}", b.order);
+    }
+
+    /// With kept jobs on, row after row: every job is, word for word, the one made anew. While Vulkan waits, or may come, none is kept and none is proved; that is done behind the row, by the pass made once more. So a
+    /// kept job serves once its shape was seen, kept, and proved 20 times.
+    #[test]
+    fn a_row_is_made_of_kept_jobs_and_nobody_waits_for_their_proofs() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::row::tests::a_row_is_made_of_kept_jobs_and_nobody_waits_for_their_proofs") { return }
+        let Some(mut c) = case(100, 36, 128) else { return };
+        let (clears, loads) = (Say::of(&mut c, 2), Say::of(&mut c, 1));
+        let says = [clears.clone(), clears.clone().reads(0), loads.clone().on(0)];
+        let row = planned(&says).unwrap();
+        let how = |ahead| How { looks: vec![1, 2], ahead, ..WELL };
+        let plain = go(&c, &says, how(false));
+        crate::uikeep::ON.set(true);
+        let mut served = Vec::new();
+        for n in 1..=40 {
+            SERVES.take();
+            let g = go_in(&c, &says, &row, how(n % 2 == 0), &|seen| Box::new(Told(fake(&seen), Some(true), 99.into())));
+            assert!(g.end == plain.end && g.jobs == plain.jobs && g.jobs.len() == 3 && g.behind == plain.behind, "row {n}: {} {}", told(&g.end), g.order);
+            served.push(SERVES.take());
+        }
+        crate::uikeep::ON.set(false);
+        assert!(!crate::uikeep::is_quick());
+        // By the rule: a pass whose next patch needs a proof is made anew, and once more behind the row, where its shape is seen, then kept, then proved. The first two passes are of one shape.
+        let proof = |n: u64| n <= 20 || n.is_power_of_two();
+        let (mut shapes, mut want) = ([(0u8, 0u64); 2], Vec::new());
+        for _ in 1..=40 {
+            let mut later = Vec::new();
+            for of in [0, 0, 1] { let s = &mut shapes[of]; if s.0 == 2 && !proof(s.1 + 1) { s.1 += 1 } else { later.push(of) } }
+            want.push(3 - later.len() as u32);
+            for of in later { let s = &mut shapes[of]; if s.0 < 2 { s.0 += 1 } else { s.1 += 1 } }
+        }
+        assert_eq!(served, want);
+        println!("KIND a row of kept jobs: of 40 rows of three passes so many were served: {served:?}");
     }
 
     /// Whatever ends a row that was laid ahead, nothing of it stays behind: no job goes later, and iDroid's buffers are free.

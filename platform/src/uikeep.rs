@@ -35,6 +35,22 @@ thread_local!(pub(crate) static ON: std::cell::Cell<bool> = const { std::cell::C
 #[cfg(test)]
 pub fn on() -> bool { ON.get() }
 
+// Others wait for this thread's job ([`quick`]); and whether the job made last was a kept one.
+thread_local!(static QUICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+thread_local!(static SERVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// While it lives a kept job is taken only if this patch needs no proof, and none is kept: a proof makes the job anew as well, and to keep one costs a copy. Whoever says so makes the pass once more when nobody
+/// waits ([`crate::uishared::row::land`]), and there both is done.
+pub struct Quick(bool);
+pub fn quick() -> Quick { Quick(QUICK.replace(true)) }
+impl Drop for Quick {
+    fn drop(&mut self) { QUICK.set(self.0) }
+}
+pub(crate) fn is_quick() -> bool { QUICK.get() }
+/// Whether this thread's last job was a kept one, patched.
+pub fn served() -> bool { SERVED.get() }
+pub(crate) fn serves(kept: bool) { SERVED.set(kept) }
+
 struct Item {
     shape: u64,
     /// What the job was asked for.
@@ -101,6 +117,8 @@ impl Shelf {
         if self.over { return Ok(None) }
         let shape = shape(asked, pipes, ui, outside);
         let Some(i) = self.items.iter().position(|t| t.shape == shape && t.asked == *asked && t.lent.is_none()) else { return Ok(None) };
+        let proof = |n: u64| n <= PROOFS || n.is_power_of_two();
+        if is_quick() && proof(self.items[i].patches + 1) { return Ok(None) }
         self.now += 1;
         let t = &mut self.items[i];
         uipool::data_us();
@@ -115,7 +133,7 @@ impl Shelf {
         crate::uisession::say("patched-data-us", uipool::data_us());
         t.patches += 1;
         t.used = self.now;
-        if t.patches <= PROOFS || t.patches.is_power_of_two() {
+        if proof(t.patches) {
             let fresh = anew();
             let differs = match &fresh { Ok(f) => t.differs(f), Err(e) => Some(format!("made anew it is refused: {e}")) };
             if let Some(why) = differs {

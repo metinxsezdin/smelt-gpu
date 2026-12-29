@@ -352,6 +352,15 @@ pub(crate) fn lap(name: &'static str) {
     });
 }
 
+/// What `f` does is one step of this thread's turn, whatever steps it has itself.
+pub(crate) fn as_one<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
+    let was = STEPS.take();
+    let r = crate::uisession::apart(f);
+    STEPS.set(was);
+    lap(name);
+    r
+}
+
 /// Whether that step of this thread's turn is over.
 fn lapped(name: &str) -> bool {
     STEPS.with_borrow(|(_, steps)| steps.iter().any(|s| s.0 == name))

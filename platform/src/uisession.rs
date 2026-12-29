@@ -97,6 +97,15 @@ pub fn said() -> String {
     })
 }
 
+/// What `f` does is none of this thread's job: its steps are not counted.
+pub fn apart<T>(f: impl FnOnce() -> T) -> T {
+    let was = LAPS.take();
+    let r = f();
+    LAPS.set(was);
+    from_here();
+    r
+}
+
 /// The next step of this thread's job begins here: `turn` counts what was before it.
 pub fn from_here() {
     LAPS.with_borrow_mut(|l| if let Some(l) = l { l.last = Instant::now() });
@@ -1678,6 +1687,7 @@ mod maker {
 
         /// The job of `ui` for `kicker`'s target: a kept one with the words of this pass, or [`anew`](Self::anew).
         pub fn make(&mut self, base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, outside: &Outside) -> Result<Made, String> {
+            crate::uikeep::serves(false);
             if !crate::uikeep::on() { return self.anew(base, kicker, pipes, ui, reload, outside) }
             let (asked, rest) = (kicker.desc.clone(), self.rest.clone());
             let mut shelf = std::mem::take(&mut self.shelf);
@@ -1688,10 +1698,12 @@ mod maker {
             let r = match made {
                 Err(e) => Err(e),
                 Ok(Some(m)) => {
+                    crate::uikeep::serves(true);
                     lap("kept");
                     if shelf.counts.borrow().patched.is_power_of_two() { eprintln!("smelt-hybrid: ui: keep: {}", shelf.line()) }
                     Ok(m)
                 }
+                Ok(None) if crate::uikeep::is_quick() => self.anew(base, kicker, pipes, ui, reload, outside),
                 Ok(None) => self.anew(base, kicker, pipes, ui, reload, outside).inspect(|m| shelf.learn(&asked, pipes, ui, outside, m)),
             };
             self.shelf = shelf;
