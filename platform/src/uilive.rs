@@ -4673,9 +4673,12 @@ pub(crate) mod tests {
 
     /// The rows above once more, each laid before Vulkan comes as far as it can be (`SMELT_UI_ROW_AHEAD=1`): the same pictures, refusals and
     /// ends, and jobs go one right behind the other, with nothing mapped between them.
+    ///
+    /// **That the bytes are final the test says itself.** With iDroid's real word nothing is laid ahead in a dry row: its own copies for the comparison are in the row's command buffer and count as writes
+    /// (SHARED-TARGETS.md, 20).
     #[cfg(all(feature = "rows", feature = "commit"))]
     #[test]
-    fn rows_laid_ahead_go_the_whole_way() {
+    fn rows_laid_ahead_go_the_whole_way_where_the_test_says_final() {
         for (name, there) in [("both_halves_of_a_row", true), ("a_row_goes_the_whole_way", true), ("a_row_of_any_pictures_goes_the_whole_way", true), ("both_halves_of_a_row_of_any_pictures", cfg!(feature = "pictures")),
             ("both_halves_of_a_row_of_every_kind", cfg!(all(feature = "pictures", feature = "half")))] {
             if !there { continue }
@@ -4685,7 +4688,7 @@ pub(crate) mod tests {
             assert!(out.status.success() && said.contains("1 passed"), "{name}: {said}\n{}", String::from_utf8_lossy(&out.stderr).lines().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
             said.lines().filter(|l| l.starts_with("SKIP")).for_each(|l| println!("{l}"));
             let rows: Vec<_> = said.lines().filter(|l| l.starts_with("KIND")).collect();
-            rows.iter().for_each(|l| println!("AHEAD {l}"));
+            rows.iter().for_each(|l| println!("AHEAD, FINAL SAID BY THE TEST: {l}"));
             assert!(rows.is_empty() || rows.iter().any(|l| l.contains("kick kick")), "{name}: nothing was laid ahead");
         }
     }
