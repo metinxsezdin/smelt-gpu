@@ -1061,6 +1061,8 @@ Supposed in it: a kept job costs a quarter (the Mac's figure), large passes are 
 **What would end the plan:** the commit so late that under 1 ms is left before Vulkan (then 1 to 3 bring nothing; the making would have to begin at each pass's end); the word "final" seldom given in Settings; kept jobs over half the price of new ones on the phone (then a row's thread stays over 8.3 ms, whatever is made when); a row of ours longer on the GPU than 8.3 ms (`picture1`).
 **What a run must say, and does:** `committed`, `laid`, `comes` in the row's line, `row-laid-ahead` (how many), and by name why none was (`row-ahead-none`, `-no-word`, `-not-final`, `-off`); `bytes-proved`, beside what Vulkan waited; for levels `levels-read`, `levels-placed`, `rewrite`; with kept jobs `row-not-kept` and `kept-for-later`.
 
+**How it was tested** (Mac, 2026-12-29, with main c55a80e merged): the whole suite against `landing/wh` with every feature, and against iDroid's real tree; the 274 recorded jobs are the same with the switches off; the check for the phone with `place`. 22 faulty variants (`rowahead/mut.py`), each red; one was not at first: a row that never wrote its levels went unseen, until a test held what was written against `uimips::place` and against the address in the job's own entry. No GPU drew any of it: that the pictures are right only a phone run can say.
+
 **Expected and come out:** expected 11 to 13 passes that need nothing but the commit: 11. 10 to 20 ms a row: 19.6. The time before Vulkan 1.5 to 2.5 ms: **wrong, 4.9 for landings.** 5 ms less by step 1: 4.0, for the first, large pass is not among those that are known, and the GPU stands idle until it is made. The levels 0.3 to 1 MB: 0.6. The sum after all steps 5 to 6 ms: 6.7.
 
 ## Not proven

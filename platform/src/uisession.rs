@@ -553,6 +553,10 @@ fn over_rest(d: &Desc, snap: &Snapshot, rest: &[Buf]) -> Option<((u64, u64), u64
     job::places(d, snap).into_iter().find_map(|p| Some((p, rest.iter().find(|b| b.va < p.0 + p.1 && p.0 < b.va + 4 * b.words.len() as u64)?.va)))
 }
 
+// What [`Session::rewrite`] wrote on this thread, and where.
+#[cfg(test)]
+thread_local!(pub(crate) static REWRITTEN: RefCell<Vec<(u64, Vec<u8>)>> = const { RefCell::new(Vec::new()) });
+
 impl Session {
     pub fn new(limits: Limits) -> Session {
         Session::with(limits, Settings::from_env())
@@ -679,6 +683,8 @@ impl Session {
             m.write_words(0, &words)
         });
         lap("rewrite");
+        #[cfg(test)]
+        REWRITTEN.with_borrow_mut(|r| r.push((va, bytes.to_vec())));
         if good { Ok(()) } else { self.end(ExecError::Kmd(format!("ui session: texels {va:#x} are not mapped"))) }
     }
 

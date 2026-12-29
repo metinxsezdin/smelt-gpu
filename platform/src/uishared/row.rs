@@ -891,6 +891,18 @@ pub(crate) mod tests {
         assert!(a.end == b.end && a.jobs == b.jobs && a.behind == b.behind && b.jobs.len() == 3, "{} {}", told(&b.end), b.order);
         assert_eq!(b.order, format!("fill fill fill committed import {source} import 70 import 71 import 71 import 72 wait wait kick wait look wait kick wait kick done Untouched look look look"));
         assert!(!a.order.contains("kick wait kick") && b.order.contains("look wait kick"), "{}", a.order);
+        // What the CPU wrote, whether the job was laid ahead or in its turn: the levels as they are placed, once, and where the job's own entry says that its texture lies.
+        let placed = crate::uimips::place(&[vec![0x11; 400 * 36], vec![0x22; 200 * 18]].concat(), 100, 36, 2, 4).unwrap();
+        for ahead in [true, false] {
+            crate::uisession::REWRITTEN.take();
+            let g = with(&says, &row, how(ahead), Some(true), 99);
+            let wrote = crate::uisession::REWRITTEN.take();
+            assert!(wrote.len() == 1 && wrote[0].1 == placed, "{ahead}: {} writes", wrote.len());
+            let of = &says[1].ui.textures[says[1].at()];
+            let texture = uipass::Texture { format: BGRA8 as u32, width: 100, height: 36, levels: 2, bytes: Arc::default(), ..of.clone() };
+            let entry = uipass::image(&texture, wrote[0].0, Some(&uipass::Span { va: wrote[0].0, size: (placed.len() as u64).next_multiple_of(0x1000), row: 0, placed: true })).unwrap();
+            assert!(g.jobs[1].0.iter().any(|b| b.words.windows(8).any(|w| w == entry)), "{ahead}: the job's texture is not at {:#x}", wrote[0].0);
+        }
         // In the job itself, as without the switch, they can only be known then; and the picture is the same.
         let inside = with(&says, &row, How { levels: Levels::Inside, ..how(true) }, Some(true), 99);
         assert!(inside.end == a.end && inside.behind == a.behind && inside.jobs[1] != b.jobs[1] && inside.jobs[2] == b.jobs[2], "{} {}", told(&inside.end), inside.order);
