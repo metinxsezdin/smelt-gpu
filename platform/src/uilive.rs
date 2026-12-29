@@ -2649,6 +2649,11 @@ pub fn install() {
                 }
                 say!("rows: of any pictures that land, one buffer for each{}{}{}{} (SMELT_UI_ROW_ANY)", if any.loads { ", passes that load too" } else { "" }, if any.formats { ", BGRA8 and RGBA16F in one row" } else { "" }, if any.screen { ", the screen into a buffer like the others" } else { "" }, if any.levels { ", and readers of several levels, each in a group of its own" } else { "" });
             }
+            if let Ok(v) = std::env::var("SMELT_UI_ROW_RUNS") && let Some(u) = UI.get() {
+                let n = row::runs(Some(&v));
+                u.state().rows.runs = Some(n);
+                say!("rows: at most {n} in this run (SMELT_UI_ROW_RUNS={v})");
+            }
             if std::env::var("SMELT_UI_ROW_DONTCARE").is_ok_and(|v| v == "1") && let Some(u) = UI.get() {
                 u.state().rows.dontcare = true;
                 say!("rows: passes of undefined contents too, once an equal copy had every pixel written (SMELT_UI_ROW_DONTCARE=1)");
@@ -4422,6 +4427,10 @@ pub(crate) mod tests {
             let events = Arc::new(Events { on: Default::default(), after: after.clone(), theirs: theirs(if n == 1 { crate::iosgpu::UNWRITTEN } else { 9 }), row: 4 * w as usize });
             seq += 3;
             let r = row(seq - 2, asked, &after, before());
+            // As many as went already, and no more.
+            { let mut s = ui.state(); s.rows.runs = Some(s.rows.sent); }
+            assert!(!ui.row_asked(&r) && ui.state().turn == Turn::Idle, "{n}: over what a run may have");
+            { let mut s = ui.state(); s.rows.runs = Some(s.rows.sent + 1); }
             assert!(ui.row_asked(&r), "{n}: {:?}", ui.state().counts.refused);
             assert!(!ui.row_asked(&r), "{n}: the next one so soon");
             // iDroid's thread for us comes to the row's passes after the row was asked for: none of them is taken for the row, the last neither.
@@ -4746,6 +4755,13 @@ pub(crate) mod tests {
             said.lines().filter(|l| l.starts_with("KIND iDroid") || l.starts_with("SKIP")).for_each(|l| println!("{l}"));
             assert!(out.status.success() && said.contains("1 passed"), "{own}: {said}\n{}", String::from_utf8_lossy(&out.stderr).lines().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
         }
+    }
+
+    /// How many rows a run may have is said by a switch, within a bound that no switch moves.
+    #[cfg(feature = "rows")]
+    #[test]
+    fn a_run_has_as_many_rows_as_it_is_told_and_never_more_than_120() {
+        assert_eq!([None, Some("80"), Some(" 120 "), Some("121"), Some("100000"), Some("0"), Some(""), Some("-1"), Some("many")].map(row::runs), [40, 80, 120, 120, 120, 0, 40, 40, 40]);
     }
 
     /// Twenty rows of a kind have the bytes that they were made of ahead held against those there when they go, and no more; another kind has twenty of its own.

@@ -14,6 +14,11 @@ use std::collections::VecDeque;
 
 /// Turns with a row in a run, and the time between two.
 const ROWS: (u32, Duration) = (40, Duration::from_millis(250));
+/// No run has more, whatever `SMELT_UI_ROW_RUNS` says.
+const ROWS_MOST: u32 = 120;
+
+/// `SMELT_UI_ROW_RUNS`: how many turns with a row a run may have: [`ROWS`]' own number where it says nothing or no number, and never more than [`ROWS_MOST`].
+pub(super) fn runs(v: Option<&str>) -> u32 { v.and_then(|v| v.trim().parse::<u32>().ok()).map_or(ROWS.0, |n| n.min(ROWS_MOST)) }
 
 /// The rows of this process.
 #[derive(Debug, Default)]
@@ -35,6 +40,8 @@ pub(super) struct Rows {
     rooms: (u32, Option<Instant>),
     /// The [`outline`] of such a pass that kept a row back for want of that copy. Asked for the next time it comes: when a row is asked for, the ends of its passes are over.
     pub look: Option<String>,
+    /// [`runs`]. None: [`ROWS`]' own number.
+    pub runs: Option<u32>,
     /// Those whose jobs were all sent.
     pub sent: u32,
     pub(super) last: Option<Instant>,
@@ -47,7 +54,7 @@ pub(super) struct Rows {
 impl Rows {
     /// For the summary: not the times of every shape.
     pub fn line(&self) -> String {
-        format!("sent {}, good {}, says nothing {}, different {}; slots made for a row {} times, the last for {} jobs; at most {:?} us", self.sent, self.good, self.nothing, self.different, self.rooms.0,
+        format!("sent {} of {} at most, good {}, says nothing {}, different {}; slots made for a row {} times, the last for {} jobs; at most {:?} us", self.sent, self.runs.unwrap_or(ROWS.0), self.good, self.nothing, self.different, self.rooms.0,
             self.room.as_ref().map_or(0, |r| r.jobs.len()), self.most_us)
     }
 }
@@ -291,7 +298,7 @@ impl Ui {
     /// Whether we take the whole row, on the guest's thread. `Ok(false)`: not now.
     fn row_wanted(&self, s: &mut State, row: &RowRecord, before: &[Option<usize>], plans: &[Plan]) -> Result<bool, No> {
         let (r, n) = (&s.rows, row.passes.len());
-        if s.over.is_some() || r.different > 0 || s.landings.different > 0 || r.sent >= ROWS.0 || r.last.is_some_and(|at| at.elapsed() < ROWS.1) || s.counts.submitted + n as u32 > self.settings.most { return Ok(false) }
+        if s.over.is_some() || r.different > 0 || s.landings.different > 0 || r.sent >= r.runs.unwrap_or(ROWS.0) || r.last.is_some_and(|at| at.elapsed() < ROWS.1) || s.counts.submitted + n as u32 > self.settings.most { return Ok(false) }
         let dontcare = r.dontcare;
         if let Some(takes) = r.any { return self.row_of_any(s, row, before, plans, takes) }
         if n > uisession::slots() { return no("row-slots", format!("{n} passes, and SMELT_UI_SLOTS lets {} jobs go at once", uisession::slots())) }
