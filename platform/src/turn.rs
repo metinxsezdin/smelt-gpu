@@ -489,6 +489,9 @@ pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
     }
 }
 
+/// How rows' jobs get the levels that a pass reads together: one way for all rows of a process, for their slots were tried so.
+pub fn row_levels() -> uishared::row::Levels { if crate::ways::ROW_AHEAD.ever() { uishared::row::Levels::Beside } else { uishared::row::Levels::Inside } }
+
 /// [`uishared::row::land`] in iDroid's one turn for the whole row. `slots`: those its jobs were tried with. With `SMELT_UI_ROW_AHEAD=1` (off by default; `2`: `ways`) what can be is made before Vulkan comes
 /// ([`uishared::row::Ahead`]).
 #[allow(clippy::too_many_arguments)]
@@ -498,7 +501,7 @@ pub fn land_row(m: &Maker, row: &crate::uirow::Row, passes: &[uishared::row::Pas
     let t = Fresh { held: Held::new(side, true), came: AtomicBool::new(false) };
     let may = |k: usize| apart(passes[k].rec, passes[k].plan);
     let ahead = uishared::row::Ahead { may: &may, slots };
-    match uishared::row::land(m, row, passes, places, make, Some(&ahead).filter(|_| crate::ways::ROW_AHEAD.on() && !EARLY_OFF.get()), &t, cpu, submit) {
+    match uishared::row::land(m, row, passes, places, make, row_levels(), Some(&ahead).filter(|_| crate::ways::ROW_AHEAD.on() && !EARLY_OFF.get()), &t, cpu, submit) {
         uishared::row::Landed::Drawn(_) if t.held.late.load(Ordering::Relaxed) => uishared::row::Landed::NotDrawn(No("landing-late".into(), "our jobs ended after Vulkan had gone on".into())),
         end => end,
     }

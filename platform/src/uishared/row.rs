@@ -131,10 +131,44 @@ pub(crate) fn grid(at: &Buffer, (w, h): (u32, u32), bpp: u64) -> Vec<u64> {
 
 /// The numbers of memories that stand for copies nobody made yet.
 const STAND_IN: u64 = 1 << 60;
+/// Those of the places for levels that the CPU puts together between two groups, by pass and texture: what lies there is written anew before each job goes ([`crate::uisession::Session::rewrite`]).
+const LEVELS: u64 = 1 << 59;
+
+/// How the levels that a pass reads together come to its job.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Levels {
+    /// In the job itself, which can only be made once they are there.
+    Inside,
+    /// In memory of their own beside it, written once the job is laid ([`write_levels`]). So with `SMELT_UI_ROW_AHEAD`.
+    Beside,
+}
+
+/// Bytes of a texture's levels as they are placed ([`crate::uimips::place`]).
+fn placed_bytes(t: &RecTexture, levels: usize) -> Result<usize, No> {
+    let bpp = uipass::texel_bytes(t.pixel_format as u32).ok_or_else(|| No("ui-texture-format".into(), format!("{}", t.pixel_format)))?;
+    crate::uimips::offsets(t.width as u32, t.height as u32, levels as u32, bpp).last().map(|n| *n as usize).ok_or_else(|| No("ui-mipmaps".into(), "no levels".into()))
+}
+
+/// Puts the levels that pass `k` reads together, and writes them where its job `t`, which is laid, finds them.
+#[allow(clippy::too_many_arguments)]
+fn write_levels(exec: &crate::pvrexec::PvrExecutor, row: &Row, places: &[Place], cpu: &dyn Cpu, p: &Pass, k: usize, t: u64, at: &[(usize, u64)]) -> Result<(), Stop> {
+    for (&i, r) in &row.steps[k].reads {
+        let Read::Levels(all) = r else { continue };
+        let (Some(x), Some(&(_, va))) = (p.plan.textures.get(i).and_then(|t| p.rec.textures.get(&t.0)), at.iter().find(|a| a.0 == i)) else { return Err(No("row-levels".into(), format!("texture {i} of pass {k} has no place")).into()) };
+        let rows = levels_of(row, places, cpu, k, x, all)?;
+        lap("levels-read");
+        let bpp = uipass::texel_bytes(x.pixel_format as u32).unwrap_or(4);
+        let bytes = crate::uimips::place(&rows, x.width as u32, x.height as u32, all.len() as u32, bpp).map_err(|e| crate::uilive::no_of(&e))?;
+        lap("levels-placed");
+        exec.ui_rewrite(t, va, &bytes).map_err(step)?;
+        lap("levels-written");
+    }
+    Ok(())
+}
 
 /// Pass `k`'s job, into its buffer and out of the others of the row. `at`: where a buffer lies, and its number. `blank`: to be laid out and not sent: past the kept jobs, and where a copy is not there yet something
 /// stands for its memory.
-fn job<'p>(m: &Maker, row: &Row, p: &Pass, k: usize, at: &dyn Fn(usize) -> (&'p Buffer, u64), mut ui: Ui, blank: bool) -> Result<Prepared, No> {
+fn job<'p>(m: &Maker, row: &Row, p: &Pass, k: usize, at: &dyn Fn(usize) -> (&'p Buffer, u64), mut ui: Ui, how: Levels, blank: bool) -> Result<Prepared, No> {
     let s = &row.steps[k];
     let place = at(s.buffer).0;
     let format = uipass::target_format(p.plan.format).ok_or_else(|| No(format!("ui-target-format:{}", p.plan.format), "no such target".into()))?;
@@ -156,6 +190,14 @@ fn job<'p>(m: &Maker, row: &Row, p: &Pass, k: usize, at: &dyn Fn(usize) -> (&'p 
         // One picture in rows, whichever level of iOS's it stands for: asked for a further level, the GPU gives the only one there is (lodpic2 [phone]).
         (t.format, t.width, t.height, t.levels, t.bytes) = (from.format as u32, from.size.0, from.size.1, 1, Arc::default());
         pics.textures.insert(i, Picture { id: COPIES | id, fd: there.fd, size: there.size, row: (there.bytes_per_row / bpp) as u32, width: t.width, height: t.height, format: from.format, offset: 0 });
+    }
+    if how == Levels::Beside {
+        for (&i, r) in &s.reads {
+            let Read::Levels(all) = r else { continue };
+            let (Some(t), Some(x)) = (p.plan.textures.get(i).and_then(|t| p.rec.textures.get(&t.0)), ui.textures.get_mut(i)) else { return no("ui-texture", "no such texture") };
+            (x.format, x.width, x.height, x.levels, x.bytes) = (t.pixel_format as u32, t.width as u32, t.height as u32, all.len() as u32, Arc::default());
+            pics.placed.insert(i, (LEVELS | (k as u64) << 16 | i as u64, Arc::new(vec![0; placed_bytes(t, all.len())?])));
+        }
     }
     if blank {
         for (i, t) in ui.textures.iter().enumerate().filter(|(_, t)| t.levels <= 1 && t.bytes.is_empty()) {
@@ -182,14 +224,14 @@ pub struct Wants {
 }
 
 /// The row's jobs as [`land`] will make them, of which nothing is sent: for their slots ([`crate::uisession::Session::make_room`]). `places`: each buffer and its number.
-pub fn wants(m: &Maker, row: &Row, passes: &[Pass], places: &[(Buffer, u64)], make: &mut dyn FnMut(usize) -> Result<Ui, No>) -> Result<Vec<Wants>, No> {
+pub fn wants(m: &Maker, row: &Row, passes: &[Pass], places: &[(Buffer, u64)], how: Levels, make: &mut dyn FnMut(usize) -> Result<Ui, No>) -> Result<Vec<Wants>, No> {
     passes.iter().enumerate().map(|(k, p)| {
         let mut ui = make(k)?;
-        with_levels(p.rec, p.plan, &row.steps[k], &mut ui, &mut |t, all| {
+        if how == Levels::Inside { with_levels(p.rec, p.plan, &row.steps[k], &mut ui, &mut |t, all| {
             let bpp = uipass::texel_bytes(t.pixel_format as u32).ok_or_else(|| No("ui-texture-format".into(), format!("{}", t.pixel_format)))?;
             Ok(vec![0; crate::uimips::rows_bytes(t.width as u32, t.height as u32, all.len() as u32, bpp) as usize])
-        })?;
-        let job = job(m, row, p, k, &|b| (&places[b].0, places[b].1), ui, true)?;
+        })? }
+        let job = job(m, row, p, k, &|b| (&places[b].0, places[b].1), ui, how, true)?;
         let clear = job.textures.iter().map(|t| (t.0, t.1.len() as u64)).chain(job.texels.iter().map(|t| (t.va, (t.bytes.len() as u64).next_multiple_of(0x1000)))).collect();
         Ok(Wants { desc: job.desc, snap: job.snap, clear })
     }).collect()
@@ -210,11 +252,10 @@ impl Drop for Numbers<'_> {
 }
 
 /// Whether everything that the words of a pass depend on is there before Vulkan comes: each texture lies in shared memory, or in a buffer of the row. Not a copy that comes with the turn, of which only then is
-/// known where it lies; not levels that the CPU has to place between two groups.
+/// known where it lies. Levels that the CPU has to place between two groups are written beside the job then ([`Levels::Beside`]).
 fn known(p: &Pass, s: &crate::uirow::Step) -> bool {
     p.plan.textures.iter().enumerate().all(|(i, t)| match s.reads.get(&i) {
-        Some(Read::Picture(_)) => true,
-        Some(Read::Levels(_)) => false,
+        Some(_) => true,
         None => p.rec.textures.get(&t.0).is_some_and(|t| matches!(Picture::of(t), Ok(Some(_)))),
     })
 }
@@ -238,7 +279,7 @@ fn lay(exec: &crate::pvrexec::PvrExecutor, row: &Row, place: &Place, k: usize, j
 /// With `ahead` the passes that are [`known`] are made and laid as soon as the command buffer was committed and its buffers' bytes are final, until Vulkan comes; each is sent in its place in the row, after the
 /// turn was asked for, as ever. A job is the same, word for word, whenever it is made.
 #[allow(clippy::too_many_arguments)]
-pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut dyn FnMut(usize) -> Result<Ui, No>, ahead: Option<&Ahead>, turn: &dyn Turn, cpu: &dyn Cpu, submit: &mut dyn FnMut(usize) -> Result<(), No>) -> Landed {
+pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut dyn FnMut(usize) -> Result<Ui, No>, how: Levels, ahead: Option<&Ahead>, turn: &dyn Turn, cpu: &dyn Cpu, submit: &mut dyn FnMut(usize) -> Result<(), No>) -> Landed {
     let mut held = Held(turn, TurnEnd::Untouched);
     let exec = Arc::clone(&m.kicker.exec);
     let bytes = |f: u64| uipass::texel_bytes(f as u32).map(u64::from).ok_or_else(|| No(format!("ui-target-format:{f}"), "no such target".into()));
@@ -246,25 +287,32 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
     let at = |b: usize| (&places[b].at, places[b].id);
     // The numbers of the row's jobs, where some are laid before those they come after; and which those are.
     let (mut first, mut laid) = (None, vec![false; passes.len()]);
+    // Where the levels a job reads lie beside it: texture and address.
+    let mut beside = vec![Vec::new(); passes.len()];
+    let theirs = |job: &Prepared, k: usize| -> Vec<(usize, u64)> { job.texels.iter().filter(|x| x.id >> 16 == (LEVELS >> 16 | k as u64)).map(|x| ((x.id & 0xffff) as usize, x.va)).collect() };
     let room = || match exec.ui_others_at_once() { n if n < passes.len() => Err(No("row-slots".into(), format!("{} passes, and {n} jobs at once", passes.len()))), _ => Ok(()) };
     let made = (|| -> Result<(), Stop> {
         wanted(row, passes, places)?;
         // Before Vulkan waits: the buffers are nobody else's. What one is to hold ahead comes with the turn.
         if !places.iter().filter(|p| !p.at.loaded).all(|p| cpu.fill(p.at.fd, p.at.size, crate::iosgpu::UNWRITTEN)) { return Err(No("landing-look".into(), "the CPU cannot write a buffer".into()).into()) }
-        if let Some(a) = ahead {
-            let which: Vec<usize> = (0..passes.len()).filter(|&k| known(&passes[k], &row.steps[k]) && (a.may)(k)).collect();
+        // A job that is laid and then not sent is let go by its number.
+        if ahead.is_some() || how == Levels::Beside {
+            first = Some(Numbers(&exec, exec.ui_numbers(passes.len()).map_err(step)?, passes.len()));
+            room()?;
+        }
+        if let (Some(a), Some(from)) = (ahead, first.as_ref().map(|f| f.1)) {
+            let inside = |k: usize| how == Levels::Inside && row.steps[k].reads.values().any(|r| matches!(r, Read::Levels(_)));
+            let which: Vec<usize> = (0..passes.len()).filter(|&k| known(&passes[k], &row.steps[k]) && !inside(k) && (a.may)(k)).collect();
             let word = if which.is_empty() { None } else { turn.committed(TURN_WAIT) };
             lap("committed");
             // Why not, if not, by name.
             match word { Some(true) => {} _ => crate::uisession::say(if which.is_empty() { "row-ahead-none" } else if word.is_none() { "row-ahead-no-word" } else { "row-ahead-not-final" }, 1) }
             if word == Some(true) {
-                let from = exec.ui_numbers(passes.len()).map_err(step)?;
-                first = Some(Numbers(&exec, from, passes.len()));
-                room()?;
                 for k in which {
                     // From then on the first job that can go goes first.
                     if turn.came() { break }
-                    let job = job(m, row, &passes[k], k, &at, make(k)?, false)?;
+                    let job = job(m, row, &passes[k], k, &at, make(k)?, how, false)?;
+                    beside[k] = theirs(&job, k);
                     lay(&exec, row, &places[row.steps[k].buffer], k, &job, &|j| from + j as u64, Some(from + k as u64), a.slots.get(k).copied())?;
                     laid[k] = true;
                     #[cfg(test)]
@@ -292,20 +340,26 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
             let gpu = |waited: &mut Option<bool>| { let was = exec.ui_fences(true); waited.get_or_insert(was); };
             let t = match first.as_ref().map(|f| f.1) {
                 Some(from) if laid[k] => {
+                    write_levels(&exec, row, places, cpu, p, k, from + k as u64, &beside[k])?;
                     gpu(&mut waited);
                     submit(k)?;
                     from + k as u64
                 }
                 _ => {
                     let mut ui = make(k)?;
-                    with_levels(p.rec, p.plan, s, &mut ui, &mut |t, all| levels_of(row, places, cpu, k, t, all))?;
-                    let job = job(m, row, p, k, &at, ui, false)?;
+                    if how == Levels::Inside { with_levels(p.rec, p.plan, s, &mut ui, &mut |t, all| levels_of(row, places, cpu, k, t, all))? }
+                    let job = job(m, row, p, k, &at, ui, how, false)?;
                     gpu(&mut waited);
                     room()?;
-                    submit(k)?;
+                    // With levels to be written it is laid first, and asked for once they are there.
+                    if how == Levels::Inside { submit(k)? }
                     let t = lay(&exec, row, place, k, &job, &|j| sent[j], first.as_ref().map(|f| f.1 + k as u64), ahead.and_then(|a| a.slots.get(k).copied()))?;
                     #[cfg(test)]
                     tests::saw(k, &job);
+                    if how == Levels::Beside {
+                        write_levels(&exec, row, places, cpu, p, k, t, &theirs(&job, k))?;
+                        submit(k)?;
+                    }
                     crate::uisession::done(job.snap);
                     t
                 }
@@ -433,8 +487,8 @@ pub(crate) mod tests {
     /// How a row goes: rows of the full target's or of the pass's own, what the CPU finds at each look, the job that is not to go, and whether any fence comes. `ahead`: made before Vulkan comes, but for pass `not`,
     /// whose buffers may not be read then.
     #[derive(Clone)]
-    struct How { shape: (u64, u64), looks: Vec<u8>, stops: usize, hangs: bool, ahead: bool, not: usize }
-    const WELL: How = How { shape: FULL, looks: Vec::new(), stops: 9, hangs: false, ahead: false, not: 9 };
+    struct How { shape: (u64, u64), looks: Vec<u8>, stops: usize, hangs: bool, ahead: bool, not: usize, levels: Levels }
+    const WELL: How = How { shape: FULL, looks: Vec::new(), stops: 9, hangs: false, ahead: false, not: 9, levels: Levels::Inside };
 
     type Words = (Vec<smelt_cmd::snap::Buf>, std::collections::HashMap<&'static str, Vec<u32>>, Vec<u32>);
     #[derive(Debug)]
@@ -459,7 +513,7 @@ pub(crate) mod tests {
         SAW.take();
         let end = {
             let turn = turn(seen.clone());
-            land(&c.maker(&k), row, &passes, &places, &mut |k| Ok(says[k].ui.clone()), how.ahead.then_some(&Ahead { may: &|k| k != how.not, slots: &[] }), &*turn, &Ours(Hands { seen: Some(seen.clone()), looks: how.looks.into(), ..Hands::default() }), &mut |k| {
+            land(&c.maker(&k), row, &passes, &places, &mut |k| Ok(says[k].ui.clone()), how.levels, how.ahead.then_some(&Ahead { may: &|k| k != how.not, slots: &[] }), &*turn, &Ours(Hands { seen: Some(seen.clone()), looks: how.looks.into(), ..Hands::default() }), &mut |k| {
                 if k == how.stops { return no("told", "to stop") }
                 went.push(k);
                 Ok(())
@@ -747,10 +801,22 @@ pub(crate) mod tests {
         let says = [clears.clone(), clears.clone().levels(&[Some(0), None], Some(vec![0x22; 400 * 36 + 200 * 18])), clears.clone().reads(1)];
         let row = planned(&says).unwrap_or_else(|n| panic!("{}: {}", n.0, n.1));
         assert_eq!(row.steps.iter().map(|s| s.group).collect::<Vec<_>>(), [0, 1, 1]);
-        let how = |ahead| How { looks: vec![0x11, 1, 2, 3], ahead, ..WELL };
+        let how = |ahead| How { looks: vec![0x11, 1, 2, 3], ahead, levels: Levels::Beside, ..WELL };
         let (a, b) = (with(&says, &row, how(false), None, 99), with(&says, &row, how(true), Some(true), 99));
         assert!(a.end == b.end && a.jobs == b.jobs && a.behind == b.behind && b.jobs.len() == 3, "{} {}", told(&b.end), b.order);
-        assert_eq!(b.order, format!("fill fill fill committed import {source} import 70 import 71 import 72 wait wait kick wait look import 71 wait kick wait kick done Untouched look look look"));
+        assert_eq!(b.order, format!("fill fill fill committed import {source} import 70 import 71 import 71 import 72 wait wait kick wait look wait kick wait kick done Untouched look look look"));
+        assert!(!a.order.contains("kick wait kick") && b.order.contains("look wait kick"), "{}", a.order);
+        // In the job itself, as without the switch, they can only be known then; and the picture is the same.
+        let inside = with(&says, &row, How { levels: Levels::Inside, ..how(true) }, Some(true), 99);
+        assert!(inside.end == a.end && inside.behind == a.behind && inside.jobs[1] != b.jobs[1] && inside.jobs[2] == b.jobs[2], "{} {}", told(&inside.end), inside.order);
+        assert_eq!(inside.order, format!("fill fill fill committed import {source} import 70 import 71 import 72 wait wait kick wait look import 71 wait kick wait kick done Untouched look look look"));
+        // The job whose levels turn out dropped, or that may not go, is let go though it is laid.
+        for (looks, stops, class) in [(vec![crate::iosgpu::UNWRITTEN], 9, "row-dropped"), (vec![0x11], 1, "told")] {
+            for ahead in [true, false] {
+                let g = with(&says, &row, How { looks: looks.clone(), stops, ..how(ahead) }, Some(true), 99);
+                assert!(matches!(&g.end, Landed::NotDrawn(n) if n.0 == class) && g.free == 4 && g.order.matches("kick").count() == 1, "{class}, {ahead}: {} {}", told(&g.end), g.order);
+            }
+        }
         println!("KIND a row with levels laid ahead: {}", b.order);
     }
 
@@ -878,7 +944,7 @@ pub(crate) mod tests {
             let row = Row { buffers: vec![uirow::Buffer { size: (100, 36), format: BGRA8, ahead: false, passes: vec![0] }], steps: vec![uirow::Step { buffer: 0, begin: Begin::Clear, reads: BTreeMap::new(), after: vec![], group: 0 }] };
             let turn = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
             let mut make = |_: usize| Ok(Ui { textures: crate::turn::textures_but(&rec, &plan, &BTreeMap::new())?, ..ui.clone() });
-            let end = land(&c.maker(&k), &row, &[Pass { rec: &rec, plan: &plan, covered: false }], &[place], &mut make, None, &Comes(&turn, late, comes), &Hands { seen: Some(seen.clone()), looks: vec![1].into(), ..Hands::default() }, &mut |_| Ok(()));
+            let end = land(&c.maker(&k), &row, &[Pass { rec: &rec, plan: &plan, covered: false }], &[place], &mut make, Levels::Inside, None, &Comes(&turn, late, comes), &Hands { seen: Some(seen.clone()), looks: vec![1].into(), ..Hands::default() }, &mut |_| Ok(()));
             let order = seen.lock().unwrap().order.join(" ");
             println!("KIND a row's copied source, comes {comes}: {order}");
             if comes {

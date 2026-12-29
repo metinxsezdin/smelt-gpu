@@ -1794,6 +1794,14 @@ impl PvrExecutor {
         Ok(st.ui.get_or_insert_with(|| crate::uisession::Session::new(limits)).numbers(n))
     }
 
+    /// See [`Session::rewrite`](crate::uisession::Session::rewrite).
+    pub fn ui_rewrite(&self, t: u64, va: u64, bytes: &[u8]) -> Result<(), ExecError> {
+        let mut st = self.state.lock();
+        let r = st.ui.as_mut().ok_or(ExecError::Hung)?.rewrite(t, va, bytes);
+        Self::ui_ended(&mut st);
+        r
+    }
+
     /// See [`Session::clear`](crate::uisession::Session::clear).
     pub fn ui_clear(&self, first: u64, n: usize) -> usize { self.state.lock().ui.as_mut().map_or(0, |u| u.clear(first, n)) }
 

@@ -404,7 +404,7 @@ impl Worker {
             let made = &self.made;
             // What its buffers hold by now is as good as anything: only how the job lies in memory counts.
             let from = Instant::now();
-            let w = crate::uishared::row::wants(&m, &row, &passes, &places, &mut |k| describe(&taken[k], made, &drawn_by(&row.steps[k]), samplers[k].clone(), true))?;
+            let w = crate::uishared::row::wants(&m, &row, &passes, &places, crate::turn::row_levels(), &mut |k| describe(&taken[k], made, &drawn_by(&row.steps[k]), samplers[k].clone(), true))?;
             making = from.elapsed().as_micros() as u64;
             w
         };

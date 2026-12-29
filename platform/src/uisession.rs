@@ -385,7 +385,7 @@ struct Brought {
     len: u64,
     /// The last job that named it.
     used: u64,
-    _memory: Vec<Buffer<'static>>,
+    memory: Vec<Buffer<'static>>,
     /// A block of iOS's buffers ([`crate::uirings`]), behind the wrap of it, and when a job last named it. As long as we have it iOS's own release of that memory waits, so it goes after [`BLOCK_FOR`].
     block: Option<(Arc<HostRegion>, Instant)>,
 }
@@ -655,6 +655,22 @@ impl Session {
             gone += 1;
         }
         gone
+    }
+
+    /// Writes `bytes` over the texels at `va` of job `t`, which is laid and not sent: for what is known only right before it goes ([`Texels`] whose number stands for the place and not for what is there).
+    pub fn rewrite(&mut self, t: u64, va: u64, bytes: &[u8]) -> Result<(), ExecError> {
+        if self.over.is_some() { return Err(ExecError::Hung) }
+        let of = self.slots.iter().find(|s| matches!(s.state, State::Laid(n, _) if n == t)).and_then(|s| s.brought.iter().find(|b| b.va == va && b.used == t && b.block.is_none()));
+        let long = (bytes.len() as u64).next_multiple_of(PAGE);
+        let Some(b) = of.filter(|b| b.len == long && bytes.len() % 4 == 0 && b.memory.iter().map(|m| m.size()).sum::<u64>() == long) else {
+            return Err(ExecError::Region(format!("job {t} has no texels of {long:#x} bytes at {va:#x} to be written")));
+        };
+        let good = b.memory.iter().zip(bytes.chunks(CHUNK as usize)).all(|(m, part)| {
+            let words: Vec<u32> = part.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+            m.write_words(0, &words)
+        });
+        lap("rewrite");
+        if good { Ok(()) } else { self.end(ExecError::Kmd(format!("ui session: texels {va:#x} are not mapped"))) }
     }
 
     /// Lays the job into a free slot. [`kick`](Self::kick) gives it to the kernel: in the order of the numbers, so none waits for one that comes later.
@@ -1363,7 +1379,7 @@ impl Slot {
                     None => continue,
                 },
             };
-            self.brought.push(Brought { va: t.va, id, len: t.len, used: job, _memory: memory, block: block.map(|b| (Arc::clone(b.0), Instant::now())) });
+            self.brought.push(Brought { va: t.va, id, len: t.len, used: job, memory, block: block.map(|b| (Arc::clone(b.0), Instant::now())) });
             new += 1;
         }
         self.brought.sort_by_key(|b| std::cmp::Reverse(b.used));
@@ -2630,6 +2646,31 @@ pub(crate) mod tests {
 
     fn at_(k: &Kick, va: u64, n: usize) -> Vec<u8> {
         at(&k.memory, va, n).unwrap()
+    }
+
+    /// Texels that are written once the job is laid: right before each kick the job's own memory holds them, though the slot had others there under the same number; a job that has gone, or a place or a length that
+    /// is not its own, is refused, and nothing is over.
+    #[test]
+    fn texels_are_written_over_before_the_kick() {
+        let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        let (w, open) = world();
+        let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails: true, look: true, append: false, timelines: false, fences: true });
+        const VA: u64 = 0x80_4000_0000;
+        // More than one buffer long, and no whole page.
+        let n = CHUNK as usize + 0x1234;
+        let texels = [Texels { va: VA, id: 7, bytes: Arc::new(vec![0; n]) }];
+        for round in 1..3u8 {
+            let want: Vec<u8> = (0..n).map(|i| (i % 251) as u8 ^ round).collect();
+            let t = s.lay(&open, &Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: Some(0x5a), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside { texels: &texels, ..Beside::default() } }).unwrap();
+            for (t, va, n) in [(t + 1, VA, n), (t, VA + PAGE, n), (t, VA, n - PAGE as usize)] { assert!(matches!(s.rewrite(t, va, &want[..n]), Err(ExecError::Region(_)))) }
+            s.rewrite(t, VA, &want).unwrap();
+            s.kick(t, None).unwrap();
+            assert!(at_(w.lock().unwrap().kicks.last().unwrap(), VA, n) == want, "round {round}");
+            assert!(matches!(s.rewrite(t, VA, &want), Err(ExecError::Region(_))), "it has gone");
+            s.wait(t).unwrap();
+            s.release(t);
+        }
+        assert!(!s.ended());
     }
 
     /// A no right before the kick: nothing is sent, iOS's image is mapped no longer, and the next job goes into the same slot.
