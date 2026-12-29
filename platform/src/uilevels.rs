@@ -85,7 +85,14 @@ impl Order {
         Ok(Order { size, quads, bytes: at[levels as usize] })
     }
 
-    /// The target, its image at `va`.
+    /// A word of the target that no level covers, by its byte: the pass writes zero there, always. Somebody who writes another word there first sees by it whether the job was dropped, whatever the levels hold.
+    pub fn witness(&self) -> Option<u64> {
+        let (c, d) = (self.size.0.ilog2(), self.size.1.next_power_of_two().ilog2());
+        let inside = |(x, y): (u32, u32), q: &Quad| (q.to.0..q.to.0 + q.size.0).contains(&x) && (q.to.1..q.to.1 + q.size.1).contains(&y);
+        (0..1u32 << (c + d)).rev().find(|&i| { let p = place_of(i, c, d); p.1 < self.size.1 && !self.quads.iter().any(|q| inside(p, q)) }).map(|i| 4 * i as u64)
+    }
+
+    /// The target, its image at `va`. Its memory is whole pages, and [`Order::bytes`] of it are the chain.
     pub fn target(&self, va: u64) -> Desc {
         let mut d = Desc::in_texture_order(self.size.0, self.size.1);
         // As every job of ours that is not of a captured size (`ReplayKicker::on`).
@@ -100,6 +107,11 @@ fn block() -> Vec<u8> {
     for i in 0..4 { b[144 + 2 * i..][..2].copy_from_slice(&0x3c00u16.to_le_bytes()) }
     for (i, x) in [0f32, 0., 1., 1.].iter().enumerate() { b[192 + 4 * i..][..4].copy_from_slice(&x.to_le_bytes()) }
     b
+}
+
+/// The levels as pictures of one level each, without texels: for a job that finds them in memory of their own (`uipass::Outside`).
+pub fn textures(w: u32, h: u32, levels: u32) -> Vec<Texture> {
+    (0..levels).map(|l| Texture { format: BGRA8 as u32, swizzle: [2, 3, 4, 5], width: extent(w, l), height: extent(h, l), word: (BGRA8 as u32) << 16, levels: 1, bytes: Arc::default() }).collect()
 }
 
 /// The pass: `pipe` is [`CARRIER`]'s, `sampler` takes the nearest texel, `levels` are the chain's, each a picture of one level. A draw for each level.
@@ -148,6 +160,19 @@ pub fn ui(order: &Order, pipe: &Pipe, sampler: Sampler, levels: Vec<Texture>) ->
     Ok(Ui { width: order.size.0, height: order.size.1, depth: None, format: BGRA8, load: false, undefined: false, clear: [0; 2], pipes: vec![pipe.clone()], draws, buffers, textures: levels, samplers: vec![sampler] })
 }
 
+/// A finished job of this kind out of a file: finished again for a target of `size`, in the texture unit's order or (`plain`) in rows, it must change no word. Its Desc and its TA command.
+#[cfg(feature = "ui")]
+pub fn known(kicker: &crate::iosgpu::ReplayKicker, s: &smelt_cmd::snap::Snapshot, size: (u32, u32), plain: bool) -> Result<(Desc, Vec<u32>), String> {
+    use smelt_cmd::desc::{Format, Target, Tiling};
+    let va = kicker.desc.layout.image;
+    let mut d = if plain { Desc::new(Target { width: size.0, height: size.1, tiling: Tiling::Linear, format: Format::Bgra8 }) } else { Desc::in_texture_order(size.0, size.1) };
+    (d.layout.image, d.force) = (va, true);
+    let (desc, mut t) = kicker.beside(d).finish_as(size, s, false).map_err(|e| format!("refused: levels-known: {e:?}"))?;
+    let ta = crate::uishared::round_to_8(&desc, &mut t).map_err(|e| format!("refused: levels-known: {}", e.1))?;
+    if t.bufs != s.bufs || t.parts != s.parts { return Err("refused: levels-known: finished again it is another job".into()) }
+    Ok((desc, ta))
+}
+
 #[cfg(all(test, feature = "ui"))]
 mod tests {
     use super::*;
@@ -155,9 +180,9 @@ mod tests {
     use crate::iosgpu::ReplayKicker;
     use crate::uiown::{side, tests::dumped};
     use crate::uipass::tests::{rd, region};
-    use crate::uipass::{IMAGE_FIRST, IMAGES, Outside, Pipes, STREAM};
+    use crate::uipass::{IMAGES, Outside, Pipes, STREAM, Span};
     use smelt_cmd::multi;
-    use smelt_cmd::snap::Snapshot;
+    use smelt_cmd::snap::{Buf, Snapshot};
 
     /// Every chain of BGRA8 that a pass of run1 read whole after its own row had drawn it: width, height, levels.
     const CHAINS: [(u32, u32, u32); 123] = [
@@ -181,7 +206,7 @@ mod tests {
 
     /// The levels as pictures of their own.
     fn pictures(all: &[u8], w: u32, h: u32, n: u32) -> Vec<Texture> {
-        (0..n).map(|l| Texture { format: BGRA8 as u32, swizzle: [2, 3, 4, 5], width: extent(w, l), height: extent(h, l), word: (BGRA8 as u32) << 16, levels: 1, bytes: Arc::new(uimips::level_rows(all, w, h, l, 4).unwrap().to_vec()) }).collect()
+        textures(w, h, n).into_iter().zip(0..).map(|(t, l)| Texture { bytes: Arc::new(uimips::level_rows(all, w, h, l, 4).unwrap().to_vec()), ..t }).collect()
     }
 
     /// The carrier as the phone's cache has it, and a nearest sampler of iOS's.
@@ -199,9 +224,10 @@ mod tests {
     }
 
     /// The job as it would go: its target, its memory, its TA command.
-    fn job(l: &Lent, kicker: &ReplayKicker, order: &Order, ui: &Ui) -> Result<(Desc, Snapshot, Vec<u32>), String> {
+    fn job(l: &Lent, kicker: &ReplayKicker, order: &Order, ui: &Ui) -> Result<(Desc, Snapshot, Vec<u32>), String> { job_with(l, kicker, order, ui, BTreeMap::new()) }
+    fn job_with(l: &Lent, kicker: &ReplayKicker, order: &Order, ui: &Ui, textures: BTreeMap<usize, Span>) -> Result<(Desc, Snapshot, Vec<u32>), String> {
         let kicker = kicker.beside(order.target(kicker.desc.layout.image));
-        let outside = Outside { own_size: true, ..Outside::default() };
+        let outside = Outside { own_size: true, textures, ..Outside::default() };
         let job = crate::uipass::build_beside(&l.pass.base, &l.pipes, ui, None, &outside)?;
         let (desc, mut s) = kicker.finish_as(order.size, &job.snap, ui.load).map_err(|e| format!("{e:?}"))?;
         let ta = crate::uishared::round_to_8(&desc, &mut s).map_err(|e| e.1)?;
@@ -289,6 +315,9 @@ mod tests {
                 left -= 1;
             } } }
             assert_eq!(left, 0, "{w}x{h}x{n}");
+            // The word that tells a dropped job: inside the memory, and zero.
+            let k = o.witness().unwrap_or_else(|| panic!("{w}x{h}x{n}: every word is a level's"));
+            assert!(k + 4 <= o.target(0).layout.image_size && placed.get(k as usize / 4).is_none_or(|w| *w == 0), "{w}x{h}x{n}");
             most = (most.0.max(o.quads.len()), most.1.max(o.size.1));
         }
         println!("LEVELS: {} chains, at most {} rectangles and {} rows", CHAINS.len(), most.0, most.1);
@@ -338,10 +367,78 @@ mod tests {
         let (desc, s, _) = job(&l, &kicker, &order, &u).unwrap();
         let with = |off: usize, x: u32| { let mut s = s.clone(); s.parts.get_mut("3D").unwrap()[off / 4] ^= x; drawn(&s, &l.pipe, desc.layout.image_size).is_ok_and(|(va, out)| va == desc.layout.image && right(512, 224, 6, &out)) };
         assert!(with(0xf8, 0));
-        for (off, x) in [(0xf8, 1 << 22), (0xf8, 1 << 24), (0xf8, 1 << 29), (0xf8, 1 << 30), (0xfc, 1), (0x104, 0x100), (0x100, 0x100)] { assert!(!with(off, x), "3D +{off:#x} ^ {x:#x}: not seen") }
+        // The height's logarithm is 9, as the width's. More would leave every pixel where it is, so only less is a fault: 8, and 1 with bit 32 gone.
+        assert!(with(0xf8, 1 << 30), "a height of 2^11 has the same order in its first 512 rows");
+        for (off, x) in [(0xf8, 1 << 22), (0xf8, 1 << 24), (0xf8, 1 << 29), (0xfc, 1), (0x104, 0x100), (0x100, 0x100)] { assert!(!with(off, x), "3D +{off:#x} ^ {x:#x}: not seen") }
         let mut t = s.clone();
         let (b, k) = t.find(smelt_cmd::fixed::U_EOR, 2).unwrap();
         t.bufs[b].words[k..k + 2].copy_from_slice(&smelt_cmd::size::usc_addr_words(desc.layout.image + 0x1000));
         assert!(drawn(&t, &l.pipe, desc.layout.image_size).is_ok_and(|x| x.0 != desc.layout.image));
+    }
+
+    /// The levels where a row has them, each in a buffer of its own, in rows of the full target's 3,120 bytes or of the pass's own (its width to 128 bytes): the same bytes.
+    #[test]
+    fn the_levels_may_lie_in_landing_buffers() {
+        let Some(l) = lent() else { return println!("SKIP: no PVRSP") };
+        let (kicker, _) = kicker_into(&l.pass.dir, region());
+        for (w, h, n) in [(104, 32, 3), (512, 224, 6), (36, 128, 4), (448, 960, 5)] {
+            for own in [false, true] {
+                let (order, all) = (Order::of(BGRA8, w, h, n).unwrap(), rows(w, h, n));
+                let u = ui(&order, &l.pipe, l.sampler, textures(w, h, n)).unwrap();
+                let (mut spans, mut held) = (BTreeMap::new(), vec![]);
+                for k in 0..n {
+                    let (lw, lh) = (extent(w, k), extent(h, k));
+                    let row = if own { (4 * lw).next_multiple_of(128) / 4 } else { 780 };
+                    // What lies beside the level in its buffer must not come in.
+                    let mut b = vec![0xbad0_bad0u32; (row * lh).next_multiple_of(0x400) as usize];
+                    for (y, r) in words(uimips::level_rows(&all, w, h, k, 4).unwrap()).chunks(lw as usize).enumerate() { b[y * row as usize..][..lw as usize].copy_from_slice(r) }
+                    let va = smelt_kmd::import::GUEST_WINDOW.0 + k as u64 * 0x100_0000;
+                    spans.insert(k as usize, Span { va, size: 4 * b.len() as u64, row, placed: false });
+                    held.push(Buf { va, flags: 0x30, words: b });
+                }
+                let (desc, mut s, _) = job_with(&l, &kicker, &order, &u, spans).unwrap_or_else(|e| panic!("{w}x{h}: {e}"));
+                s.bufs.extend(held);
+                let out = drawn(&s, &l.pipe, desc.layout.image_size).unwrap().1;
+                let p = words(&uimips::place(&all, w, h, n, 4).unwrap());
+                assert!(out[..p.len()] == p[..], "{w}x{h}, rows of their own {own}");
+            }
+        }
+    }
+
+    /// The jobs of `pvr/sh/genlevelpic.py` (`SMELT_LEVELPIC` names the folder; `chains.txt`: a line for each, its name, `placed` or `rows`, width, height, levels): each with its texels in it, finished. What must come out is
+    /// not written here: the reader reckons it by itself.
+    #[test]
+    fn jobs_of_the_levels_for_the_phone() {
+        let Ok(to) = std::env::var("SMELT_LEVELPIC") else { return println!("SKIP: no SMELT_LEVELPIC") };
+        let to = std::path::PathBuf::from(to);
+        let l = lent().unwrap();
+        let (kicker, _) = kicker_into(&l.pass.dir, region());
+        for line in std::fs::read_to_string(to.join("chains.txt")).unwrap().lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let [name, how, ref n @ ..] = f[..] else { panic!("{line}") };
+            let n: Vec<u32> = n.iter().map(|n| n.parse().unwrap()).collect();
+            let (w, h, n) = (n[0], n[1], n[2]);
+            let order = Order::of(BGRA8, w, h, n).unwrap();
+            let all = rows(w, h, n);
+            let u = ui(&order, &l.pipe, l.sampler, pictures(&all, w, h, n)).unwrap();
+            let (mut desc, mut s, mut ta) = job(&l, &kicker, &order, &u).unwrap();
+            let plain = match how { "placed" => false, "rows" => true, x => panic!("{x}") };
+            if plain {
+                // The same job into rows: two words of the 3D command, and nothing else.
+                let d3 = s.parts.get_mut("3D").unwrap();
+                (d3[0xf8 / 4], d3[0xfc / 4]) = (d3[0xf8 / 4] & !(0xff << 24 | 1 << 22), 0);
+                (desc, ta) = known(&kicker, &s, order.size, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+            }
+            assert_eq!(known(&kicker, &s, order.size, plain).unwrap().1, ta, "{name}");
+            assert!(known(&kicker, &s, order.size, !plain).is_err(), "{name}: it says which of the two it is");
+            let out = drawn(&s, &l.pipe, desc.layout.image_size).unwrap().1;
+            let dir = to.join("jobs").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            s.save_tri(&dir).unwrap();
+            std::fs::write(dir.join("size.txt"), format!("{} {} {how} {}\n", order.size.0, order.size.1, if plain { 4 * order.size.0 as u64 * order.size.1 as u64 } else { order.bytes })).unwrap();
+            // For the reader's own test: what the job's words say.
+            std::fs::write(dir.join("words.bin"), out.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            println!("LEVELPIC {name}: {how}, {w}x{h} with {n} levels: a target of {}x{}, {} rectangles in {} draws, {:#x} bytes", order.size.0, order.size.1, order.quads.len(), u.draws.len(), desc.layout.image_size);
+        }
     }
 }
