@@ -397,11 +397,8 @@ impl Desc {
     /// [meas capui1 g_*, a level of an image as colour 0: 256x112, 128x56, 16x7, 52x16, 112x168, held word for word against the same job in rows: `tests/capshare.rs`].
     pub fn in_texture_order(width: u32, height: u32) -> Desc {
         let mut d = Desc { morton: true, ..Desc::new(Target { width, height, tiling: Tiling::Linear, format: Format::Bgra8 }) };
-        // A height between two powers of two leaves holes, but its last pixel lies behind those of a target in rows.
-        let (x, y) = (width as u64 - 1, height as u64 - 1);
-        let m = width.next_power_of_two().min(height.next_power_of_two()).trailing_zeros();
-        let last = (0..m).fold(0, |i, k| i | (x >> k & 1) << (2 * k) | (y >> k & 1) << (2 * k + 1)) + ((x >> m | y >> m) << (2 * m));
-        d.layout.image_size = page(4 * (last + 1));
+        // All of the rounded sides: a height between two powers of two leaves holes, and its last pixel lies behind those of a target in rows.
+        d.layout.image_size = page(4 * width.next_power_of_two() as u64 * height.next_power_of_two() as u64);
         d
     }
 

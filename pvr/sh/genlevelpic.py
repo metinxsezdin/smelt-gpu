@@ -79,10 +79,10 @@ def read(d):
         word, say = judge(open(p, 'rb').read(), how, w, h, n, size(d, name)[0]); print('%s: %s: %s' % (name, word, say)); ok.append(word == 'RIGHT')
     print('THE ORDER: %s' % ('PASSED: every chain byte for byte' if all(ok) else 'NOT PASSED: %d of %d right' % (sum(ok), len(ok))))
     arms = {m[1]: tuple(map(int, m.groups()[1:])) for m in re.finditer(r'^ARM (\S+): (\d+) us a job at the median \((\d+) to (\d+)\)', log, re.M)}
-    clocks = set(re.findall(r'^row: .* counted: .*clock (.*) to (.*) MHz', log, re.M))
+    clocks = set(re.findall(r'^row: \S+ counted: .*clock (.*) to (.*) MHz', log, re.M))
     for r in ROWS: print('%s in a row: %s' % (r, '%d us a job at the median (%d to %d)' % arms[r] if r in arms else 'not measured'))
     if all(r in arms for r in ROWS):
-        both = sum(arms[r][0] for r in ROWS); print('THE COST: both chains of a row of Settings %d us: %s; the clock: %s' % (both, 'WORTH IT' if both <= 1000 else 'IT ENDS THE PLAN' if both > 3000 else 'BETWEEN: worth it only where Vulkan waits longer today', sorted(clocks)))
+        both = sum(arms[r][0] for r in ROWS); print('THE COST: both chains of a row of Settings %d us: %s; the clock: %s' % (both, 'NOT HELD against the lines: another clock' if clocks != {('Some(396)', 'Some(396)')} else 'WORTH IT' if both <= 1000 else 'IT ENDS THE PLAN' if both > 3000 else 'BETWEEN: worth it only where Vulkan waits longer today', sorted(clocks)))
     return all(ok)
 
 
@@ -118,7 +118,8 @@ Written by pvr/sh/genlevelpic.py; the jobs by the maker in platform/src/uilevels
 WHY. In a whole row one or two passes read several levels that the row drew. Today the CPU waits for them, places them and writes them while Vulkan waits (SHARED-TARGETS.md 18, groups). With this pass nobody waits.
 WHAT IT SUBMITS: 44 GPU SUBMITS OF OURS by our own driver (jobs.txt), none by the vendor's, in one process of ui_levels, iOS off, no retry: eight jobs alone, one after the other, then three rows of six for two of them.
 What draws is iOS's own program for a picture as it is (70bf2a), which ran on the phone in our jobs before (inplace). New is the target: two words of the 3D command that no job of ours had.
-WHAT COULD GO WRONG: the GPU writes the target's memory in an order we did not mean. It stays inside the target: with the largest pixel's place behind the memory's end the job is refused on the Mac, and the memory is ours alone.
+WHAT COULD GO WRONG: the GPU writes the target's memory in an order we did not mean. The target's memory is that of both sides rounded up to powers of two, so any order of the target's own
+pixels stays inside it, rows too; it is ours alone.
 TIME LIMITS: a fence later than 5 ms after the kick, or later than 20 ms with the kick itself, counts as a hang and ends the run; the process has 60 s. About 30 seconds in all.
 IT NEEDS THE USER'S YES before it runs. run.sh looks for a dark screen before it begins. iOS's program is in the jobs, no picture of iOS's: this folder never goes into git all the same.
 RUN (coordinator only, iOS off, the phone LOCKED):  sh $PVRSP/levelpic/run.sh     once; it takes the phone's lock itself, moves PHONE-STOP aside and back.

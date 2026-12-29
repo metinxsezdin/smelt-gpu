@@ -186,6 +186,6 @@ fn a_target_in_the_texture_units_order() {
     let mut d = Desc::in_texture_order(64, 64);
     d.target.format = Format::Rgba16f;
     assert!(d.check().unwrap_err().to_string().contains("texture unit's order"), "RGBA16F was never captured so");
-    // The last pixel of 512x448 lies behind the 512 * 448th.
-    assert_eq!((Desc::in_texture_order(512, 512).layout.image_size, Desc::in_texture_order(512, 448).layout.image_size), (0x10_0000, 4 * ((1 << 18) - (1 << 13))));
+    // The last pixel of 512x448 lies behind the 512 * 448th: the memory is that of the rounded sides.
+    assert_eq!((Desc::in_texture_order(512, 448).layout.image_size, Desc::in_texture_order(128, 64).layout.image_size), (0x10_0000, 0x8000));
 }
