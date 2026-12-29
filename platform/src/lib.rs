@@ -31,6 +31,8 @@ pub mod pushbind;
 #[cfg(feature = "hybrid")]
 pub mod uimips;
 #[cfg(feature = "hybrid")]
+pub mod uilevels;
+#[cfg(feature = "hybrid")]
 pub mod uipass;
 pub mod uisession;
 pub mod uipool;

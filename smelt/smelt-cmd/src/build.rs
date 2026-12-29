@@ -217,7 +217,7 @@ pub fn d3(d: &Desc) -> Block {
     // +0xf8/+0xfc, one 64-bit word [meas s01-s13]: clog2(W) bits 24-27 and clog2(H) bits 29-32 (0 for linear);
     // bit 22 twiddled; bit 17 RGBA8 / bit 11 BGRA8; bit 3 FBC on.
     let mut q = UNKNOWN_3D_0F8_LOW.value as u64;
-    if !t.linear() {
+    if !t.linear() || d.morton {
         q |= (clog2(t.width) as u64) << 24 | (clog2(t.height) as u64) << 29 | 1 << 22;
     }
     if t.fbc() {
@@ -331,7 +331,7 @@ fn size_bits(d: &Desc, low: u64) -> u64 {
 fn image_state(name: &'static str, d: &Desc, low: u64, bytes: usize) -> Block {
     let (t, l) = (&d.target, &d.layout);
     let mut b = Block::new(name, bytes);
-    let q = size_bits(d, low | if t.linear() { 4 } else { 1 });
+    let q = size_bits(d, low | if t.linear() && !d.morton { 4 } else { 1 });
     b.set(0, q as u32, Partial, "layout (bits 0-2), (W-1) << 27 over UNKNOWN low bits");
     b.set(4, (q >> 32) as u32, Measured, "size: (W-1) >> 5 | (H-1) << 10");
     if t.fbc() {
@@ -339,7 +339,7 @@ fn image_state(name: &'static str, d: &Desc, low: u64, bytes: usize) -> Block {
         b.set(0x1c, 0x0002_0000, Measured, "FBC on (0x20000)");
     } else {
         b.set(0x08, lo(l.image), Measured, "colour target bits 0-31");
-        let stride = if t.linear() { (d.row_pixels() - 1) << 14 } else { 0 };
+        let stride = if t.linear() && !d.morton { (d.row_pixels() - 1) << 14 } else { 0 };
         b.set(0x0c, UNKNOWN_TEX_00C_HIGH.value | (l.image >> 32) as u32 | stride, Partial,
             "colour target bits 32-39 | (pixels per row - 1) << 14 | UNKNOWN high bits");
     }
