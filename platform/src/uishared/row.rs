@@ -358,6 +358,9 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
                 for k in which {
                     // From then on the first job that can go goes first.
                     if turn.came() { break }
+                    // What it says before the job is made is what it is held to.
+                    #[cfg(feature = "place")]
+                    copies.extend(promised(&passes[k], &row.steps[k], k));
                     let ui = make(k)?;
                     if a.now.is_some() { read.push((k, ui.buffers.clone())) }
                     let job = job(m, row, &passes[k], k, &at, ui, how, false)?;
@@ -369,8 +372,6 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
                     crate::uisession::done(job.snap);
                     r?;
                     laid[k] = true;
-                    #[cfg(feature = "place")]
-                    copies.extend(promised(&passes[k], &row.steps[k], k));
                     lap("laid");
                 }
                 crate::uisession::say("row-laid-ahead", laid.iter().filter(|l| **l).count() as u64);
