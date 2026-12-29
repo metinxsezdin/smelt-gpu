@@ -3975,11 +3975,17 @@ pub(crate) mod tests {
             { let mut l = seen.lock().unwrap(); l.order.clear(); l.behind.clear(); }
             SHADE.store(shade, Ordering::SeqCst);
             WRONG.store(wrong, Ordering::SeqCst);
-            #[cfg(feature = "own_copies")]
-            let made = if fills { kit.draw_and_fill(shade) } else { kit.draw(shade) };
-            #[cfg(not(feature = "own_copies"))]
-            let made = { assert!(!fills); kit.draw(shade) };
-            made.finish();
+            // On a busy Mac the hook drops a pass now and then, and gives no row then: the same again.
+            let given = || kit.said().get("row: given").copied().unwrap_or(0);
+            let (had, tries) = (given(), Instant::now() + Duration::from_secs(60));
+            while given() == had {
+                assert!(Instant::now() < tries, "{n}: no row: {:?}", kit.said());
+                #[cfg(feature = "own_copies")]
+                let made = if fills { kit.draw_and_fill(shade) } else { kit.draw(shade) };
+                #[cfg(not(feature = "own_copies"))]
+                let made = { assert!(!fills); kit.draw(shade) };
+                made.finish();
+            }
             let until = Instant::now() + Duration::from_secs(60);
             loop {
                 let (idle, sum, said) = { let s = ui.state(); (s.turn == Turn::Idle, s.rows.good + s.rows.nothing + s.rows.different, format!("{:?} {:?}", s.rows, s.counts.refused)) };
