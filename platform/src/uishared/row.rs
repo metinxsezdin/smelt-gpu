@@ -243,10 +243,12 @@ pub struct Ahead<'a> {
     pub may: &'a dyn Fn(usize) -> bool,
     /// For each pass the number of the slot its like was tried with ([`crate::uisession::Session::make_room`]). Empty: not known.
     pub slots: &'a [u32],
-    /// Reads pass `k`'s buffers again, for a row whose bytes are proved ([`BYTES_CHANGED`]); None: it is not.
-    pub now: Option<&'a dyn Fn(usize) -> Result<Vec<Arc<Vec<u8>>>, No>>,
-    /// Passes of which the bytes were the same.
-    pub same: std::cell::Cell<u32>,
+    /// Whether the bytes of pass `k`, if it is made ahead, are proved ([`BYTES_CHANGED`]).
+    pub proves: &'a dyn Fn(usize) -> bool,
+    /// Reads such a pass's buffers again.
+    pub now: &'a dyn Fn(usize) -> Result<Vec<Arc<Vec<u8>>>, No>,
+    /// The passes of which the bytes were the same.
+    pub same: std::cell::RefCell<Vec<usize>>,
 }
 
 /// What a row is refused by, before its first job goes, if the buffers of a pass that was made ahead hold other bytes by then: the word that they are final was wrong. No row is laid ahead after that
@@ -362,7 +364,7 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
                     #[cfg(feature = "place")]
                     copies.extend(promised(&passes[k], &row.steps[k], k));
                     let ui = make(k)?;
-                    if a.now.is_some() { read.push((k, ui.buffers.clone())) }
+                    if (a.proves)(k) { read.push((k, ui.buffers.clone())) }
                     let job = job(m, row, &passes[k], k, &at, ui, how, false)?;
                     if !crate::uikeep::served() { again.push(k) }
                     beside[k] = theirs(&job, k);
@@ -381,10 +383,10 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
         // Nothing goes that was made for a copy which is not there.
         #[cfg(feature = "place")]
         kept_their_word(&copies)?;
-        if let Some((a, now)) = ahead.and_then(|a| Some((a, a.now?))).filter(|_| !read.is_empty()) {
+        if let Some(a) = ahead.filter(|_| !read.is_empty()) {
             // For the test alone, and Vulkan waits: a step of its own, which is no part of what the row holds (`turn::steps`).
             lap("begins");
-            let r: Result<(), No> = read.drain(..).try_for_each(|(k, was)| { same_bytes(k, &was, &now(k)?)?; a.same.set(a.same.get() + 1); Ok(()) });
+            let r: Result<(), No> = read.drain(..).try_for_each(|(k, was)| { same_bytes(k, &was, &(a.now)(k)?)?; a.same.borrow_mut().push(k); Ok(()) });
             lap(crate::turn::BYTES_PROVED);
             r?;
         }
@@ -594,10 +596,9 @@ pub(crate) mod tests {
             if how.proves == Some(k) { let last = Arc::make_mut(b.last_mut().unwrap()); *last.last_mut().unwrap() ^= 1 }
             Ok(b)
         };
-        let same = std::cell::Cell::new(0);
         let end = {
             let turn = turn(seen.clone());
-            land(&c.maker(&k), row, &passes, &places, &mut |k| Ok(says[k].ui.clone()), how.levels, how.ahead.then_some(&Ahead { may: &|k| k != how.not, slots: &[], now: how.proves.is_some().then_some(&now), same: same.clone() }), &*turn, &Ours(Hands { seen: Some(seen.clone()), looks: how.looks.into(), ..Hands::default() }), &mut |k| {
+            land(&c.maker(&k), row, &passes, &places, &mut |k| Ok(says[k].ui.clone()), how.levels, how.ahead.then_some(&Ahead { may: &|k| k != how.not, slots: &[], proves: &|_| how.proves.is_some(), now: &now, same: Default::default() }), &*turn, &Ours(Hands { seen: Some(seen.clone()), looks: how.looks.into(), ..Hands::default() }), &mut |k| {
                 assert!(crate::uikeep::is_quick(), "Vulkan waits");
                 if k == how.stops { return no("told", "to stop") }
                 went.push(k);
@@ -1095,7 +1096,7 @@ pub(crate) mod tests {
                 Ok(ui)
             };
             SAW.take();
-            let ahead = ahead.then(|| Ahead { may: &|_| true, slots: &[], now: None, same: Default::default() });
+            let ahead = ahead.then(|| Ahead { may: &|_| true, slots: &[], proves: &|_| false, now: &|_| unreachable!(), same: Default::default() });
             let early = ahead.is_some() && cfg!(feature = "place");
             let end = land(&c.maker(&k), &row, &[Pass { rec: &rec, plan: &plan, covered: false }], &[place], &mut make, Levels::Inside, ahead.as_ref(), &Comes(&turn, late.clone(), comes), &Hands { seen: Some(seen.clone()), looks: vec![1].into(), ..Hands::default() }, &mut |_| Ok(()));
             let order = seen.lock().unwrap().order.join(" ");

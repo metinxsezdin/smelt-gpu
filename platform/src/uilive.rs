@@ -4764,14 +4764,21 @@ pub(crate) mod tests {
         assert_eq!([None, Some("80"), Some(" 120 "), Some("121"), Some("100000"), Some("0"), Some(""), Some("-1"), Some("many")].map(row::runs), [40, 80, 120, 120, 120, 0, 40, 40, 40]);
     }
 
-    /// Twenty rows of a kind have the bytes that they were made of ahead held against those there when they go, and no more; another kind has twenty of its own.
+    /// Each pass of a kind of row has the bytes that it was made of ahead held against those there when the row goes, twenty times and no more. A pass that Vulkan was too quick for in the first rows has all of its
+    /// twenty still to come; another kind has its own.
     #[cfg(feature = "rows")]
     #[test]
     fn twenty_rows_of_a_kind_have_their_bytes_proved() {
-        let kind = |n: u32| vec![("a".to_string(), vec![0], (n, 36), 80u64, false)];
+        let kind = |n: u32| vec![("a".to_string(), vec![0], (n, 36), 80u64, false); 2];
         let mut rows = row::Rows::default();
-        for n in 0..25 { assert_eq!(rows.proves(&kind(1)), n < 20); if rows.proves(&kind(1)) { rows.was_proved(&kind(1)) } }
-        assert!(rows.proves(&kind(2)));
+        // The second pass is made ahead from the 16th row on.
+        for n in 0..40 {
+            let proves = rows.proves(&kind(1));
+            assert_eq!(proves, [n < 20, n < 35], "{n}");
+            let same: Vec<usize> = (0..2).filter(|&k| proves[k] && (k == 0 || n >= 15)).collect();
+            rows.was_proved(&kind(1), &same);
+        }
+        assert_eq!(rows.proves(&kind(2)), [true, true]);
     }
 
     /// By what a row is measured before it goes: the making of its jobs, of each shape the slowest of its last eight, one after the other, and on top the most that one of the last four rows took beyond that. Once

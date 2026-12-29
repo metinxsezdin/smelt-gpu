@@ -34,8 +34,8 @@ pub(super) struct Rows {
     pub room: Option<Ready>,
     /// As our thread saw it last: [`uisession::Session::room_changed`].
     pub changed: u32,
-    /// How many rows of each kind had their bytes proved ([`BYTES_ROWS`]).
-    pub(super) proved: BTreeMap<Vec<Wanted>, u32>,
+    /// In how many rows of each kind each pass had its bytes proved ([`BYTES_ROWS`]).
+    pub(super) proved: BTreeMap<Vec<Wanted>, Vec<u32>>,
     /// How often slots were made for a row, and when last.
     rooms: (u32, Option<Instant>),
     /// The [`outline`] of such a pass that kept a row back for want of that copy. Asked for the next time it comes: when a row is asked for, the ends of its passes are over.
@@ -115,7 +115,7 @@ impl Times {
     }
 }
 
-/// So many rows of each kind that were made ahead are held byte for byte: what was read at the commit against what the buffers hold when the row goes. As the first turns of a shape in place (`super::against`). The
+/// In so many rows of each kind each pass that was made ahead is held byte for byte (by pass, for Vulkan may come while only the first are made): what was read at the commit against what the buffers hold when the row goes. As the first turns of a shape in place (`super::against`). The
 /// comparison with Vulkan's picture says less: not of a picture that a later pass draws over, nor of one colour.
 pub(super) const BYTES_ROWS: u32 = 20;
 
@@ -151,13 +151,14 @@ pub(super) struct Ready {
 }
 
 impl Rows {
-    /// Whether the bytes of a row of this kind that is made ahead are still proved.
-    pub fn proves(&self, kind: &[Wanted]) -> bool { self.proved.get(kind).is_none_or(|n| *n < BYTES_ROWS) }
+    /// For each pass of a row of this kind, whether its bytes are still proved if it is made ahead.
+    pub fn proves(&self, kind: &[Wanted]) -> Vec<bool> { self.proved.get(kind).map_or_else(|| vec![true; kind.len()], |n| n.iter().map(|n| *n < BYTES_ROWS).collect()) }
 
-    /// One was, and they were the same.
-    pub fn was_proved(&mut self, kind: &[Wanted]) {
+    /// Those of these passes were, and they were the same.
+    pub fn was_proved(&mut self, kind: &[Wanted], passes: &[usize]) {
         if self.proved.len() >= KINDS && !self.proved.contains_key(kind) { self.proved.clear() }
-        *self.proved.entry(kind.to_vec()).or_default() += 1;
+        let n = self.proved.entry(kind.to_vec()).or_insert_with(|| vec![0; kind.len()]);
+        for &k in passes { n[k] += 1 }
     }
 
     /// The slots of these jobs, if they were the last that were all there and still are.
@@ -516,9 +517,9 @@ impl Worker {
         let slots = { let s = ui.state(); s.rows.room.as_ref().filter(|r| s.rows.any.is_some() && r.slots.len() == n).map(|r| r.slots.clone()).unwrap_or_default() };
         let kind: Vec<Wanted> = t.passes.iter().map(|p| (p.plan.shape.clone(), p.pipes.clone(), (p.plan.width, p.plan.height), p.plan.format, p.plan.load)).collect();
         let proves = ui.state().rows.proves(&kind);
-        let same = std::cell::Cell::new(0);
-        let end = crate::turn::land_row(&m, &t.row, &passes, &places, &mut describe, &slots, proves.then_some(&same), &*t.turn, self.cpu, &mut count);
-        if same.get() > 0 && !matches!(end, Landed::NotDrawn(_)) { ui.state().rows.was_proved(&kind) }
+        let mut same = Vec::new();
+        let end = crate::turn::land_row(&m, &t.row, &passes, &places, &mut describe, &slots, &|k| proves[k], &mut same, &*t.turn, self.cpu, &mut count);
+        if !same.is_empty() && !matches!(end, Landed::NotDrawn(_)) { ui.state().rows.was_proved(&kind, &same) }
         if let Some(was) = was { self.kicker.exec.ui_make_none(was); }
         let (steps, waited) = crate::turn::steps();
         drop(passes);
