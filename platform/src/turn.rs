@@ -969,8 +969,10 @@ mod tests {
             fn holds(&self) -> Result<(), String> { Ok(()) }
             fn end(&self, _: TurnEnd) -> bool { true }
         }
-        let long = Duration::from_millis(60);
-        for (comes, word, want, taken, waits) in [(3, 9999, None, 1, false), (9999, 4, Some(true), 0, false), (9999, 9999, None, 0, true)] {
+        // Where something ends the wait the limit is far off, for a Mac that is busy sleeps longer than it is told.
+        let (long, far) = (Duration::from_millis(60), Duration::from_secs(20));
+        for (comes, word, want, taken, long) in [(3, 99999, None, 1, far), (99999, 4, Some(true), 0, far), (99999, 99999, None, 0, long)] {
+            let waits = long < far;
             let side = Slow(comes.into(), word.into(), 0.into());
             let t = Fresh { held: Held::new(&side, true), came: AtomicBool::new(false) };
             let began = std::time::Instant::now();
