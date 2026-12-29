@@ -29,6 +29,8 @@ pub(super) struct Rows {
     pub room: Option<Ready>,
     /// As our thread saw it last: [`uisession::Session::room_changed`].
     pub changed: u32,
+    /// How many rows of each kind had their bytes proved ([`BYTES_ROWS`]).
+    pub(super) proved: BTreeMap<Vec<Wanted>, u32>,
     /// How often slots were made for a row, and when last.
     rooms: (u32, Option<Instant>),
     /// The [`outline`] of such a pass that kept a row back for want of that copy. Asked for the next time it comes: when a row is asked for, the ends of its passes are over.
@@ -105,6 +107,10 @@ impl Times {
         last_of(self.went.entry(jobs.to_vec()).or_default(), us, LAST);
     }
 }
+
+/// So many rows of each kind that were made ahead are held byte for byte: what was read at the commit against what the buffers hold when the row goes. As the first turns of a shape in place (`super::against`). The
+/// comparison with Vulkan's picture says less: not of a picture that a later pass draws over, nor of one colour.
+pub(super) const BYTES_ROWS: u32 = 20;
 
 /// How often slots are made for a row in this process, and the time between two.
 const ROOMS: (u32, Duration) = (40, Duration::from_millis(if cfg!(test) { 20 } else { 2000 }));
@@ -492,7 +498,15 @@ impl Worker {
         // Rows of any pictures had their slots made before ([`Room`]); if one is gone since, the row is Vulkan's.
         let was = ui.state().rows.any.is_some().then(|| self.kicker.exec.ui_make_none(true));
         let slots = { let s = ui.state(); s.rows.room.as_ref().filter(|r| s.rows.any.is_some() && r.slots.len() == n).map(|r| r.slots.clone()).unwrap_or_default() };
-        let end = crate::turn::land_row(&m, &t.row, &passes, &places, &mut describe, &slots, &*t.turn, self.cpu, &mut count);
+        let kind: Vec<Wanted> = t.passes.iter().map(|p| (p.plan.shape.clone(), p.pipes.clone(), (p.plan.width, p.plan.height), p.plan.format, p.plan.load)).collect();
+        let proves = ui.state().rows.proved.get(&kind).is_none_or(|n| *n < BYTES_ROWS);
+        let same = std::cell::Cell::new(0);
+        let end = crate::turn::land_row(&m, &t.row, &passes, &places, &mut describe, &slots, proves.then_some(&same), &*t.turn, self.cpu, &mut count);
+        if same.get() > 0 && !matches!(end, Landed::NotDrawn(_)) {
+            let mut s = ui.state();
+            if s.rows.proved.len() >= KINDS && !s.rows.proved.contains_key(&kind) { s.rows.proved.clear() }
+            *s.rows.proved.entry(kind.clone()).or_default() += 1;
+        }
         if let Some(was) = was { self.kicker.exec.ui_make_none(was); }
         let (steps, waited) = crate::turn::steps();
         drop(passes);
@@ -512,7 +526,7 @@ impl Worker {
             // As it was asked for: before what this one took counts.
             let (jobs, making, forecast) = {
                 let s = ui.state();
-                let jobs: Vec<Wanted> = t.passes.iter().map(|p| (p.plan.shape.clone(), p.pipes.clone(), (p.plan.width, p.plan.height), p.plan.format, p.plan.load)).collect();
+                let jobs = kind;
                 let making = s.rows.room.as_ref().filter(|r| r.jobs == jobs).map(|r| r.making);
                 let f = s.rows.times.forecast(&jobs, making);
                 (jobs, making, f)
@@ -525,6 +539,7 @@ impl Worker {
         }
         let ours = match end {
             Landed::NotDrawn(why) => {
+                if why.0 == crate::uishared::row::BYTES_CHANGED { say!("{what}: MADE AHEAD OF OTHER BYTES: iDroid's word that they are final was wrong; no row is laid ahead any more: {}", why.1) }
                 say!("{what}: NOT DRAWN, all of it is Vulkan's: {}: {}", why.0, why.1);
                 return Err(why);
             }

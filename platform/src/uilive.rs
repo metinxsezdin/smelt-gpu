@@ -3867,6 +3867,10 @@ pub(crate) mod tests {
         }
     }
 
+    /// How often the data of [`level_pass`]'s passes are read before they change.
+    #[cfg(feature = "rows")]
+    static READS_LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
     /// A recorded pass as a blur's step into level `n` of a texture of `(w, h, levels)`: the first reads a texture of its own, each other one the level before, which its data name as `asked`.
     /// `all`: what every level holds afterwards.
     #[cfg(feature = "rows")]
@@ -3881,7 +3885,12 @@ pub(crate) mod tests {
         r.textures.insert(4, outside);
         let mut data = vec![1u8; 0x3000];
         data[0x800..0x804].copy_from_slice(&asked.to_le_bytes());
-        r.buffers.insert(20, RecBuffer::new(0x3000, move || Some(data.clone())));
+        r.buffers.insert(20, RecBuffer::new(0x3000, move || {
+            let mut data = data.clone();
+            // Where a test says so, iOS writes the last byte behind so many reads.
+            if READS_LEFT.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)).is_err() { data[0x2fff] ^= 1 }
+            Some(data)
+        }));
         for c in &mut r.cmds {
             match c {
                 RecCmd::FragmentTexture { texture, .. } => *texture = Some(if n > 0 { 1 } else { 4 }),
@@ -3949,16 +3958,27 @@ pub(crate) mod tests {
             }
             // iDroid's own copies of a dry row count as writes, so its real word would be "not final" (SHARED-TARGETS.md, 20).
             #[cfg(feature = "commit")]
-            if crate::turn::all_ahead() { crate::turn::commits::told(&[turn.seq()], true) }
+            if crate::turn::all_ahead() && std::env::var("SMELT_TEST_WORD").is_err() { crate::turn::commits::told(&[turn.seq()], true) }
             ui.row_given(graft(&row), turn)
         } };
+        // iDroid's own word, and not the test's: as it says it with `SMELT_SHARED_OWN_COPIES=1`, and without.
+        let (real, own) = (std::env::var("SMELT_TEST_WORD").is_ok_and(|v| v == "idroid"), std::env::var("SMELT_SHARED_OWN_COPIES").is_ok_and(|v| v == "1"));
+        #[cfg(feature = "commit")]
+        if real { crate::turn::commits::hear() }
         let Some(kit) = rowkit::Kit::new(true, Box::new(exec), Box::new(ask), Arc::new(give), Some(LANDING_FD)) else { return println!("SKIP: no device") };
-        for (n, shade, wrong, want) in [(1u32, 0x20u8, 9u8, [0u32, 1, 0]), (2, 0x40, 9, [0, 2, 0]), (3, 0x60, 2, [0, 2, 1])] {
+        let mut rows = vec![(1u32, 0x20u8, 9u8, [0u32, 1, 0], false), (2, 0x40, 9, [0, 2, 0], false), (3, 0x60, 2, [0, 2, 1], false)];
+        // The third has a fill of the app's own in its command buffer.
+        if real { rows = vec![(1, 0x20, 9, [0, 1, 0], false), (2, 0x40, 9, [0, 2, 0], false), (3, 0x60, 9, [0, 3, 0], true), (4, 0x80, 9, [0, 4, 0], false)] }
+        let given = rows.len() as u64;
+        for (n, shade, wrong, want, fills) in rows {
             std::thread::sleep(Duration::from_millis(260));
             { let mut l = seen.lock().unwrap(); l.order.clear(); l.behind.clear(); }
             SHADE.store(shade, Ordering::SeqCst);
             WRONG.store(wrong, Ordering::SeqCst);
-            let made = kit.draw(shade);
+            #[cfg(feature = "own_copies")]
+            let made = if fills { kit.draw_and_fill(shade) } else { kit.draw(shade) };
+            #[cfg(not(feature = "own_copies"))]
+            let made = { assert!(!fills); kit.draw(shade) };
             made.finish();
             let until = Instant::now() + Duration::from_secs(60);
             loop {
@@ -3972,9 +3992,14 @@ pub(crate) mod tests {
             assert!(did.matches("kick").count() == 4 && l.behind == [false, true, true, true], "{n}: {did}; {:?}", l.behind);
             let s = ui.state();
             assert_eq!(([s.rows.good, s.rows.nothing, s.rows.different], s.over.is_none()), (want, true), "{n}: {:?}", s.counts.refused);
+            if real {
+                // Before the first row nothing was watched, and then rt says of nothing that it was not written.
+                assert!(n == 1 || did.contains("kick kick") == (own && !fills), "row {n}: {did}");
+                println!("KIND iDroid's own word{}, row {n}{}: {}", if own { ", its own copies left out" } else { "" }, if fills { ", with a fill of the app's" } else { "" }, if did.contains("kick kick") { "laid ahead" } else { "made in the turn" });
+            }
             println!("KIND both halves, row {n}: {did}; the hook: {:?}", kit.said());
         }
-        assert_eq!(kit.said().get("row: given"), Some(&3), "{:?}", kit.said());
+        assert_eq!(kit.said().get("row: given"), Some(&given), "{:?}", kit.said());
         kit.over();
         uichain::ON.set(false);
     }
@@ -4376,6 +4401,11 @@ pub(crate) mod tests {
         let mut runs = vec![(1u32, vec![], right, [0, 1, 0], 3), (2, vec![(pixel, 9)], right, [1, 1, 0], 3), (3, vec![(pixel, 9)], [9.0, 0.0, 0.0], [1, 1, 0], 2), (4, vec![(pixel, 1)], right, [1, 1, 1], 3)];
         // Between the asking and the drawing a copy of these draws shows a pixel left out: nothing is sent.
         if dontcare.is_some() { runs.insert(3, (5, vec![(pixel, 9)], right, [1, 1, 0], 0)) }
+        // Laid ahead: iOS writes a buffer between the word at the commit and the row's going. Nothing is sent, and the next row is made in its turn.
+        if crate::turn::all_ahead() {
+            let last = runs.pop().unwrap();
+            runs.extend([(6, vec![(pixel, 9)], right, [1, 1, 0], 0), (7, vec![(pixel, 9)], right, [2, 1, 0], 3), (last.0, last.1, last.2, [2, 1, 1], last.4)]);
+        }
         for (n, ours, asked, want, kicks) in runs {
             // Laid ahead, what is wrong with a later pass is known before the first is sent.
             let kicks = if crate::turn::all_ahead() && n == 3 { 0 } else { kicks };
@@ -4400,6 +4430,8 @@ pub(crate) mod tests {
             if n == 5 { ui.state().whole.insert(just.clone().unwrap(), (false, 2)); }
             #[cfg(feature = "commit")]
             if crate::turn::all_ahead() { crate::turn::commits::told(&[seq], true) }
+            // Two of the three passes are read at the commit; the first has a copied source, and is made in the turn.
+            READS_LEFT.store(if n == 6 { 2 } else { u32::MAX }, Ordering::SeqCst);
             ui.row_given(r, turn);
             let until = Instant::now() + Duration::from_secs(60);
             while ui.state().turn != Turn::Idle || Arc::strong_count(&keep) > 1 {
@@ -4415,6 +4447,9 @@ pub(crate) mod tests {
                 assert_eq!(refused("row-undefined"), was + 2);
                 ui.state().whole.insert(just.unwrap(), (true, 3));
             }
+            READS_LEFT.store(u32::MAX, Ordering::SeqCst);
+            if n == 6 { assert_eq!(refused(crate::uishared::row::BYTES_CHANGED), 1) }
+            if n == 7 { assert!(!did.contains("kick kick"), "no row is laid ahead any more: {did}") }
             println!("KIND a row the whole way{}, {n}: {did}", dontcare.map_or(String::new(), |k| format!(", level {k} of undefined contents")));
         }
         assert_eq!(refused("ui-chain-level"), 1, "the third row's data named level 0 for the pass into level 2");
@@ -4690,6 +4725,20 @@ pub(crate) mod tests {
             let rows: Vec<_> = said.lines().filter(|l| l.starts_with("KIND")).collect();
             rows.iter().for_each(|l| println!("AHEAD, FINAL SAID BY THE TEST: {l}"));
             assert!(rows.is_empty() || rows.iter().any(|l| l.contains("kick kick")), "{name}: nothing was laid ahead");
+        }
+    }
+
+    /// iDroid's real word at the commit, and nobody else's: a dry row is laid ahead only where iDroid leaves its own copies out (`SMELT_SHARED_OWN_COPIES=1`), and not if the app itself writes a buffer in the same
+    /// command buffer.
+    #[cfg(feature = "own_copies")]
+    #[test]
+    fn a_dry_row_is_laid_ahead_on_idroid_s_own_word() {
+        for own in ["1", "0"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "uilive::tests::both_halves_of_a_row", "--nocapture"])
+                .envs([("SMELT_UI_ROW_AHEAD", "1"), ("SMELT_TEST_ALL_AHEAD", "1"), ("SMELT_TEST_WORD", "idroid"), ("SMELT_SHARED_OWN_COPIES", own)]).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            said.lines().filter(|l| l.starts_with("KIND iDroid") || l.starts_with("SKIP")).for_each(|l| println!("{l}"));
+            assert!(out.status.success() && said.contains("1 passed"), "{own}: {said}\n{}", String::from_utf8_lossy(&out.stderr).lines().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
         }
     }
 

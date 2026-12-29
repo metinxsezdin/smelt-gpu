@@ -366,12 +366,18 @@ fn lapped(name: &str) -> bool {
     STEPS.with_borrow(|(_, steps)| steps.iter().any(|s| s.0 == name))
 }
 
+/// The step in which the bytes that a row was made of ahead are held against those in the buffers, while Vulkan waits: for a test, and no part of what a row holds.
+pub(crate) const BYTES_PROVED: &str = "bytes-proved";
+
 /// The steps of this thread's last turn in microseconds, for the log, and how long Vulkan waited: from the end of `comes` to that of `ends`.
 pub fn steps() -> (String, u64) {
     let (_, steps) = STEPS.take();
     let at = |name| steps.iter().position(|s| s.0 == name);
-    let held: u64 = match (at("comes"), at("ends")) { (Some(a), Some(b)) if a < b => steps[a + 1..=b].iter().map(|s| s.1).sum(), _ => 0 };
-    let line = format!("steps us: {}; Vulkan waited {held};{}", steps.iter().map(|(n, us)| format!("{n}={us}")).collect::<Vec<_>>().join(" "), crate::uisession::said());
+    // What only a proof took of it is said by itself.
+    let proof: u64 = steps.iter().filter(|s| s.0 == BYTES_PROVED).map(|s| s.1).sum();
+    let held: u64 = match (at("comes"), at("ends")) { (Some(a), Some(b)) if a < b => steps[a + 1..=b].iter().map(|s| s.1).sum::<u64>() - proof, _ => 0 };
+    let beside = if proof > 0 { format!(", and {proof} more for the proof of the bytes") } else { String::new() };
+    let line = format!("steps us: {}; Vulkan waited {held}{beside};{}", steps.iter().map(|(n, us)| format!("{n}={us}")).collect::<Vec<_>>().join(" "), crate::uisession::said());
     (line, held)
 }
 
@@ -498,19 +504,28 @@ pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
     }
 }
 
+// No row of this thread's is laid ahead any more.
+thread_local!(static ROW_AHEAD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 /// How rows' jobs get the levels that a pass reads together: one way for all rows of a process, for their slots were tried so.
 pub fn row_levels() -> uishared::row::Levels { if crate::ways::ROW_AHEAD.ever() { uishared::row::Levels::Beside } else { uishared::row::Levels::Inside } }
 
 /// [`uishared::row::land`] in iDroid's one turn for the whole row. `slots`: those its jobs were tried with. With `SMELT_UI_ROW_AHEAD=1` (off by default; `2`: `ways`) what can be is made before Vulkan comes
-/// ([`uishared::row::Ahead`]).
+/// ([`uishared::row::Ahead`]). `proves`: the bytes read ahead are held against those there when the row goes, and it gets how many passes had the same; once some were others no row is laid ahead any more.
 #[allow(clippy::too_many_arguments)]
-pub fn land_row(m: &Maker, row: &crate::uirow::Row, passes: &[uishared::row::Pass], places: &[uishared::row::Place], make: &mut dyn FnMut(usize) -> Result<Ui, No>, slots: &[u32], side: &dyn Side, cpu: &dyn Cpu,
+pub fn land_row(m: &Maker, row: &crate::uirow::Row, passes: &[uishared::row::Pass], places: &[uishared::row::Place], make: &mut dyn FnMut(usize) -> Result<Ui, No>, slots: &[u32], proves: Option<&std::cell::Cell<u32>>, side: &dyn Side, cpu: &dyn Cpu,
     submit: &mut dyn FnMut(usize) -> Result<(), No>) -> uishared::row::Landed {
     begin();
     let t = Fresh { held: Held::new(side, true), came: AtomicBool::new(false) };
     let may = |k: usize| apart(passes[k].rec, passes[k].plan);
-    let ahead = uishared::row::Ahead { may: &may, slots };
-    match uishared::row::land(m, row, passes, places, make, row_levels(), Some(&ahead).filter(|_| crate::ways::ROW_AHEAD.on() && !EARLY_OFF.get()), &t, cpu, submit) {
+    let now = |k: usize| buffers(passes[k].rec, passes[k].plan, false);
+    let ahead = uishared::row::Ahead { may: &may, slots, now: proves.map(|_| &now as _), same: Default::default() };
+    let on = crate::ways::ROW_AHEAD.on();
+    if on && ROW_AHEAD_OFF.get() { crate::uisession::say("row-ahead-off", 1) }
+    let end = uishared::row::land(m, row, passes, places, make, row_levels(), Some(&ahead).filter(|_| on && !ROW_AHEAD_OFF.get() && !EARLY_OFF.get()), &t, cpu, submit);
+    if let Some(n) = proves { n.set(ahead.same.get()) }
+    if matches!(&end, uishared::row::Landed::NotDrawn(n) if n.0 == uishared::row::BYTES_CHANGED) { ROW_AHEAD_OFF.set(true) }
+    match end {
         uishared::row::Landed::Drawn(_) if t.held.late.load(Ordering::Relaxed) => uishared::row::Landed::NotDrawn(No("landing-late".into(), "our jobs ended after Vulkan had gone on".into())),
         end => end,
     }

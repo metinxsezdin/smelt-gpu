@@ -243,6 +243,25 @@ pub struct Ahead<'a> {
     pub may: &'a dyn Fn(usize) -> bool,
     /// For each pass the number of the slot its like was tried with ([`crate::uisession::Session::make_room`]). Empty: not known.
     pub slots: &'a [u32],
+    /// Reads pass `k`'s buffers again, for a row whose bytes are proved ([`BYTES_CHANGED`]); None: it is not.
+    pub now: Option<&'a dyn Fn(usize) -> Result<Vec<Arc<Vec<u8>>>, No>>,
+    /// Passes of which the bytes were the same.
+    pub same: std::cell::Cell<u32>,
+}
+
+/// What a row is refused by, before its first job goes, if the buffers of a pass that was made ahead hold other bytes by then: the word that they are final was wrong. No row is laid ahead after that
+/// (`turn::land_row`).
+pub const BYTES_CHANGED: &str = "row-ahead-bytes-changed";
+
+/// Whether the bytes that pass `k` was made of are those its buffers hold now.
+fn same_bytes(k: usize, read: &[Arc<Vec<u8>>], now: &[Arc<Vec<u8>>]) -> Result<(), No> {
+    if read.len() != now.len() { return no(BYTES_CHANGED, format!("pass {k} was made of {} buffers and has {} now", read.len(), now.len())) }
+    for (i, (a, b)) in read.iter().zip(now).enumerate().filter(|(_, (a, b))| a != b) {
+        let n = a.iter().zip(b.iter()).filter(|(x, y)| x != y).count();
+        let at = a.iter().zip(b.iter()).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+        return no(BYTES_CHANGED, format!("buffer {i} of pass {k}, {} bytes, now {}: {n} are others than at the commit, from byte {at:#x} on", a.len(), b.len()));
+    }
+    Ok(())
 }
 
 /// The numbers of a row's jobs, from the first on, and how many. What was laid of them and did not go is let go with this, whatever ended the row: else no later job of the session would go.
@@ -289,6 +308,8 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
     let (mut first, mut laid) = (None, vec![false; passes.len()]);
     // Where the levels a job reads lie beside it: texture and address.
     let mut beside = vec![Vec::new(); passes.len()];
+    // What was read ahead, by pass, where it is to be proved.
+    let mut read: Vec<(usize, Vec<Arc<Vec<u8>>>)> = Vec::new();
     let theirs = |job: &Prepared, k: usize| -> Vec<(usize, u64)> { job.texels.iter().filter(|x| x.id >> 16 == (LEVELS >> 16 | k as u64)).map(|x| ((x.id & 0xffff) as usize, x.va)).collect() };
     let room = || match exec.ui_others_at_once() { n if n < passes.len() => Err(No("row-slots".into(), format!("{} passes, and {n} jobs at once", passes.len()))), _ => Ok(()) };
     // Those that no kept job served though they are on (`SMELT_UI_KEEP`): what a kept job costs beyond a patch comes when nobody waits.
@@ -313,7 +334,9 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
                 for k in which {
                     // From then on the first job that can go goes first.
                     if turn.came() { break }
-                    let job = job(m, row, &passes[k], k, &at, make(k)?, how, false)?;
+                    let ui = make(k)?;
+                    if a.now.is_some() { read.push((k, ui.buffers.clone())) }
+                    let job = job(m, row, &passes[k], k, &at, ui, how, false)?;
                     if !crate::uikeep::served() { again.push(k) }
                     beside[k] = theirs(&job, k);
                     let r = lay(&exec, row, &places[row.steps[k].buffer], k, &job, &|j| from + j as u64, Some(from + k as u64), a.slots.get(k).copied());
@@ -328,6 +351,13 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
             }
         }
         turn.wait(TURN_WAIT).map_err(|e| No("shared-fence".into(), e))?;
+        if let Some((a, now)) = ahead.and_then(|a| Some((a, a.now?))).filter(|_| !read.is_empty()) {
+            // For the test alone, and Vulkan waits: a step of its own, which is no part of what the row holds (`turn::steps`).
+            lap("begins");
+            let r = read.drain(..).try_for_each(|(k, was)| { same_bytes(k, &was, &now(k)?)?; a.same.set(a.same.get() + 1); Ok(()) });
+            lap(crate::turn::BYTES_PROVED);
+            r?;
+        }
         for (b, (of, p)) in row.buffers.iter().zip(places).enumerate().filter(|x| x.1.1.at.loaded) {
             let at = grid(&p.at, of.size, bytes(of.format)?);
             before.insert(b, (cpu.words(p.at.fd, p.at.size, &at).ok_or_else(|| No("landing-look".into(), "the CPU cannot read a buffer".into()))?, at));
@@ -504,8 +534,8 @@ pub(crate) mod tests {
     /// How a row goes: rows of the full target's or of the pass's own, what the CPU finds at each look, the job that is not to go, and whether any fence comes. `ahead`: made before Vulkan comes, but for pass `not`,
     /// whose buffers may not be read then.
     #[derive(Clone)]
-    struct How { shape: (u64, u64), looks: Vec<u8>, stops: usize, hangs: bool, ahead: bool, not: usize, levels: Levels }
-    const WELL: How = How { shape: FULL, looks: Vec::new(), stops: 9, hangs: false, ahead: false, not: 9, levels: Levels::Inside };
+    struct How { shape: (u64, u64), looks: Vec<u8>, stops: usize, hangs: bool, ahead: bool, not: usize, levels: Levels, proves: Option<usize> }
+    const WELL: How = How { shape: FULL, looks: Vec::new(), stops: 9, hangs: false, ahead: false, not: 9, levels: Levels::Inside, proves: None };
 
     type Words = (Vec<smelt_cmd::snap::Buf>, std::collections::HashMap<&'static str, Vec<u32>>, Vec<u32>);
     #[derive(Debug)]
@@ -528,9 +558,16 @@ pub(crate) mod tests {
         let passes: Vec<_> = says.iter().map(|s| Pass { rec: &s.rec, plan: &s.plan, covered: s.covered }).collect();
         let mut went = Vec::new();
         SAW.take();
+        // The bytes as they are when the row goes: one of the pass that `how` names is another.
+        let now = |k: usize| {
+            let mut b = says[k].ui.buffers.clone();
+            if how.proves == Some(k) { let last = Arc::make_mut(b.last_mut().unwrap()); *last.last_mut().unwrap() ^= 1 }
+            Ok(b)
+        };
+        let same = std::cell::Cell::new(0);
         let end = {
             let turn = turn(seen.clone());
-            land(&c.maker(&k), row, &passes, &places, &mut |k| Ok(says[k].ui.clone()), how.levels, how.ahead.then_some(&Ahead { may: &|k| k != how.not, slots: &[] }), &*turn, &Ours(Hands { seen: Some(seen.clone()), looks: how.looks.into(), ..Hands::default() }), &mut |k| {
+            land(&c.maker(&k), row, &passes, &places, &mut |k| Ok(says[k].ui.clone()), how.levels, how.ahead.then_some(&Ahead { may: &|k| k != how.not, slots: &[], now: how.proves.is_some().then_some(&now), same: same.clone() }), &*turn, &Ours(Hands { seen: Some(seen.clone()), looks: how.looks.into(), ..Hands::default() }), &mut |k| {
                 assert!(crate::uikeep::is_quick(), "Vulkan waits");
                 if k == how.stops { return no("told", "to stop") }
                 went.push(k);
@@ -883,6 +920,17 @@ pub(crate) mod tests {
         type Turns<'a> = &'a dyn Fn(Seen) -> Box<dyn Turn>;
         let usual: Turns = &|seen| Box::new(Told(fake(&seen), Some(true), 99.into()));
         let never: Turns = &|seen| Box::new(Told(Fake { gives: Err("it never came".into()), ..fake(&seen) }, Some(true), 99.into()));
+        // The bytes proved, and the same: the row goes. One byte of the last pass is another: nothing goes.
+        let g = go_in(&c, &says, &row, How { ahead: true, looks: vec![1, 2, 3], proves: Some(9), ..WELL }, usual);
+        assert!(matches!(g.end, Landed::Drawn(_)) && g.jobs.len() == 3, "{}", told(&g.end));
+        for k in 0..3 {
+            let g = go_in(&c, &says, &row, How { ahead: true, proves: Some(k), ..WELL }, usual);
+            assert!(matches!(&g.end, Landed::NotDrawn(n) if n.0 == BYTES_CHANGED && n.1.contains(&format!("of pass {k}, "))), "{}", told(&g.end));
+            assert_eq!((g.order.matches("kick").count(), g.ends, g.free), (0, vec![TurnEnd::Untouched], 4), "{}", g.order);
+            // A pass that is made in the turn reads what is there then.
+            let g = go_in(&c, &says, &row, How { ahead: true, proves: Some(k), not: k, looks: vec![1, 2, 3], ..WELL }, usual);
+            assert!(matches!(g.end, Landed::Drawn(_)), "{}", told(&g.end));
+        }
         for (what, stops, turn, class, kicks) in [("Vulkan never comes", 9, never, "shared-fence", 0), ("the first is not to go", 0, usual, "told", 0), ("a later one", 1, usual, "told", 1)] {
             let g = go_in(&c, &says, &row, How { ahead: true, stops, ..WELL }, turn);
             assert!(matches!(&g.end, Landed::NotDrawn(n) if n.0 == class), "{what}: {}", told(&g.end));

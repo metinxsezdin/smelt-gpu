@@ -57,6 +57,8 @@ timing = ["rows"]
 pictures = ["rows"]
 # For the tests alone: rows whose passes load RGBA16F, against an iDroid with `Takes::loads_half` (`$PVRSP/landing`, diff (e), `SMELT_SHARED_ROWS_TAKE=..,loads-half`). Our side needs no word for it: it goes by the buffer's rows.
 loads_half = ["pictures"]
+# For the tests alone: iDroid's own word at the commit of a dry row, against an iDroid with `SMELT_SHARED_OWN_COPIES` (`$PVRSP/landing`, diff (h)). Our side needs no word for it.
+own_copies = ["pictures", "commit"]
 
 [build-dependencies]
 # build.rs: the translator's name for the compiles kept on disk (src/uicache.rs).
