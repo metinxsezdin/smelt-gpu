@@ -270,13 +270,32 @@ impl Drop for Numbers<'_> {
     fn drop(&mut self) { self.0.ui_clear(self.1, self.2); }
 }
 
-/// Whether everything that the words of a pass depend on is there before Vulkan comes: each texture lies in shared memory, or in a buffer of the row. Not a copy that comes with the turn, of which only then is
-/// known where it lies. Levels that the CPU has to place between two groups are written beside the job then ([`Levels::Beside`]).
+/// Whether everything that the words of a pass depend on is there before Vulkan comes: each texture lies in shared memory, or in a buffer of the row, or is a copy
+/// of one level that comes with the turn, and iDroid says already where it will lie (feature `place`, while [`super::ToCome`] lives); without that word such a pass is made in the turn. Levels that the CPU has to place between two groups are written beside the job then ([`Levels::Beside`]).
 fn known(p: &Pass, s: &crate::uirow::Step) -> bool {
     p.plan.textures.iter().enumerate().all(|(i, t)| match s.reads.get(&i) {
         Some(_) => true,
-        None => p.rec.textures.get(&t.0).is_some_and(|t| matches!(Picture::of(t), Ok(Some(_)))),
+        None => p.rec.textures.get(&t.0).is_some_and(|x| matches!(Picture::of(x), Ok(Some(_))) || Picture::of_copy(x, p.plan.levels[i]).is_some()),
     })
+}
+
+/// The copies that pass `k` was made for before they ran.
+#[cfg(feature = "place")]
+type Promised = Vec<(usize, reims_vgpu_vulkan::offload::Late, reims_vgpu_vulkan::offload::LatePlace)>;
+#[cfg(feature = "place")]
+fn promised(p: &Pass, s: &crate::uirow::Step, k: usize) -> Promised {
+    let from = p.plan.textures.iter().enumerate().filter(|(i, _)| !s.reads.contains_key(i)).filter_map(|(_, t)| p.rec.textures.get(&t.0)).filter(|t| t.shared.is_none());
+    from.filter_map(|t| t.late.as_ref().and_then(|l| Some((k, l.clone(), l.place().ok()?)))).collect()
+}
+
+/// Whether they are there, once Vulkan came, and where they were said to be.
+#[cfg(feature = "place")]
+fn kept_their_word(all: &Promised) -> Result<(), No> {
+    for (k, late, place) in all {
+        let b = late.wait(Duration::ZERO).map_err(|e| No("ui-copy".into(), format!("a source of pass {k}: {e}")))?;
+        if !b.is_at(place) { return no("row-copy-elsewhere", format!("a source of pass {k} does not lie where its job was made for")) }
+    }
+    Ok(())
 }
 
 /// Lays job `k` and says its number. The numbers of those before it are `of(j)`; `number` is its own, where it has one.
@@ -310,6 +329,9 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
     let mut beside = vec![Vec::new(); passes.len()];
     // What was read ahead, by pass, where it is to be proved.
     let mut read: Vec<(usize, Vec<Arc<Vec<u8>>>)> = Vec::new();
+    // While these live no other copy of iDroid's goes where a job was made to read one.
+    #[cfg(feature = "place")]
+    let mut copies = Promised::new();
     let theirs = |job: &Prepared, k: usize| -> Vec<(usize, u64)> { job.texels.iter().filter(|x| x.id >> 16 == (LEVELS >> 16 | k as u64)).map(|x| ((x.id & 0xffff) as usize, x.va)).collect() };
     let room = || match exec.ui_others_at_once() { n if n < passes.len() => Err(No("row-slots".into(), format!("{} passes, and {n} jobs at once", passes.len()))), _ => Ok(()) };
     // Those that no kept job served though they are on (`SMELT_UI_KEEP`): what a kept job costs beyond a patch comes when nobody waits.
@@ -324,6 +346,8 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
             room()?;
         }
         if let (Some(a), Some(from)) = (ahead, first.as_ref().map(|f| f.1)) {
+            #[cfg(feature = "place")]
+            let _come = super::ToCome::on();
             let inside = |k: usize| how == Levels::Inside && row.steps[k].reads.values().any(|r| matches!(r, Read::Levels(_)));
             let which: Vec<usize> = (0..passes.len()).filter(|&k| known(&passes[k], &row.steps[k]) && !inside(k) && (a.may)(k)).collect();
             let word = if which.is_empty() { None } else { turn.committed(TURN_WAIT) };
@@ -345,12 +369,17 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
                     crate::uisession::done(job.snap);
                     r?;
                     laid[k] = true;
+                    #[cfg(feature = "place")]
+                    copies.extend(promised(&passes[k], &row.steps[k], k));
                     lap("laid");
                 }
                 crate::uisession::say("row-laid-ahead", laid.iter().filter(|l| **l).count() as u64);
             }
         }
         turn.wait(TURN_WAIT).map_err(|e| No("shared-fence".into(), e))?;
+        // Nothing goes that was made for a copy which is not there.
+        #[cfg(feature = "place")]
+        kept_their_word(&copies)?;
         if let Some((a, now)) = ahead.and_then(|a| Some((a, a.now?))).filter(|_| !read.is_empty()) {
             // For the test alone, and Vulkan waits: a step of its own, which is no part of what the row holds (`turn::steps`).
             lap("begins");
@@ -1021,6 +1050,7 @@ pub(crate) mod tests {
                 if !self.0.seen.lock().unwrap().order.contains(&"wait".to_string()) { if self.2 { self.1.ready() } else { self.1.fail("the copy is lost") } }
                 self.0.wait(most)
             }
+            fn committed(&self, _: Duration) -> Option<bool> { Some(true) }
             fn done(&self, end: TurnEnd) { self.0.done(end) }
         }
         let Some(mut c) = case(100, 36, 128) else { return };
@@ -1028,7 +1058,10 @@ pub(crate) mod tests {
         let (_, plan, ui) = c.made();
         const COPY_FD: i32 = 60;
         let size = (780 * 4 * 1740u64).next_multiple_of(0x10000);
-        for comes in [true, false] {
+        // The same made ahead, for the place that iDroid says; `moved`: the copy lies elsewhere in the end, which iDroid does not do.
+        let mut jobs = Vec::new();
+        for (comes, ahead, moved) in [(true, false, false), (false, false, false), (true, true, false), (false, true, false), (true, true, true)] {
+            if moved && cfg!(not(feature = "place")) { continue }
             let bytes = Arc::new(vec![7u8; 40 * 20 * 8]);
             let late = Late::default();
             // In the second page of its memory.
@@ -1043,16 +1076,27 @@ pub(crate) mod tests {
             let place = Place { at: Buffer { fd: 70, offset: 0, size, bytes_per_row: 780 * 4, rows: 1740, loaded: false }, id: 200, landing };
             let row = Row { buffers: vec![uirow::Buffer { size: (100, 36), format: BGRA8, ahead: false, passes: vec![0] }], steps: vec![uirow::Step { buffer: 0, begin: Begin::Clear, reads: BTreeMap::new(), after: vec![], group: 0 }] };
             let turn = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
-            let mut make = |_: usize| Ok(Ui { textures: crate::turn::textures_but(&rec, &plan, &BTreeMap::new())?, ..ui.clone() });
-            let end = land(&c.maker(&k), &row, &[Pass { rec: &rec, plan: &plan, covered: false }], &[place], &mut make, Levels::Inside, None, &Comes(&turn, late, comes), &Hands { seen: Some(seen.clone()), looks: vec![1].into(), ..Hands::default() }, &mut |_| Ok(()));
+            let mut make = |_: usize| {
+                let ui = Ui { textures: crate::turn::textures_but(&rec, &plan, &BTreeMap::new())?, ..ui.clone() };
+                if moved { late.recorded(LateBytes::new(bytes.as_ptr() as usize, bytes.len(), 40 * 8, bytes.clone()).with_dmabuf(Some(LateDmaBuf { id: 9, fd: COPY_FD, offset: 0x2000, size: 0x4000 }))) }
+                Ok(ui)
+            };
+            SAW.take();
+            let ahead = ahead.then(|| Ahead { may: &|_| true, slots: &[], now: None, same: Default::default() });
+            let early = ahead.is_some() && cfg!(feature = "place");
+            let end = land(&c.maker(&k), &row, &[Pass { rec: &rec, plan: &plan, covered: false }], &[place], &mut make, Levels::Inside, ahead.as_ref(), &Comes(&turn, late.clone(), comes), &Hands { seen: Some(seen.clone()), looks: vec![1].into(), ..Hands::default() }, &mut |_| Ok(()));
             let order = seen.lock().unwrap().order.join(" ");
-            println!("KIND a row's copied source, comes {comes}: {order}");
-            if comes {
+            println!("KIND a row's copied source, comes {comes}{}: {order}", if early { ", made for its place" } else { "" });
+            if moved {
+                assert!(matches!(&end, Landed::NotDrawn(n) if n.0 == "row-copy-elsewhere") && !order.contains("kick"), "{end:?}: {order}");
+            } else if comes {
+                jobs.push(SAW.take());
                 assert!(matches!(end, Landed::Drawn(_)), "{end:?}");
-                assert_eq!(order, format!("fill wait import {COPY_FD} import 70 wait kick done Untouched look"));
+                assert_eq!(order, if early { format!("fill import {COPY_FD} import 70 wait wait kick done Untouched look") } else { format!("fill wait import {COPY_FD} import 70 wait kick done Untouched look") });
             } else {
                 assert!(matches!(&end, Landed::NotDrawn(n) if n.0 == "ui-copy") && !order.contains("kick"), "{end:?}: {order}");
             }
         }
+        assert!(jobs.len() == 2 && jobs[0] == jobs[1] && jobs[0].len() == 1, "another job, made for the place");
     }
 }

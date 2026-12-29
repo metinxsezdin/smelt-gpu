@@ -131,16 +131,35 @@ fn placed(number: u64, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<(u64, A
     })
 }
 
+// Whether a copied source counts as soon as iDroid says where it will lie ([`ToCome`]).
+thread_local!(static TO_COME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+/// While it lives [`Picture::of_copy`] takes copies that did not run yet, on this thread: a job names the place and not the texels. Whoever says so sends nothing before the copy is there, and there
+/// ([`row::land`]).
+struct ToCome(bool);
+impl ToCome {
+    fn on() -> ToCome { ToCome(TO_COME.replace(true)) }
+}
+impl Drop for ToCome {
+    fn drop(&mut self) { TO_COME.set(self.0) }
+}
+
+/// Where a copy lies, and the bytes of its rows.
+fn lies(late: &reims_vgpu_vulkan::offload::Late) -> Option<(reims_vgpu_vulkan::offload::LateDmaBuf, usize)> {
+    if let Ok(b) = late.wait(Duration::ZERO) { return Some((b.dmabuf?, b.bytes_per_row)) }
+    #[cfg(feature = "place")]
+    if TO_COME.get() { return late.place().ok().and_then(|p| Some((p.dmabuf?, p.bytes_per_row))) }
+    None
+}
+
 impl Picture {
     /// The copy of `t` that a turn brought, if it lies in memory our job can map and is of one level: rows without gaps, as the job would have
     /// placed them itself, so its entry is the one of every pass drawn by copies (`uipass`). Its texels never change while the record lives.
     pub fn of_copy(t: &RecTexture, levels: u32) -> Option<Picture> {
-        let b = t.late.as_ref()?.wait(Duration::ZERO).ok()?;
-        let d = b.dmabuf?;
+        let (d, bytes_per_row) = lies(t.late.as_ref()?)?;
         let bpp = uipass::texel_bytes(u32::try_from(t.pixel_format).ok()?)? as u64;
         let (width, height) = (u32::try_from(t.width).ok()?, u32::try_from(t.height).ok()?);
         let need = (t.width * bpp * t.height).next_multiple_of(0x1000);
-        let fits = levels == 1 && width > 0 && height > 0 && b.bytes_per_row as u64 == t.width * bpp && d.fd >= 0;
+        let fits = levels == 1 && width > 0 && height > 0 && bytes_per_row as u64 == t.width * bpp && d.fd >= 0;
         (fits && d.offset % 0x1000 == 0 && d.size % 0x1000 == 0 && d.offset + need <= d.size)
             .then_some(Picture { id: COPIES | d.id, fd: d.fd, size: d.size, row: width, width, height, format: t.pixel_format, offset: d.offset })
     }

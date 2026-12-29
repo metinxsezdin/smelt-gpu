@@ -57,6 +57,8 @@ timing = ["rows"]
 pictures = ["rows"]
 # For the tests alone: rows whose passes load RGBA16F, against an iDroid with `Takes::loads_half` (`$PVRSP/landing`, diff (e), `SMELT_SHARED_ROWS_TAKE=..,loads-half`). Our side needs no word for it: it goes by the buffer's rows.
 loads_half = ["pictures"]
+# Passes of a row that sample a copied source, made before the copy ran (`SMELT_UI_ROW_AHEAD=1`). Needs the iDroid change of `$PVRSP/landing`, diff (g), `Late::place`, in the tree above.
+place = ["pictures", "commit"]
 # For the tests alone: iDroid's own word at the commit of a dry row, against an iDroid with `SMELT_SHARED_OWN_COPIES` (`$PVRSP/landing`, diff (h)). Our side needs no word for it.
 own_copies = ["pictures", "commit"]
 
