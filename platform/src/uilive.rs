@@ -3947,10 +3947,11 @@ pub(crate) mod tests {
                 let fd = p.record.landing.as_ref().expect("a landing for each").memory.fd;
                 SHADES.lock().unwrap().insert(fd, SHADE.load(Ordering::SeqCst) + 1 + k as u8 + (WRONG.load(Ordering::SeqCst) == k as u8) as u8);
             }
+            // iDroid's own copies of a dry row count as writes, so its real word would be "not final" (SHARED-TARGETS.md, 20).
+            #[cfg(feature = "commit")]
+            if crate::turn::all_ahead() { crate::turn::commits::told(&[turn.seq()], true) }
             ui.row_given(graft(&row), turn)
         } };
-        #[cfg(feature = "commit")]
-        if crate::turn::all_ahead() { crate::turn::commits::hear() }
         let Some(kit) = rowkit::Kit::new(true, Box::new(exec), Box::new(ask), Arc::new(give), Some(LANDING_FD)) else { return println!("SKIP: no device") };
         for (n, shade, wrong, want) in [(1u32, 0x20u8, 9u8, [0u32, 1, 0]), (2, 0x40, 9, [0, 2, 0]), (3, 0x60, 2, [0, 2, 1])] {
             std::thread::sleep(Duration::from_millis(260));
@@ -4034,10 +4035,11 @@ pub(crate) mod tests {
                 let shade = if l.loaded { 5 } else if x.before.is_some() { continue } else { SHADE.load(Ordering::SeqCst) + k as u8 };
                 SHADES.lock().unwrap().insert(l.memory.fd, shade + (WRONG.load(Ordering::SeqCst) == k as u8) as u8);
             }
+            // iDroid's own copies of a dry row count as writes, so its real word would be "not final" (SHARED-TARGETS.md, 20).
+            #[cfg(feature = "commit")]
+            if crate::turn::all_ahead() { crate::turn::commits::told(&[turn.seq()], true) }
             ui.row_given(graft(&row), turn)
         } };
-        #[cfg(feature = "commit")]
-        if crate::turn::all_ahead() { crate::turn::commits::hear() }
         let Some(mut kit) = Kit::with(Some(offload::Takes { pictures: true, loads: true, ..Default::default() }), Box::new(exec), Box::new(ask), Arc::new(give), Some(LANDING_FD)) else { return println!("SKIP: no device") };
         let (a, b) = (kit.add([100, 36], 1, BGRA8), kit.add([64, 48], 1, BGRA8));
         use crate::uirow::Begin::{Ahead, Clear, On};
@@ -4181,12 +4183,13 @@ pub(crate) mod tests {
             for l in row.passes.iter().filter_map(|x| x.record.landing.as_ref()) { log.lock().unwrap().sizes.insert(l.memory.fd, l.memory.size); }
             *LIES.lock().unwrap() = row.passes.iter().map(|x| x.record.landing.as_ref().map_or((0, 0, false), |l| (l.bytes_per_row, l.rows, l.loaded))).collect();
             LEVELS.lock().unwrap().2 = copy(&row);
+            // iDroid's own copies of a dry row count as writes, so its real word would be "not final" (SHARED-TARGETS.md, 20).
+            #[cfg(feature = "commit")]
+            if crate::turn::all_ahead() { crate::turn::commits::told(&[turn.seq()], true) }
             ui.row_given(row, turn)
         } };
         // Its word `screen` would say nothing here: it is of pictures that iDroid itself has in shared memory.
         let takes = offload::Takes { pictures: true, loads: true, formats: true, #[cfg(feature = "loads_half")] loads_half: true, ..Default::default() };
-        #[cfg(feature = "commit")]
-        if crate::turn::all_ahead() { crate::turn::commits::hear() }
         let Some(mut kit) = Kit::with(Some(takes), Box::new(exec), Box::new(ask), Arc::new(give), Some(LANDING_FD)) else { return println!("SKIP: no device") };
         let (a, h, s, g) = (kit.add([100, 36], 1, BGRA8), kit.add([64, 48], 1, RGBA16F), kit.add(SCREEN, 1, BGRA8), kit.add([40, 20], 1, RGBA16F));
         let pass = |into: usize, level: u8, shade: Option<u8>, reads: usize| Pass { into, level, shade, reads: vec![reads] };
@@ -4374,6 +4377,8 @@ pub(crate) mod tests {
         // Between the asking and the drawing a copy of these draws shows a pixel left out: nothing is sent.
         if dontcare.is_some() { runs.insert(3, (5, vec![(pixel, 9)], right, [1, 1, 0], 0)) }
         for (n, ours, asked, want, kicks) in runs {
+            // Laid ahead, what is wrong with a later pass is known before the first is sent.
+            let kicks = if crate::turn::all_ahead() && n == 3 { 0 } else { kicks };
             std::thread::sleep(Duration::from_millis(260));
             *LANDED.lock().unwrap() = ours;
             seen.lock().unwrap().order.clear();
@@ -4666,7 +4671,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The rows above once more, each laid before Vulkan comes as far as it can be (`SMELT_UI_ROW_AHEAD=1`), with iDroid's real word at the commit where its real half is there: the same pictures, refusals and
+    /// The rows above once more, each laid before Vulkan comes as far as it can be (`SMELT_UI_ROW_AHEAD=1`): the same pictures, refusals and
     /// ends, and jobs go one right behind the other, with nothing mapped between them.
     #[cfg(all(feature = "rows", feature = "commit"))]
     #[test]
