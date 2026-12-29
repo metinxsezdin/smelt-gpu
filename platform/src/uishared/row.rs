@@ -383,7 +383,7 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
         if let Some((a, now)) = ahead.and_then(|a| Some((a, a.now?))).filter(|_| !read.is_empty()) {
             // For the test alone, and Vulkan waits: a step of its own, which is no part of what the row holds (`turn::steps`).
             lap("begins");
-            let r = read.drain(..).try_for_each(|(k, was)| { same_bytes(k, &was, &now(k)?)?; a.same.set(a.same.get() + 1); Ok(()) });
+            let r: Result<(), No> = read.drain(..).try_for_each(|(k, was)| { same_bytes(k, &was, &now(k)?)?; a.same.set(a.same.get() + 1); Ok(()) });
             lap(crate::turn::BYTES_PROVED);
             r?;
         }

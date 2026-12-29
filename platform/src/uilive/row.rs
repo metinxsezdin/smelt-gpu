@@ -144,6 +144,15 @@ pub(super) struct Ready {
 }
 
 impl Rows {
+    /// Whether the bytes of a row of this kind that is made ahead are still proved.
+    pub fn proves(&self, kind: &[Wanted]) -> bool { self.proved.get(kind).is_none_or(|n| *n < BYTES_ROWS) }
+
+    /// One was, and they were the same.
+    pub fn was_proved(&mut self, kind: &[Wanted]) {
+        if self.proved.len() >= KINDS && !self.proved.contains_key(kind) { self.proved.clear() }
+        *self.proved.entry(kind.to_vec()).or_default() += 1;
+    }
+
     /// The slots of these jobs, if they were the last that were all there and still are.
     pub fn ready(&self, jobs: &[Wanted]) -> Option<&Ready> { self.room.as_ref().filter(|r| r.changed == self.changed && r.jobs == jobs) }
 }
@@ -499,14 +508,10 @@ impl Worker {
         let was = ui.state().rows.any.is_some().then(|| self.kicker.exec.ui_make_none(true));
         let slots = { let s = ui.state(); s.rows.room.as_ref().filter(|r| s.rows.any.is_some() && r.slots.len() == n).map(|r| r.slots.clone()).unwrap_or_default() };
         let kind: Vec<Wanted> = t.passes.iter().map(|p| (p.plan.shape.clone(), p.pipes.clone(), (p.plan.width, p.plan.height), p.plan.format, p.plan.load)).collect();
-        let proves = ui.state().rows.proved.get(&kind).is_none_or(|n| *n < BYTES_ROWS);
+        let proves = ui.state().rows.proves(&kind);
         let same = std::cell::Cell::new(0);
         let end = crate::turn::land_row(&m, &t.row, &passes, &places, &mut describe, &slots, proves.then_some(&same), &*t.turn, self.cpu, &mut count);
-        if same.get() > 0 && !matches!(end, Landed::NotDrawn(_)) {
-            let mut s = ui.state();
-            if s.rows.proved.len() >= KINDS && !s.rows.proved.contains_key(&kind) { s.rows.proved.clear() }
-            *s.rows.proved.entry(kind.clone()).or_default() += 1;
-        }
+        if same.get() > 0 && !matches!(end, Landed::NotDrawn(_)) { ui.state().rows.was_proved(&kind) }
         if let Some(was) = was { self.kicker.exec.ui_make_none(was); }
         let (steps, waited) = crate::turn::steps();
         drop(passes);

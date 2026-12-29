@@ -931,6 +931,22 @@ mod tests {
         EARLY.set(false);
     }
 
+    /// What the proof of a row's bytes takes is said by itself, and is no part of what the row held Vulkan.
+    #[test]
+    fn a_proof_is_no_part_of_the_hold() {
+        begin();
+        lap("comes");
+        std::thread::sleep(Duration::from_millis(5));
+        lap(BYTES_PROVED);
+        std::thread::sleep(Duration::from_millis(2));
+        lap("ends");
+        let (line, held) = steps();
+        let proof: u64 = line.split("waited ").nth(1).and_then(|l| l.split(", and ").nth(1)?.split(' ').next()?.parse().ok()).unwrap_or_else(|| panic!("{line}"));
+        assert!(proof >= 5000 && held >= 2000 && line.contains(&format!("Vulkan waited {held}, and {proof} more for the proof of the bytes")), "{line}");
+        let all: u64 = line.split("steps us: ").nth(1).unwrap().split(';').next().unwrap().split(' ').filter(|s| !s.starts_with("comes")).map(|s| s.split('=').nth(1).unwrap().parse::<u64>().unwrap()).sum();
+        assert_eq!(held + proof, all, "{line}");
+    }
+
     /// A row waits for the word at the commit no longer than Vulkan takes to come: then there is none, and the pictures are ours already.
     #[test]
     fn vulkan_does_not_wait_for_a_word_that_nobody_says() {

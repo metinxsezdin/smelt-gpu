@@ -4742,6 +4742,16 @@ pub(crate) mod tests {
         }
     }
 
+    /// Twenty rows of a kind have the bytes that they were made of ahead held against those there when they go, and no more; another kind has twenty of its own.
+    #[cfg(feature = "rows")]
+    #[test]
+    fn twenty_rows_of_a_kind_have_their_bytes_proved() {
+        let kind = |n: u32| vec![("a".to_string(), vec![0], (n, 36), 80u64, false)];
+        let mut rows = row::Rows::default();
+        for n in 0..25 { assert_eq!(rows.proves(&kind(1)), n < 20); if rows.proves(&kind(1)) { rows.was_proved(&kind(1)) } }
+        assert!(rows.proves(&kind(2)));
+    }
+
     /// By what a row is measured before it goes: the making of its jobs, of each shape the slowest of its last eight, one after the other, and on top the most that one of the last four rows took beyond that. Once
     /// a row of its kind went, by the longest of the last four of those alone, up or down.
     #[cfg(feature = "rows")]
