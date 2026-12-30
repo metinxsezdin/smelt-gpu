@@ -1,8 +1,117 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22; newest: section 10, frames on the screen)
+# Handover: Smelt, a direct GPU driver for the Pixel 10 Pro (state: 2026-12-30)
 
-Read this first. It assumes no knowledge of earlier conversations.
+Read section 1a first: it is the current state and assumes no knowledge of earlier conversations. Where an older section says something else, 1a wins.
 
-## 1a. Latest State (2026-12-22 — `main` at `11b7aae`)
+## 1a. Current state (2026-12-30): Claude hands over to Gemini, on the user's word
+
+Code: `main` = `origin/main` = `7465f54` when this was written; only this file changed after it. **Nothing runs or waits, on the Mac or on the phone.** The phone was last used on 2026-12-25, 13:15.
+
+### In short
+- **Goal of the user:** Smelt replaces Vulkan completely in iDroid (iOS on this phone), with our own shader compiler, at **120 frames a second**: 8.3 ms a picture for the GPU, and as much for each thread.
+- **Where it stands:** in shadow mode (Vulkan draws the screen, Smelt draws the same pass beside it and the two are compared) thousands of iOS's own passes came out equal. On the 25th, the last sessions: 0 pictures different, 0 hangs.
+  Our own compiler's programs cover 69.5 % (the proven share, counted on the recording `run1`).
+- **What is new since then is written and tested on the Mac only:** whole rows of passes sent in one go, jobs made before Vulkan is held, levels placed by the GPU. All of it is **off by default, and no GPU has drawn any of it**.
+- **What is next is on the phone**, in the order below, and each run needs the user's word. The next design decisions (a second thread, for one) depend on what those runs say, so do not write them ahead.
+
+### Rules that hold now (beside AGENTS.md and GEMINI.md)
+`GEMINI.md` is stricter than `AGENTS.md` about the phone: every iOS-on run, every submit of our own and every library install needs the user's explicit yes. Follow the stricter one.
+1. **No phone run without the user's word for exactly that run.** Name the runs, how long they take and what the phone must look like; ask once; wait. A word covers only what was named, and ends with those runs. An unlocked phone is not a word.
+   Why: on 2026-12-24 a run began on an unlock and its swipes went into an app the user was using.
+2. Groups A and B below were named to the user and **not answered yet**. Ask for them yourself; do not take an older "başlat" for them.
+3. Stop on a hang, a reboot, lost adb or a job that was dropped without being meant to. Tell the user. Nothing runs before they answer. No second try of a run on your own.
+4. **Drawing on the screen or into iOS's own image without Vulkan drawing over it (replace mode, `into`) needs a yes of its own each time.** Up to 4,000 triangles are allowed in iOS's image (the user, 2026-12-24); more is asked for.
+5. Never close an iOS that the user opened, never say what was seen in their apps, change no setting of the phone or the Mac.
+6. The user told Claude on 2026-12-23 to go on without asking until they say "dur". That was said to Claude; ask whether it holds for you. It never covered the phone runs of rule 1 or rule 4. On "dur" stop at once.
+7. Do not bring up again: charging the phone, the 500-pass `into` run (step4f), full-screen replace (ring2), old vendor listings in main's history, a licence for the repository. The user knows of them.
+8. Answers to the user: short, plain Turkish, the big picture first, no jargon. Say openly what went wrong and what was not measured.
+9. Before every run its bar and its prediction are written down and frozen by a checksum; the result is held against them, also when it is bad for us. Every check is shown to fail once on a broken variant.
+10. iDroid must not be updated by the user: that would remove our patches (they were told).
+
+### The next runs, in this order
+Set up in every shell: `. /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/env.sh; export PVRSP`. The phone's adb name comes from `sh $PVRSP/hybrid/shadow1/tools/run/serial.sh` (Wi-Fi while `$PVRSP/WIFI-ONLY` exists; the address in the rule files may be out of date).
+The Mac's lid must be open: closed, it sleeps and the scripts refuse to begin. All packages were checked again on 2026-12-30 without the phone: sums as frozen, names free.
+
+**A. iOS off, phone locked and dark, about 3 minutes, at most 62 submits of our own:**
+1. `sh $PVRSP/levelpic/run.sh`: 44 submits. Does the GPU place a chain of levels as the CPU does? Ends with `THE ORDER: PASSED`. It handles the lock and PHONE-STOP itself.
+2. `twobuf`: at most 12 submits. May a pass load from one buffer and store in another, and may a job wait for two others? **One of its jobs is dropped by the GPU on purpose.** Read `$PVRSP/twobuf/README.txt`; both checksum files must be OK.
+   It has no script of its own: wait for the dark (`sh $PVRSP/hybrid/sources/dark.sh`), check that iOS is off, take the lock (`phonelock.sh take twobuf 30`), move PHONE-STOP aside with a `trap` that puts it back, then once
+   `python3 pvr/sh/runcap.py $PVRSP/twobuf --phone /data/local/tmp/smelttwobuf`, give back both, then `python3 $PVRSP/twobuf/bar.py`. Exit 4 is a hang.
+3. `sh $PVRSP/twopic/run.sh`: 6 submits; a program of ours that reads two pictures. Ends with `ALL SIX`.
+
+**B. In iOS, shadow mode, about 18 minutes. iOS is off when it begins; the phone is unlocked on its home screen and nobody touches it until the end** (battery saver off, screen timeout 10 minutes or more: the user sets both):
+`sh $PVRSP/hybrid/shadow1/tools/run/session22.sh "cpu1b row4 ownblur1 ownrims1"`, in the background, its output into a new log. For each part it installs the part's library, starts iOS, **taps and swipes by itself**, ends iOS and cleans up; it stops at the first fault. Say all of this when you ask. It writes `USER-SAID-GO` itself, so start it only after the user's word.
+With `CHECKONLY=1` it checks on the Mac alone. The runs refuse below 15 % of the phone's battery (`MINBAT` lowers it; the user allowed that for one session only).
+
+| Part | Asks | If right, it opens |
+|---|---|---|
+| `cpu1b` | are kept and patched jobs word for word those made anew (`SMELT_UI_KEEP`)? `cpu1` was WRONG by one word, cured in `2d136c5` | `picture1`, `cpu2`, kept jobs in rows |
+| `row4` | home's blur chain in one turn, dry | `whole1` |
+| `ownblur1` | our blur program in iOS | a larger proven share |
+| `ownrims1` | our program for rims in iOS | a larger proven share |
+
+**After A and B, each with a yes of its own:**
+1. `picture1`: how long the GPU and our thread need for a whole picture; the most important number for 120. `sh $PVRSP/hybrid/picture/picture1.sh $PVRSP/hybrid/landlib/run-f44103c-timing ca15226b2943`, about 7 minutes, needs `cpu1b` not wrong. Expected: GPU 7.1 to 7.9 ms at 396 MHz, 4.7 to 6.6 at 587.
+2. `cpu2`: making at the commit and buffers in place. `sh $PVRSP/hybrid/shadow1/tools/run/cpu2.sh 94ca22679db4`, 600 s, needs `cpu1b` right and the file `USER-SAID-GO-cpu2`.
+3. `whole1`: the first whole rows of Settings, in stages 2, 3 and 5, 300 s each. `sh $PVRSP/landing/whole1/whole1.sh $PVRSP/hybrid/landlib/run-5e35da5 4c162cb5a808 STAGE MOST_US`. Needs `row4` right, `cpu1b` not wrong, `picture1` with a verdict, and the iDroid package `apply-row-f` applied (below).
+   `MOST_US` is how long a row may hold Vulkan, in microseconds: **the user's own number**, there is no default. By our table 30 ms are enough for stages 2 and 3, stage 5 needs 60 to 120. Tell them: up to 40 short hitches, Vulkan still draws everything, the memory beside iOS was never measured.
+4. The clamp program in iOS after `twopic` (`$PVRSP/hybrid/vert/clampbar` has the bar; the run's script is not written).
+5. A run of rows made ahead with kept jobs: some 80 rows (`SMELT_UI_ROW_RUNS=80`), a library of its own with `pictures`, `commit` and `place`, and the iDroid package `apply-row-h`. Not prepared: no library, no bar. `SMELT_UI_MAX` must allow some 1,200 submits.
+
+After every run: a dated entry in `PHONE-RUNS.md` (library's sum, figures, what it does not show), then commit and push.
+
+### What was written since 2026-12-25 (all off by default; `SHARED-TARGETS.md`, sections 18 to 20)
+| What | Where | Switch |
+|---|---|---|
+| A whole row of passes in one turn, any pictures, loads, both formats, the screen, readers of levels | `platform/src/uirow.rs`, `uishared/row.rs`, `uilive/row.rs` | `SMELT_UI_ROW_ANY=1..5` and `SMELT_UI_ROW_MOST_US` |
+| The row's jobs made and laid before Vulkan is held; the bytes read ahead are proved, each pass 20 times | `uishared/row.rs`, `turn.rs`, `uisession.rs` | `SMELT_UI_ROW_AHEAD=1`, `=2` in turns |
+| Kept jobs in rows | `uikeep.rs` | `SMELT_UI_KEEP=1` |
+| Levels placed by the GPU; **not wired into a row yet**, waits for `levelpic` | `uilevels.rs` | none yet |
+| How long a whole picture takes | feature `timing` | `SMELT_UI_PICTURE=1` |
+
+**Reckoned, not measured:** how long the usual row of Settings (15 passes, 396 MHz) holds Vulkan: 24.9 ms as built, 20.0 with everything made ahead that can be, 12.5 with kept jobs, 9.7 with buffers in place, 6.7 with the levels placed by the GPU; 4.5 of those are the GPU's own drawing.
+**The hold is not the pace:** making something ahead takes no work off the GPU or our thread. Whether 120 is reached only `picture1` can begin to say.
+
+**What only the phone can show:** a job that waits for two others; the memory of 15 or more slots beside iOS; how long a row really holds Vulkan; how often iOS's own work denies the word that the bytes are final; Vulkan copying out of a buffer that we drew. The kernel does not tell of a dropped job: its fence comes as if all were well.
+
+### iDroid's side
+Tree: `/Users/ecemnurerdem/idroid-build/iDroid`, branch `smelt-hybrid`, head `2104e64`, clean. **Local only, never pushed.** Prepared and **not applied**, in `$PVRSP/landing` (each with README.txt, titles.txt, go-back.sh):
+- `apply-row-f`: for `whole1`. Apply it only after group B, whose libraries were built from the tree as it is now.
+- `apply-row-g`, `apply-row-h`: the same and more ((g) says where a copy will lie, (h) leaves iDroid's own copies out of "bytes final"). `apply-row-h` only after `whole1`.
+- **Only one of the three is ever in the tree.** Never `apply-row` (it has a fault that (f) cures) nor `diff-keep`. Apply: `sh $PVRSP/hybrid/idroid-apply.sh DIR TITLE1 TITLE2 --dry`, then without `--dry`; f and h fitted dry on 2026-12-30.
+- Go back only with the package's `go-back.sh`. **Never `git reset` in `work/src`:** those trees hold all of iDroid's patches uncommitted. Once `apply-row-f` is in, main's tests need the feature `pictures`.
+- The trees `landing/wa` to `wh` are needed by the tests: keep them.
+
+### Libraries for the phone (`$PVRSP/hybrid/landlib/`)
+| Folder | Sum | For |
+|---|---|---|
+| `run-9dcaf93` | 94ca22679db4 | cpu1b, cpu2 |
+| `run-1b166dd` | 807bee1153c0 | row4, ownrims1 |
+| `run-1f4871b` | 4292ba745815 | ownblur1 |
+| `run-f44103c-timing` | ca15226b2943 | picture1 |
+| `run-5e35da5` | 4c162cb5a808 | whole1; built from `landing/wf`, all others from iDroid `2104e64` |
+
+### Tests: how, and the last result
+Everything heavy goes through `$PVRSP/onebuild.sh`, which queues builds so that the Mac is not overloaded, and waits below 10 % of its battery. Run the parts side by side in the background, from the main folder and on a commit:
+```sh
+. /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/env.sh
+sh $PVRSP/onebuild.sh sh $PVRSP/hybrid/suitesall.sh ct-fast all every kmd smelt-cmd
+sh $PVRSP/onebuild.sh sh $PVRSP/hybrid/suitespart.sh ct-fast2 planes noturn hybrid compiler
+sh $PVRSP/onebuild.sh sh $PVRSP/hybrid/setsonly.sh
+```
+Passed, 0 failed: all 437, every 417, planes 411, noturn 395, hybrid 280, compiler 155, smelt-cmd 140, kmd 17; 12 of 12 feature sets. The first three ran on `7465f54`, the others and the sets on `2b252a3`; between the two only one test in `turn.rs` changed.
+Against `landing/wh` with every feature: 394 passed, the 274 recorded jobs the same, the phone's build checked (`$PVRSP/hybrid/sources/rowahead/wholep.sh`; its `snap.sh` copies the worktree `agent-a7648c1598bf253e4`, so bring that to main's head first).
+Every test runs before a push that touches code. Not pushed ever: the commits acb7840, 6ef53a8, 67ed28f, c9b5bc3, 256ba15 and anything on top of them; look with `git merge-base --is-ancestor`.
+
+### Loose ends
+- Branches and worktrees of Claude's helpers under `.claude/worktrees/` and `~/smelt-wt-*`: their work is in main as far as it was wanted. Not cleaned up; look before deleting. About 11 GB of the disk are free.
+- `/private/tmp/claude-501/...` is emptied by the system. The old starter `go22.sh` there is gone and is not needed.
+- Open on the Mac, but wait for the phone's answers: `uilevels.rs` in a row (`levelpic`), buffers in place in rows (`cpu2`), a second thread (`picture1`), loads of RGBA16F in rows of a pass's own size.
+
+---
+
+**Everything below is older** and kept for its findings. Section 2's rules still hold where 1a does not say otherwise; section 3's test figures and "known failures" are of 2026-12-17.
+
+## Older: state of 2026-12-22 (`main` at `11b7aae`)
 
 **Phone & ADB:**
 - Pixel 10 Pro on **Wi-Fi ADB `172.19.5.82:5555`** (or USB `56111FDCH00BS1`; `shadow1/{install,collect,rollback}.sh` accept `ANDROID_SERIAL`).
@@ -97,7 +206,7 @@ Read this first. It assumes no knowledge of earlier conversations.
 
 ---
 
-**2026-12-17, 23:40: the work is back with Claude (Gemini stopped by the user). Gemini: do not resume unless the user asks.** Older steps and results: `HISTORY.md`.
+(2026-12-17 the work went from Gemini back to Claude; on 2026-12-30 the user gave it to Gemini again.) Older steps and results: `HISTORY.md`.
 
 ## 1. What this is
 
@@ -116,7 +225,7 @@ shader format (AIR) to GPU code for a limited set of shapes.
 
 These are counts on a recording, not pictures. Definitions, command and ranked blockers: end of `IOS-SHADER-NEEDS.md`.
 
-## 1a. State 2026-12-18, 05:35 (new path; read this before sections 4 to 6)
+## Older: state of 2026-12-18, 05:35 (read before sections 4 to 6)
 
 Decision: shaders = iOS AIR -> metal2vulkan SPIR-V -> vendor compiler on the phone; commands, memory, submit, sync, present = ours. Own compiler paused.
 
