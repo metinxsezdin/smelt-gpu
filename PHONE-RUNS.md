@@ -837,3 +837,10 @@ rimpic2 başlamadı: kullanıcı telefonu eline aldı, gönderilmedi.
 
 **`rowpic2`, 2026-12-31 13:13–13:16 (kütüphane `c47853ab9291` = `1fae76c-pictures`, tüm `row-any=5` / `pictures,loads,formats,loads-half,screen` / `instead` bayrakları, USB `56111FDCH00BS1`, pil %60, sıcaklık 36,8 → 38,0 °C): `0 given` (`row: a source that is not copied and cannot be: 1451`, `row: not taken: 1359`).**
 - `sent 0 of 120 at most ... at most Some(50000) us`; **168 EQUAL**, **0 DIFFERENT**, `faults/DROPPED: 0`, `crash lines: 0`, 45 meşgul saniye, ortalama **39 fps**, `THE APP DID NOT OPEN`. `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
+
+**`rowpic3`, 2026-12-31 14:06–14:08 (kütüphane `c47853ab9291` = `1fae76c-pictures`, `pictures,loads,formats` (`screen` hariç) + `SMELT_SHARED_ROWS=instead` + `SMELT_UI_TURN=into` + `SMELT_UI_ROW_LEVELS=1` + `SMELT_UI_KEEP=1`, USB `56111FDCH00BS1`, pil %61, sıcaklık 28,3 → 31,7 °C): `104 GEÇİŞ VULKAN'DAN ÇIKARILDI (`Drawn: 104`, `104 passes left out of Vulkan's work`)!`**
+- `ended {"Drawn": 104, "Dropped": 14, "Untouched": 50}` (`Dropped`: Smelt'in sessizce bıraktığı kayıt — GPU hatası/düşen iş **0**; `display: 59 frames in 1.02 s` görüldü).
+- **Süreler:** `real 92` ortanca **`6,6 ms`** (`6638 us`, `into-demo`'daki 12,3 ms'nin yarısı!), **`row 5` ortanca `4,0 ms` (`4019 us`)**, `beside 29` ortanca `18,1 ms`, `dry 13` ortanca `56,5 ms` (en fazla `133 ms`).
+- **6 farklı şekil** doğrudan Vulkan yerine çizildi (`fixed`, `path_blit`, `glass_background`, `path_cubic/path_rect`, `glass_background_sdf`, `luma_boost`); kopyalanamayan kaynak reddi `1.451 → 396`'ya düştü.
+- **Güvenilirlik:** **125 EQUAL**, **0 DIFFERENT**, `faults/DROPPED: 0`, `crash lines: 0`, 42 meşgul saniye, ortalama 29 fps (`dry`/`beside` ısınması yüzünden), `THE APP DID NOT OPEN`. `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
+- **Gösterilmeyen:** `levels-gpu` henüz 0; Ayarlar açılmadı ve ısınma sonrası saf FPS ayrı ölçülmedi.
