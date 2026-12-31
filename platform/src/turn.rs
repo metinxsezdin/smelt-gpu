@@ -508,7 +508,7 @@ pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
 thread_local!(static ROW_AHEAD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 /// How rows' jobs get the levels that a pass reads together: one way for all rows of a process, for their slots were tried so.
-pub fn row_levels() -> uishared::row::Levels { if crate::ways::ROW_AHEAD.ever() { uishared::row::Levels::Beside } else { uishared::row::Levels::Inside } }
+pub fn row_levels() -> uishared::row::Levels { if crate::ways::ROW_AHEAD.ever() || uishared::row::gpu_levels_on() { uishared::row::Levels::Beside } else { uishared::row::Levels::Inside } }
 
 /// [`uishared::row::land`] in iDroid's one turn for the whole row. `slots`: those its jobs were tried with. With `SMELT_UI_ROW_AHEAD=1` (off by default; `2`: `ways`) what can be is made before Vulkan comes
 /// ([`uishared::row::Ahead`]). `proves`: whether the bytes that pass `k` was made of ahead are held against those there when the row goes; `same` gets the passes that had the same. Once some were others no row is laid ahead any more.

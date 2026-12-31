@@ -186,17 +186,62 @@ fn placed_bytes(t: &RecTexture, levels: usize) -> Result<usize, No> {
     crate::uimips::offsets(t.width as u32, t.height as u32, levels as u32, bpp).last().map(|n| *n as usize).ok_or_else(|| No("ui-mipmaps".into(), "no levels".into()))
 }
 
-/// Puts the levels that pass `k` reads together, and writes them where its job `t`, which is laid, finds them.
+thread_local!(static GPU_LEVELS_CARRIER: std::cell::RefCell<Option<(crate::uipass::Pipe, crate::uipass::Sampler)>> = const { std::cell::RefCell::new(None) });
+
+/// Installs the [`crate::uilevels`] carrier pipeline and nearest sampler for this thread's row runs (`SMELT_UI_ROW_LEVELS=1`).
+pub fn set_gpu_levels_carrier(pipe: crate::uipass::Pipe, sampler: crate::uipass::Sampler) {
+    GPU_LEVELS_CARRIER.with(|c| *c.borrow_mut() = Some((pipe, sampler)));
+}
+
+/// Runs [`gpu_level_job`] on the GPU for one `Read::Levels` texture, returning the placed chain bytes.
+/// Returns `Ok(None)` when `SMELT_UI_ROW_LEVELS` is off, no carrier is installed, or the chain is refused (CPU fallback).
 #[allow(clippy::too_many_arguments)]
-fn write_levels(exec: &crate::pvrexec::PvrExecutor, row: &Row, places: &[Place], cpu: &dyn Cpu, p: &Pass, k: usize, t: u64, at: &[(usize, u64)]) -> Result<(), Stop> {
+fn place_levels_gpu(exec: &crate::pvrexec::PvrExecutor, m: &Maker, row: &Row, places: &[Place], p: &Pass, x: &RecTexture, all: &[Option<usize>], sent: &[u64]) -> Result<Option<Vec<u8>>, Stop> {
+    if !gpu_levels_on() { return Ok(None) }
+    let Some((pipe, sampler)) = GPU_LEVELS_CARRIER.with(|c| c.borrow().clone()) else { return Ok(None) };
+    let Ok((order, lv_job)) = gpu_level_job(m, row, places, p.rec, x, all, &pipe, sampler, m.kicker.desc.layout.image, false) else { return Ok(None) };
+    let after: Vec<u64> = all.iter().filter_map(|&b| b)
+        .filter_map(|b| row.buffers[b].passes.last().copied())
+        .filter_map(|j| sent.get(j).copied())
+        .collect();
+    let beside = crate::uisession::Beside { ta: &lv_job.ta, textures: &lv_job.textures, texels: &lv_job.texels, ..Default::default() };
+    let lv_t = exec.ui_lay(&crate::uisession::Job {
+        desc: &lv_job.desc, snap: &lv_job.snap, fill: None, before: None, after: &after,
+        anew: false, changes: crate::uipool::changes(&lv_job.snap), source: None, onto: None,
+        unordered: false, beside,
+    }).map_err(step)?;
+    crate::uisession::done(lv_job.snap);
+    let r = (|| -> Result<Vec<u8>, Stop> {
+        exec.ui_kick(lv_t, None).map_err(step)?;
+        exec.ui_wait(lv_t).map_err(|e| Stop::Fault(format!("{e:?}")))?;
+        exec.ui_picture(lv_t, order.bytes as usize).map_err(step)
+    })();
+    exec.ui_release(lv_t);
+    Ok(Some(r?))
+}
+
+/// Puts the levels that pass `k` reads together, and writes them where its job `t`, which is laid, finds them.
+/// When `SMELT_UI_ROW_LEVELS=1` and a carrier is set, complete BGRA8 chains are placed on the GPU via [`place_levels_gpu`];
+/// refusals fall back transparently to CPU [`levels_of`] + [`crate::uimips::place`].
+#[allow(clippy::too_many_arguments)]
+fn write_levels(exec: &crate::pvrexec::PvrExecutor, m: &Maker, row: &Row, places: &[Place], cpu: &dyn Cpu, p: &Pass, k: usize, t: u64, at: &[(usize, u64)], sent: &[u64]) -> Result<(), Stop> {
     for (&i, r) in &row.steps[k].reads {
         let Read::Levels(all) = r else { continue };
         let (Some(x), Some(&(_, va))) = (p.plan.textures.get(i).and_then(|t| p.rec.textures.get(&t.0)), at.iter().find(|a| a.0 == i)) else { return Err(No("row-levels".into(), format!("texture {i} of pass {k} has no place")).into()) };
-        let rows = levels_of(row, places, cpu, k, x, all)?;
-        lap("levels-read");
-        let bpp = uipass::texel_bytes(x.pixel_format as u32).unwrap_or(4);
-        let bytes = crate::uimips::place(&rows, x.width as u32, x.height as u32, all.len() as u32, bpp).map_err(|e| crate::uilive::no_of(&e))?;
-        lap("levels-placed");
+        let bytes = match place_levels_gpu(exec, m, row, places, p, x, all, sent)? {
+            Some(b) => {
+                lap("levels-gpu");
+                b
+            }
+            None => {
+                let rows = levels_of(row, places, cpu, k, x, all)?;
+                lap("levels-read");
+                let bpp = uipass::texel_bytes(x.pixel_format as u32).unwrap_or(4);
+                let b = crate::uimips::place(&rows, x.width as u32, x.height as u32, all.len() as u32, bpp).map_err(|e| crate::uilive::no_of(&e))?;
+                lap("levels-placed");
+                b
+            }
+        };
         exec.ui_rewrite(t, va, &bytes).map_err(step)?;
         lap("levels-written");
     }
@@ -443,7 +488,7 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
             let gpu = |waited: &mut Option<bool>| { let was = exec.ui_fences(true); waited.get_or_insert(was); };
             let t = match first.as_ref().map(|f| f.1) {
                 Some(from) if laid[k] => {
-                    write_levels(&exec, row, places, cpu, p, k, from + k as u64, &beside[k])?;
+                    write_levels(&exec, m, row, places, cpu, p, k, from + k as u64, &beside[k], &sent)?;
                     gpu(&mut waited);
                     submit(k)?;
                     from + k as u64
@@ -461,7 +506,7 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
                     #[cfg(test)]
                     tests::saw(k, &job);
                     if how == Levels::Beside {
-                        write_levels(&exec, row, places, cpu, p, k, t, &theirs(&job, k))?;
+                        write_levels(&exec, m, row, places, cpu, p, k, t, &theirs(&job, k), &sent)?;
                         submit(k)?;
                     }
                     crate::uisession::done(job.snap);
