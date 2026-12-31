@@ -831,3 +831,6 @@ rimpic2 başlamadı: kullanıcı telefonu eline aldı, gönderilmedi.
 - `ended {"Drawn": 22, "Untouched": 74}, 22 passes left out of Vulkan's work` (son satır özetinde `sent 19 of 40 at most, good 19, says nothing 0, different 0`, ortanca **`5,6 ms`** (`5620 us`), vs `beside 53 median 15678 us`).
 - **Hata/fark:** **142 EQUAL**, **0 DIFFERENT**, `faults/DROPPED: 0`, `crash lines: 0`, 36 meşgul saniye, ortalama **35 fps**, `THE APP DID NOT OPEN`. `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
 - **Gösterilmeyen:** `instead` modunda CPU geri-okuma/karşılaştırma atlandığı için satırların görsel çıktısı Vulkan'a karşı ayrıca karşılaştırılmadı (aynı şekil önceki `rowlvl2` gölge koşusunda 39 good / 0 different idi); Ayarlar açılmadı, uçtan uca hız artışı ayrıca ölçülmedi.
+
+**`rowpic1`, 2026-12-31 13:09–13:12 (kütüphane `c47853ab9291` = `1fae76c-pictures`, USB `56111FDCH00BS1`, pil %58, sıcaklık 37,8 → 38,3 °C): `0 given` (`SMELT_UI_ROW=2` yanlış verildi; kod yalnızca `SMELT_UI_ROW=1` kabul ediyor).**
+- Hata/fark: **140 EQUAL**, **0 DIFFERENT**, `faults/DROPPED: 0`, `crash lines: 0`, 53 meşgul saniye, ortalama 34 fps, `THE APP DID NOT OPEN`. `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
