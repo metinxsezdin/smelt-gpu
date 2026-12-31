@@ -49,12 +49,14 @@ pub(super) struct Rows {
     pub good: u32,
     pub nothing: u32,
     pub different: u32,
+    /// Drawn in Vulkan's stead (`SMELT_SHARED_ROWS=instead`): held against nothing, so none of the three above.
+    pub instead: u32,
 }
 
 impl Rows {
     /// For the summary: not the times of every shape.
     pub fn line(&self) -> String {
-        format!("sent {} of {} at most, good {}, says nothing {}, different {}; slots made for a row {} times, the last for {} jobs; at most {:?} us", self.sent, self.runs.unwrap_or(ROWS.0), self.good, self.nothing, self.different, self.rooms.0,
+        format!("sent {} of {} at most, good {}, says nothing {}, different {}, in Vulkan's stead and not compared {}; slots made for a row {} times, the last for {} jobs; at most {:?} us", self.sent, self.runs.unwrap_or(ROWS.0), self.good, self.nothing, self.different, self.instead, self.rooms.0,
             self.room.as_ref().map_or(0, |r| r.jobs.len()), self.most_us)
     }
 }
@@ -554,6 +556,8 @@ impl Worker {
             Landed::NotDrawn(why) => {
                 if why.0 == crate::uishared::row::BYTES_CHANGED { say!("{what}: MADE AHEAD OF OTHER BYTES: iDroid's word that they are final was wrong; no row is laid ahead any more: {}", why.1) }
                 say!("{what}: NOT DRAWN, all of it is Vulkan's: {}: {}", why.0, why.1);
+                // One picture's passes at least did not draw: none of the row's kinds goes in Vulkan's stead again.
+                if why.0 == crate::uishared::row::NOTHING_DRAWN { let mut s = ui.state(); for p in &t.passes { s.bar(&p.plan.shape, &p.pipes) } }
                 return Err(why);
             }
             Landed::Over(why) => {
@@ -564,7 +568,8 @@ impl Worker {
         };
         ui.state().rows.sent += 1;
         if crate::uishared::row::rows_instead() {
-            ui.state().rows.good += 1;
+            // Nobody compared it: Vulkan did not draw it.
+            ui.state().rows.instead += 1;
             return Ok(());
         }
         let until = Instant::now() + COPY_FOR;

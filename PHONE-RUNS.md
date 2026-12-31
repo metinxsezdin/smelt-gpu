@@ -844,3 +844,11 @@ rimpic2 başlamadı: kullanıcı telefonu eline aldı, gönderilmedi.
 - **6 farklı şekil** doğrudan Vulkan yerine çizildi (`fixed`, `path_blit`, `glass_background`, `path_cubic/path_rect`, `glass_background_sdf`, `luma_boost`); kopyalanamayan kaynak reddi `1.451 → 396`'ya düştü.
 - **Güvenilirlik:** **125 EQUAL**, **0 DIFFERENT**, `faults/DROPPED: 0`, `crash lines: 0`, 42 meşgul saniye, ortalama 29 fps (`dry`/`beside` ısınması yüzünden), `THE APP DID NOT OPEN`. `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
 - **Gösterilmeyen:** `levels-gpu` henüz 0; Ayarlar açılmadı ve ısınma sonrası saf FPS ayrı ölçülmedi.
+
+**Düzeltme, 2026-12-31 akşam (Claude, yalnız Mac'te; telefona dokunulmadı): bugünkü iOS'lu koşuların hepsi ana ekranda değil, Ayarlar > WLAN sayfasında geçti.**
+- **Neden "THE APP DID NOT OPEN":** (1) iOS, Ayarlar'ın WLAN sayfası açık kalkıyor (`cpu1b`den `rowpic3`e on koşunun `before-app.png`'si de öyle); araç onu ana ekran sandı. (2) `appopen.py` `python3` ile koşuyordu, o da conda'nınki ve içinde PIL yok: denetim bir şey açılsa bile hep "açılmadı" derdi.
+- **Yan etki:** aracın yana kaydırması 1000,1300'den başlıyor, WLAN anahtarı orada. Anahtar koşudan koşuya açık/kapalı görünüyor; büyük olasılıkla bizim kaydırmalarımız çevirdi. Son koşuda (`rowpic3`) açıktı.
+- **Bu sayılar ne demek değil:** 29–39 fps ve "Vulkan bekledi" süreleri neredeyse duran bir sayfanındır, ana ekranın ya da Ayarlar listesinin değil; 25 Aralık'takilerle karşılaştırılmaz. EQUAL sonuçları geçerli.
+- **`rowpic3`'teki 104:** 104 dönüşün 98'i tek geçiş (eski `into` yolu), 6'sı satır (2, 2, 4, 2, 3, 4 geçiş). 26.428 geçişin %0,4'ü.
+- **`rowinst1` ve `rowpic3`'teki "good 19" / "good 5":** kimse karşılaştırmadı. `instead`te satır gönderilince "good" sayılıyordu; GPU'nun sessizce bıraktığı bir iş de ekrana gidebilirdi. İkisi de kodda düzeltildi (`row-nothing-drawn`, ayrı sayaç); düzeltilmiş kitaplık telefonda koşmadı.
+- **Araç düzeltildi:** `tools/run/home.sh` ve `ishome.py`: ana ekran resimden tanınmadan kaydırma ve dokunma yok; başka bir şey açıksa iOS'un Home'u (Android'in Geri tuşu), en çok iki kez. 85 eski ekran resminin hepsinde doğru, sahte telefonla beş durum denendi; gerçek telefonda denenmedi.

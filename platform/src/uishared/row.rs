@@ -412,11 +412,31 @@ fn lay(exec: &crate::pvrexec::PvrExecutor, row: &Row, place: &Place, k: usize, j
 
 /// `SMELT_SHARED_ROWS=instead` and `SMELT_LANDING=instead`: Smelt's rendered row replaces Vulkan's passes and lands directly into their targets.
 pub fn rows_instead() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::INSTEAD.get() { return on }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("SMELT_SHARED_ROWS").is_ok_and(|v| v.trim() == "instead")
             && std::env::var("SMELT_LANDING").is_ok_and(|v| v.trim() == "instead")
     })
+}
+
+/// What a row in Vulkan's stead is left to Vulkan by after all: a buffer of it is as it was before our jobs. A job that the GPU dropped has a fence that comes as if all were well (all3, submit 147), and
+/// nobody holds such a row against Vulkan's: without this look iOS's picture would be the filling. One that loads and truly changes nothing is Vulkan's too, which costs its drawing and is never wrong.
+/// Of a picture that several passes draw, one dropped among them is not seen here.
+pub const NOTHING_DRAWN: &str = "row-nothing-drawn";
+
+/// Whether our jobs changed every picture of the row, wherever [`grid`] looks. `before`: what those held that were there before it.
+fn all_drawn(row: &Row, places: &[Place], before: &BTreeMap<usize, (Vec<[u8; 4]>, Vec<u64>)>, cpu: &dyn Cpu) -> Result<(), No> {
+    for (b, (of, p)) in row.buffers.iter().zip(places).enumerate() {
+        let bpp = uipass::texel_bytes(of.format as u32).map(u64::from).ok_or_else(|| No(format!("ui-target-format:{}", of.format), "no such target".into()))?;
+        let new;
+        let at = match before.get(&b) { Some((_, at)) => at, None => { new = grid(&p.at, of.size, bpp); &new } };
+        let now = cpu.words(p.at.fd, p.at.size, at).ok_or_else(|| No("landing-look".into(), "the CPU cannot read a buffer".into()))?;
+        let as_it_was = match before.get(&b) { Some((was, _)) => now == *was, None => now.iter().all(|w| *w == [crate::iosgpu::UNWRITTEN; 4]) };
+        if as_it_was { return no(NOTHING_DRAWN, format!("picture {b} of {}, {}x{}: DROPPED, or nothing drawn", row.buffers.len(), of.size.0, of.size.1)) }
+    }
+    Ok(())
 }
 
 /// Draws the row while Vulkan waits. `make(k)` describes pass `k`; it is asked when the pictures are ours, in order, and what it says of a texture the row drew does not count. `submit(k, ..)`
@@ -548,6 +568,7 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
     lap("job");
     let end = over.and(made);
     let instead = rows_instead();
+    let end = if instead && end.is_ok() { all_drawn(row, places, &before, cpu).map_err(Stop::from) } else { end };
     if matches!(end, Err(Stop::Fault(_))) {
         held.1 = TurnEnd::Broken;
         exec.poison_keep();
@@ -596,6 +617,8 @@ pub(crate) mod tests {
     /// The levels the CPU put together last, for a test that is alone in its process.
     pub(crate) static PLACED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
 
+    // Whether this thread's rows are drawn in Vulkan's stead ([`rows_instead`]). None: as the switches say.
+    thread_local!(pub(super) static INSTEAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
     // What this thread's rows laid, by pass.
     thread_local!(static SAW: std::cell::RefCell<BTreeMap<usize, Words>> = const { std::cell::RefCell::new(BTreeMap::new()) });
     // How many of them a kept job served.
@@ -1137,6 +1160,30 @@ pub(crate) mod tests {
             println!("KIND a row{}, {what}: {}", if both { " of both formats" } else { "" }, g.order);
         }
         }
+    }
+
+    /// In Vulkan's stead a row is drawn only if every picture of it was changed by our jobs; a job that the GPU dropped, whose fence came all the same, leaves the whole row to Vulkan. The look comes before the
+    /// turn ends, for after it nobody can take the picture back.
+    #[test]
+    fn a_dropped_job_never_stands_in_vulkan_s_stead() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::row::tests::a_dropped_job_never_stands_in_vulkan_s_stead") { return }
+        let Some(mut c) = case(100, 36, 128) else { return };
+        let (clears, loads) = (Say::of(&mut c, 2), Say::of(&mut c, 1));
+        let filling = crate::iosgpu::UNWRITTEN;
+        INSTEAD.set(Some(true));
+        // Two pictures: the first is there before the row, the second is not. The CPU sees: the first before, the first behind, the second behind.
+        for (what, looks, drawn) in [("both drawn", vec![7, 1, 2], true), ("the first as it was", vec![7, 7, 2], false), ("the second still the filling", vec![7, 1, filling], false)] {
+            let g = go(&c, &[loads.clone(), clears.clone().reads(0)], How { looks, ..WELL });
+            assert_eq!(g.ends, [if drawn { TurnEnd::Drawn } else { TurnEnd::Untouched }], "{what}: {}", g.order);
+            match &g.end { Landed::Drawn(d) => assert!(drawn && d.is_empty(), "{what}"), Landed::NotDrawn(n) => assert!(!drawn && n.0 == NOTHING_DRAWN, "{what}: {n:?}"), e => panic!("{what}: {e:?}") }
+            assert!(g.order.rfind("words") > g.order.rfind("kick") && g.order.rfind("words") < g.order.find("done"), "{what}: {}", g.order);
+            assert_eq!(g.free, 4, "{what}: {} free", g.free);
+        }
+        // Beside Vulkan it never says so, whatever was drawn.
+        INSTEAD.set(Some(false));
+        let g = go(&c, &[loads, clears.reads(0)], How { looks: vec![7, 1, 2], ..WELL });
+        INSTEAD.set(None);
+        assert_eq!(g.ends, [TurnEnd::Untouched]);
     }
 
     /// A pass that neither loads nor clears goes in a row where its draws were seen to cover every pixel, at any place of it, and every job is word for word that of a row whose pass clears to zero.

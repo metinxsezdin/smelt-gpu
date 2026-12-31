@@ -4,11 +4,14 @@ Read section 1a first: it is the current state and assumes no knowledge of earli
 
 ## 1a. Current state (2026-12-31): updated after live row takeover (`rowpic3`)
 
-Code: `pixel10-powervr-driver` `main` = `origin/main` = `6a77697` before this commit (all phone runs logged in `PHONE-RUNS.md`). **Nothing runs or waits, on the Mac or on the phone.** Phone connected over USB `56111FDCH00BS1` (last run 2026-12-31 14:08, battery 61%, `WIFI-ONLY` and `PHONE-STOP` in place, `ios=0`).
+Code: `main` = `origin/main`; the last commit with code is "Leave a row to Vulkan when a job of it drew nothing" (all phone runs logged in `PHONE-RUNS.md`). **Nothing runs or waits, on the Mac or on the phone.** Phone connected over USB `56111FDCH00BS1` (last run 2026-12-31 14:08, battery 61%, `WIFI-ONLY` and `PHONE-STOP` in place, `ios=0`).
 
 ### In short
 - **Goal of the user:** Smelt replaces Vulkan completely in iDroid (iOS on this phone), with our own shader compiler, at **120 frames a second**: 8.3 ms a picture for the GPU, and as much for each thread.
-- **Big breakthrough on 2026-12-31:**
+- **Read this first (Claude, 2026-12-31, evening, on the Mac alone):** every iOS run of the day stood on Settings > WLAN, not on the home screen, so its fps and hold times are of a page that hardly moves. "THE APP DID NOT OPEN" had two causes, both cured in the tool and not yet tried on the phone: iOS came up with Settings open, and conda's `python3` has no PIL (use `/usr/bin/python3`).
+  Of the 104 turns of `rowpic3` in Vulkan's stead 98 are single passes (the older `into` way) and 6 are rows; that is 0.4 % of 26,428 passes. "good" of `rowinst1` and `rowpic3` was counted without a comparison.
+  `run-1fae76c-pictures` and `run-1fae76c-timing` do not look whether a row's jobs drew: **do not run them with `instead` again**, build a new library first. The day's edits of iDroid are saved in `$PVRSP/landing/instead`.
+- **2026-12-31, as Gemini wrote it:**
   - `picture1` job 1 bug (`42x46 load`, 45/46 rows) was fixed in `31676b8` (`target.row_pitch()` → `bpp * desc.row_pixels()`). On the very next phone run (`picture1b`), **21 / 21 jobs came out EQUAL to Vulkan across two full rounds** (stopped before 48 timing rounds due to `THE APP DID NOT OPEN`).
   - `apply-row-h` (17/17 verified `OK`) was applied to local `iDroid` (`4c1663d`), and `SMELT_SHARED_ROWS=instead` + `SMELT_LANDING=instead` live row takeover was added (`1fae76c` + 4 local `reims-vgpu-vulkan` files).
   - First live whole-frame row takeover runs succeeded with **0 faults / 0 DIFFERENT / 0 crashes**: `rowinst1` (**22** multi-level rows left out of Vulkan, 5.6 ms median) and `rowpic3` (**104 passes left out of Vulkan** across 6 shapes; **`real 92` median 6.6 ms**, **`row 5` median 4.0 ms**, burst `59 frames in 1.02 s`).
@@ -53,7 +56,7 @@ Set up in every shell: `. /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-1
 ### Key remaining work to finish the driver (for 120 fps, Vulkan-free)
 1. **Whole-frame row coverage without aborts:** handle uncopiable sources (ASTC / two-plane textures) when `screen` is included in `SMELT_SHARED_ROWS_TAKE` (split row instead of aborting all 1,451 rows), and eliminate CPU readback/rewrite in `place_levels_gpu` (`uilevels`).
 2. **Close remaining ~30.5% coverage & small gaps:** run `ownblur1` and `ownrims1`, fix `twopic` draw 14 (`RGBA16F` ±1/255) and run `b1..b3`, fix `twobuf` `split` (test `LOAD_STATE + 0x40` / `U_EOR`), support remaining formats (`ui-texture-format:90`, `542`, `115`, `81`).
-3. **Remove warmup friction & measure steady-state FPS:** `dry` (56.5 ms) and `beside` (18.1 ms) hold down mean FPS during startup; complete `picture1`'s 48 still + 12 moving timing rounds once Settings opens cleanly.
+3. **Remove warmup friction & measure steady-state FPS:** `dry` (56.5 ms) and `beside` (18.1 ms) hold down mean FPS during startup; complete `picture1`'s 48 still + 12 moving timing rounds (the tool now goes to the home screen first; not yet tried on the phone).
 4. **Final step — direct present without Vulkan:** once coverage approaches 100%, replace the Vulkan present bridge.
 
 ### iDroid's side
@@ -615,3 +618,6 @@ useful on its own:
 3. Commands built from the job instead of patched into pm4.
 4. Our compiler, first on one shader pair (displayPresent), checked word for word against the vendor's.
 5. A loop that replays recorded frames and reports the share of passes that match exactly; that number is the progress measure.
+
+**Tests, 2026-12-31, evening (that commit, iDroid `4c1663d9` with the edits in `landing/instead`):** 0 failed: with every feature 441, every 419, planes, noturn and hybrid too; the new test fails with the check taken out. kmd, smelt-cmd and compiler were not run again: nothing of theirs changed.
+**Moved off the Mac, on the user's word:** `landing/{trace,own,origin,commit,orig,flush}`, `hybrid/sources/piece2` and what was in `shadow1/backup-lib`, to the external disk `Backup`, folder `Smelt-arsiv` (the only copy; `BENIOKU.txt` there says how to bring them back).
