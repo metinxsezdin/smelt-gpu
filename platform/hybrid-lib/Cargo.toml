@@ -29,6 +29,8 @@ landing = ["turn", "half", "smelt-platform/landing"]
 rows = ["landing", "levels", "smelt-platform/rows"]
 timing = ["rows", "smelt-platform/timing"]
 pictures = ["rows", "smelt-platform/pictures"]
+# What iDroid copies for a turn is known before it runs (`place`): rows made ahead of Vulkan (`SMELT_UI_ROW_AHEAD`).
+place = ["pictures", "commit", "smelt-platform/place"]
 
 [dependencies]
 reims-vgpu-c = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu-c", default-features = false }

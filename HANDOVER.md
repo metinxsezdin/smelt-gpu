@@ -49,7 +49,9 @@ Set up in every shell: `. /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-1
 | `rowpic3` | `c47853ab9291` (`1fae76c-pictures`, `pictures,loads,formats` + `turn=into`) | **104 passes left out of Vulkan** (`Drawn: 104`, `Dropped: 14` = silent drop, 0 GPU faults), **`real 92` median 6.6 ms**, **`row 5` median 4.0 ms**, 6 shapes, 125 EQUAL, 0 DIFFERENT, 0 faults, 59 frames/1.02 s burst (29 fps mean during `dry`/`beside` warmup). |
 
 ### Latest built libraries (`$PVRSP/hybrid/landlib/`)
-- **`run-1fae76c-pictures/libreims_vgpu.so`** (`c47853ab9291`) — **latest full-featured `.so`**: `apply-row-h` (`pictures`), `SMELT_SHARED_ROWS=instead`, `SMELT_LANDING=instead`, `SMELT_UI_ROW_LEVELS=1`, `picture.rs` stride fix.
+- **`run-ddd9308-place`** (`d657aedb3db5`): `ddd9308` with the new feature `place` of `hybrid-lib`, iDroid sources `d1cf4cf1...`. The one for rows from now on: it leaves a row to Vulkan when a job drew nothing, and knows `SMELT_UI_ROW_AHEAD`. **Never on the phone yet; no bar is written for it.**
+- For the time of a whole picture: `NAME=picture1c sh $PVRSP/hybrid/picture/picture1.sh $PVRSP/hybrid/landlib/run-31676b8-timing 5acc0db072de`, checked on the Mac on 2026-12-31, waits for the user's word.
+- **`run-1fae76c-pictures/libreims_vgpu.so`** (`c47853ab9291`) — **do not run with `instead` again (see 1a)**: `apply-row-h` (`pictures`), `SMELT_SHARED_ROWS=instead`, `SMELT_LANDING=instead`, `SMELT_UI_ROW_LEVELS=1`, `picture.rs` stride fix.
   - Note: `SMELT_UI_ROW` must be `1` (not `2`); `SMELT_SHARED_ROWS_TAKE=pictures` requires `SMELT_LANDING_ROWS=own`; `SMELT_UI_ROW_ANY=1..5` requires `SMELT_UI_ROW_MOST_US`.
 - `run-1fae76c-timing` (`1504718af942`), `run-5122aac-timing` (`40bb3b586374`), `run-31676b8-timing` (`5acc0db072de`), `run-f44103c-timing` (`ca15226b2943`).
 
