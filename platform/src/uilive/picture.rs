@@ -325,7 +325,8 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
             t.proofs += (has("kept") && has("build")) as usize;
             t.read[new] += c1 - c;
             t.made[new] += c2 - c1;
-            let (bpp, stride) = (j.kicker.desc.target.bytes_per_pixel() as usize, j.kicker.desc.target.row_pitch() as usize);
+            let bpp = j.kicker.desc.target.bytes_per_pixel() as usize;
+            let stride = bpp * j.kicker.desc.row_pixels() as usize;
             let after: Vec<u64> = j.step.after.iter().map(|&a| tickets[a]).collect();
             let l = exec.ui_lay(&Job { desc: &m.desc, snap: &m.job.snap, fill: look.then_some(crate::iosgpu::UNWRITTEN), before: s.before.as_deref().filter(|_| look).map(|x| (x, bpp * s.ui.width as usize, stride)),
                 after: &after, anew: false, changes: crate::uipool::changes(&m.job.snap), source: None, onto: None, unordered: false, beside: Beside { ta: &m.ta, texels, ..Beside::default() } }).map_err(unsent)?;
@@ -354,7 +355,8 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
         if !look { return Ok(()) }
         for (k, (&x, j)) in tickets.iter().zip(jobs).enumerate() {
             let s = &j.shots[n % j.shots.len()].0;
-            let (stride, row) = (j.kicker.desc.target.row_pitch() as usize, j.kicker.desc.target.bytes_per_pixel() as usize * s.ui.width as usize);
+            let bpp = j.kicker.desc.target.bytes_per_pixel() as usize;
+            let (stride, row) = (bpp * j.kicker.desc.row_pixels() as usize, bpp * s.ui.width as usize);
             let ours = exec.ui_picture(x, stride * s.ui.height as usize).map_err(unsent)?;
             let bad = ours.chunks(stride).zip(s.picture.chunks_exact(row)).filter(|(o, v)| o[..row] != **v).count();
             if bad > 0 { return Err((format!("DIFFERENT: job {k} ({}x{} {}): {bad} of {} rows are not the picture that was equal to Vulkan's", s.ui.width, s.ui.height, j.step.kind.shape, s.ui.height), true)) }
