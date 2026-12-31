@@ -816,3 +816,7 @@ rimpic2 başlamadı: kullanıcı telefonu eline aldı, gönderilmedi.
 - `crash lines: 0`, `busy seconds 44, mean 34 fps`, `exit=0`, `uptime 14907`, `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
 - Karar: `SAYS NOTHING: the tool did not come to its end` (`THE APP DID NOT OPEN` — 21/21 görsel doğrulama geçti, Ayarlar açılmadığı için sonraki 48 zamanlama turu tamamlanmadı).
 - Gösterilmeyen: 48 durağan ekran ve 12 hareketli ekran zamanlama turu ile uçtan uca hız artışı ölçülmedi.
+
+**`rowlvl1`, 2026-12-31 12:07–12:10 (kütüphane `40bb3b586374` = `5122aac`, USB `56111FDCH00BS1`, pil %34, sıcaklık 30,7 → 33,2 °C, gölge mod, `SMELT_UI_ROW_LEVELS=1`): `SAYS NOTHING` (`SMELT_UI_CHAIN=1` unutulduğu için `rows` kapalı kaldı).**
+- `ui: rows: off: SMELT_UI_ROW needs SMELT_UI_CHAIN=1 and SMELT_UI_SESSION=1` — bu nedenle `levels-gpu`, `levels-read`, `levels-placed` sayıları 0.
+- Yine de çalışan kısım: **215 EQUAL**, **0 DIFFERENT**, `faults/DROPPED: 0`, `crash lines: 0`, özet `seen 30731 submitted 197 equal 197 different 0`; `busy seconds 31, mean 37 fps`, `THE APP DID NOT OPEN`. `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
