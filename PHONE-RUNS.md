@@ -820,3 +820,9 @@ rimpic2 başlamadı: kullanıcı telefonu eline aldı, gönderilmedi.
 **`rowlvl1`, 2026-12-31 12:07–12:10 (kütüphane `40bb3b586374` = `5122aac`, USB `56111FDCH00BS1`, pil %34, sıcaklık 30,7 → 33,2 °C, gölge mod, `SMELT_UI_ROW_LEVELS=1`): `SAYS NOTHING` (`SMELT_UI_CHAIN=1` unutulduğu için `rows` kapalı kaldı).**
 - `ui: rows: off: SMELT_UI_ROW needs SMELT_UI_CHAIN=1 and SMELT_UI_SESSION=1` — bu nedenle `levels-gpu`, `levels-read`, `levels-placed` sayıları 0.
 - Yine de çalışan kısım: **215 EQUAL**, **0 DIFFERENT**, `faults/DROPPED: 0`, `crash lines: 0`, özet `seen 30731 submitted 197 equal 197 different 0`; `busy seconds 31, mean 37 fps`, `THE APP DID NOT OPEN`. `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
+
+**`rowlvl2`, 2026-12-31 12:12–12:15 (kütüphane `40bb3b586374` = `5122aac`, `row4` bayrakları + `SMELT_UI_ROW_LEVELS=1`, USB `56111FDCH00BS1`, pil %36, sıcaklık 32,7 → 34,5 °C, gölge mod): `39 good, 1 says nothing, 0 different` (40/40 satır).**
+- `ui: rows: sent 40 of 40 at most, good 39, says nothing 1, different 0` (4 seviyeli `68x72 → 34x36 → 17x18 → 8x9` zincirler).
+- **Vulkan bekleme süresi:** `row 40 (median 4636 us, 95 % 49026, most 53971)` (vs `beside 147 median 14076 us`; `row4`'te ortanca `5,6 ms` idi).
+- **Genel:** **353 EQUAL**, **0 DIFFERENT**, `faults/DROPPED: 0`, `crash lines: 0`, `seen 22776 submitted 356 equal 354 different 0`; 61 meşgul saniye, ortalama 33 fps, `THE APP DID NOT OPEN`. `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
+- **Gösterilmeyen:** Bu 40 satırda aynı satır içinde tüm zinciri okuyan (`Read::Levels`) tüketici geçiş yakalanmadığı için `levels-gpu`, `levels-read`, `levels-placed` sayılarının hepsi 0 kaldı — `place_levels_gpu` yolu telefonda henüz tetiklenmedi.
