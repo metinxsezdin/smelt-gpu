@@ -1755,7 +1755,12 @@ fn sampler(words: Words, s: &RecSampler, filters: [u64; 3]) -> Result<Sampler, N
     {
         return no("ui-sampler", format!("element {} holds {:08x?}, its state gives {ours:08x?}", s.element, entries[0]));
     }
-    Ok(Sampler { entries, word: s.word })
+    let out = Sampler { entries, word: s.word };
+    #[cfg(feature = "rows")]
+    if crate::uishared::row::gpu_levels_on() && out.word == 0 && out.entries[0][1] & 0xffff == 0x4000 {
+        crate::uishared::row::note_gpu_levels_sampler(out);
+    }
+    Ok(out)
 }
 
 /// The most of a job written to disk: larger ones are not.
@@ -1864,6 +1869,10 @@ impl Worker {
                     if thin && let Err(e) = self.pipes.lines(&mut made) { say!("{name}: no lines: {e}") }
                     let print = self.pipes.print(&made);
                     self.ui.state().prints.push(print);
+                    #[cfg(feature = "rows")]
+                    if crate::uishared::row::gpu_levels_on() && crate::uiown::side(p).starts_with(crate::uilevels::CARRIER) {
+                        crate::uishared::row::note_gpu_levels_pipe(made.clone());
+                    }
                     self.made.push(made);
                     self.used.push(Some(Instant::now()));
                     return Ok(self.made.len() - 1);

@@ -186,11 +186,25 @@ fn placed_bytes(t: &RecTexture, levels: usize) -> Result<usize, No> {
     crate::uimips::offsets(t.width as u32, t.height as u32, levels as u32, bpp).last().map(|n| *n as usize).ok_or_else(|| No("ui-mipmaps".into(), "no levels".into()))
 }
 
-thread_local!(static GPU_LEVELS_CARRIER: std::cell::RefCell<Option<(crate::uipass::Pipe, crate::uipass::Sampler)>> = const { std::cell::RefCell::new(None) });
+thread_local! {
+    static GPU_LEVELS_PIPE: std::cell::RefCell<Option<crate::uipass::Pipe>> = const { std::cell::RefCell::new(None) };
+    static GPU_LEVELS_SAMPLER: std::cell::RefCell<Option<crate::uipass::Sampler>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Installs the [`crate::uilevels`] carrier pipeline for this thread's row runs (`SMELT_UI_ROW_LEVELS=1`).
+pub fn note_gpu_levels_pipe(pipe: crate::uipass::Pipe) {
+    GPU_LEVELS_PIPE.with(|c| *c.borrow_mut() = Some(pipe));
+}
+
+/// Installs the nearest sampler for [`crate::uilevels`] on this thread's row runs (`SMELT_UI_ROW_LEVELS=1`).
+pub fn note_gpu_levels_sampler(sampler: crate::uipass::Sampler) {
+    GPU_LEVELS_SAMPLER.with(|c| *c.borrow_mut() = Some(sampler));
+}
 
 /// Installs the [`crate::uilevels`] carrier pipeline and nearest sampler for this thread's row runs (`SMELT_UI_ROW_LEVELS=1`).
 pub fn set_gpu_levels_carrier(pipe: crate::uipass::Pipe, sampler: crate::uipass::Sampler) {
-    GPU_LEVELS_CARRIER.with(|c| *c.borrow_mut() = Some((pipe, sampler)));
+    note_gpu_levels_pipe(pipe);
+    note_gpu_levels_sampler(sampler);
 }
 
 /// Runs [`gpu_level_job`] on the GPU for one `Read::Levels` texture, returning the placed chain bytes.
@@ -198,7 +212,8 @@ pub fn set_gpu_levels_carrier(pipe: crate::uipass::Pipe, sampler: crate::uipass:
 #[allow(clippy::too_many_arguments)]
 fn place_levels_gpu(exec: &crate::pvrexec::PvrExecutor, m: &Maker, row: &Row, places: &[Place], p: &Pass, x: &RecTexture, all: &[Option<usize>], sent: &[u64]) -> Result<Option<Vec<u8>>, Stop> {
     if !gpu_levels_on() { return Ok(None) }
-    let Some((pipe, sampler)) = GPU_LEVELS_CARRIER.with(|c| c.borrow().clone()) else { return Ok(None) };
+    let Some(pipe) = GPU_LEVELS_PIPE.with(|c| c.borrow().clone()) else { return Ok(None) };
+    let Some(sampler) = GPU_LEVELS_SAMPLER.with(|c| *c.borrow()) else { return Ok(None) };
     let Ok((order, lv_job)) = gpu_level_job(m, row, places, p.rec, x, all, &pipe, sampler, m.kicker.desc.layout.image, false) else { return Ok(None) };
     let after: Vec<u64> = all.iter().filter_map(|&b| b)
         .filter_map(|b| row.buffers[b].passes.last().copied())
