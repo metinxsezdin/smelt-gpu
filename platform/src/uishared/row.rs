@@ -91,6 +91,43 @@ fn levels_there(rec: &PassRecord, plan: &Plan, k: usize, i: usize, drawn: &[Opti
     }
 }
 
+/// `SMELT_UI_ROW_LEVELS=1` (off by default): place complete BGRA8 mipmap chains on the GPU via [`crate::uilevels`]
+/// instead of reading and placing them on the CPU (`levelpic` PASSED byte-for-byte, 162 us for two chains at 396 MHz).
+pub fn gpu_levels_on() -> bool {
+    std::env::var("SMELT_UI_ROW_LEVELS").is_ok_and(|v| v == "1")
+}
+
+/// Plans a GPU level-placement pass ([`crate::uilevels`]) for one `Read::Levels` texture of a row.
+/// Refuses partial chains (`levels-source`: undrawn levels stay on the CPU), RGBA16F (`levels-format`), and wrong
+/// carrier/sampler inputs (`levels-pipe`, `levels-sampler`).
+pub fn gpu_level_plan(t: &RecTexture, drawn: &[Option<usize>], pipe: &crate::uipass::Pipe, sampler: crate::uipass::Sampler) -> Result<(crate::uilevels::Order, Ui), No> {
+    if drawn.iter().any(Option::is_none) {
+        return no("levels-source", format!("texture {}x{} has undrawn level(s); CPU placement required", t.width, t.height));
+    }
+    let order = crate::uilevels::Order::of(t.pixel_format, t.width as u32, t.height as u32, drawn.len() as u32).map_err(|e| crate::uilive::no_of(&e))?;
+    let levels = crate::uilevels::textures(t.width as u32, t.height as u32, drawn.len() as u32);
+    let ui = crate::uilevels::ui(&order, pipe, sampler, levels).map_err(|e| crate::uilive::no_of(&e))?;
+    Ok((order, ui))
+}
+
+/// Prepares the [`crate::uilevels`] GPU placement job targeting `target_va` in the texture unit's order, reading each
+/// drawn level directly from its row buffer (`places[b]`, `COPIES | id`).
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_level_job(m: &Maker, row: &Row, places: &[Place], rec: &Arc<PassRecord>, t: &RecTexture, drawn: &[Option<usize>], pipe: &crate::uipass::Pipe, sampler: crate::uipass::Sampler, target_va: u64, anew: bool) -> Result<(crate::uilevels::Order, Prepared), No> {
+    let (order, ui) = gpu_level_plan(t, drawn, pipe, sampler)?;
+    let mut textures = BTreeMap::new();
+    for (l, b) in drawn.iter().enumerate() {
+        let b = b.expect("checked complete by gpu_level_plan");
+        let (from, place) = (&row.buffers[b], &places[b]);
+        let bpp = uipass::texel_bytes(from.format as u32).ok_or_else(|| No("ui-texture-format".into(), format!("{}", from.format)))? as u64;
+        textures.insert(l, Picture { id: COPIES | place.id, fd: place.at.fd, size: place.at.size, row: (place.at.bytes_per_row / bpp) as u32, width: from.size.0, height: from.size.1, format: from.format, offset: 0 });
+    }
+    let kicker = m.kicker.beside(order.target(target_va));
+    let ml = Maker { kicker: &kicker, base: m.base, pipes: m.pipes, reload: m.reload, rings: false };
+    let pics = Pictures { target: no("shared-none", "it places levels"), textures, placed: BTreeMap::new(), rings: BTreeMap::new() };
+    Ok((order, super::prepare_as(&ml, &ui, &pics, rec, anew)?))
+}
+
 /// The levels of a texture as [`crate::uimips::place`] takes them: those the row drew out of their buffers, which are done, the others out of the copy the turn brought. The CPU copies them while Vulkan waits.
 fn levels_of(row: &Row, places: &[Place], cpu: &dyn Cpu, k: usize, t: &RecTexture, drawn: &[Option<usize>]) -> Result<Vec<u8>, No> {
     use crate::uimips::{extent, rows_bytes};
@@ -1112,5 +1149,40 @@ pub(crate) mod tests {
             }
         }
         assert!(jobs.len() == 2 && jobs[0] == jobs[1] && jobs[0].len() == 1, "another job, made for the place");
+    }
+
+    #[test]
+    fn gpu_levels_plan_and_refusals() {
+        assert!(!gpu_levels_on());
+        let tex = |format: u64, w: u64, h: u64, levels: u64| {
+            let mut t = crate::uilive::tests::texture(format, w, h);
+            t.mipmap_level_count = levels;
+            t
+        };
+        let Some(pass) = crate::uiown::tests::dumped("step3/smelt-ui/into-2") else { return };
+        let Some(pvrsp) = std::env::var_os("PVRSP") else { return };
+        let (_, from) = crate::uiown::tests::again(&pass, None, &(0..pass.recs.len()).collect::<Vec<_>>());
+        let sampler = *from.samplers.iter().find(|s| s.word == 0).expect("a nearest sampler");
+        let kept = crate::uicache::kept_compiles(&std::path::PathBuf::from(pvrsp).join("uicache3"));
+        let (push, f) = kept.iter().find_map(|(key, f)| {
+            let (r, p) = crate::uiown::tests::pipelines(&format!("pipelines {key}\ntextures ")).pop()?;
+            crate::uiown::side(&r).starts_with(crate::uilevels::CARRIER).then_some((p, f))
+        }).expect("carrier not in cache");
+        let mut pipes = crate::uipass::Pipes::default();
+        let pipe = pipes.add(f, push).unwrap();
+        // Partial chain is refused for CPU fallback.
+        let r = gpu_level_plan(&tex(BGRA8, 104, 32, 3), &[Some(0), None, Some(2)], &pipe, sampler);
+        assert!(matches!(r, Err(ref n) if n.0 == "levels-source"), "{r:?}");
+        // RGBA16F is refused (`levels-format`).
+        let r = gpu_level_plan(&tex(uipass::RGBA16F, 104, 32, 3), &[Some(0), Some(1), Some(2)], &pipe, sampler);
+        assert!(matches!(r, Err(ref n) if n.0 == "levels-format"), "{r:?}");
+        // Wrong sampler is refused (`levels-sampler`).
+        let bad_sampler = crate::uipass::Sampler { word: 1, ..sampler };
+        let r = gpu_level_plan(&tex(BGRA8, 104, 32, 3), &[Some(0), Some(1), Some(2)], &pipe, bad_sampler);
+        assert!(matches!(r, Err(ref n) if n.0 == "levels-sampler"), "{r:?}");
+        // Complete BGRA8 chain succeeds with proper carrier pipe.
+        let (order, ui) = gpu_level_plan(&tex(BGRA8, 104, 32, 3), &[Some(0), Some(1), Some(2)], &pipe, sampler).unwrap();
+        assert_eq!(ui.draws.len(), 3);
+        assert_eq!(order.size, (128, 64));
     }
 }
