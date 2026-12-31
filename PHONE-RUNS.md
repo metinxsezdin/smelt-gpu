@@ -834,3 +834,6 @@ rimpic2 başlamadı: kullanıcı telefonu eline aldı, gönderilmedi.
 
 **`rowpic1`, 2026-12-31 13:09–13:12 (kütüphane `c47853ab9291` = `1fae76c-pictures`, USB `56111FDCH00BS1`, pil %58, sıcaklık 37,8 → 38,3 °C): `0 given` (`SMELT_UI_ROW=2` yanlış verildi; kod yalnızca `SMELT_UI_ROW=1` kabul ediyor).**
 - Hata/fark: **140 EQUAL**, **0 DIFFERENT**, `faults/DROPPED: 0`, `crash lines: 0`, 53 meşgul saniye, ortalama 34 fps, `THE APP DID NOT OPEN`. `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
+
+**`rowpic2`, 2026-12-31 13:13–13:16 (kütüphane `c47853ab9291` = `1fae76c-pictures`, tüm `row-any=5` / `pictures,loads,formats,loads-half,screen` / `instead` bayrakları, USB `56111FDCH00BS1`, pil %60, sıcaklık 36,8 → 38,0 °C): `0 given` (`row: a source that is not copied and cannot be: 1451`, `row: not taken: 1359`).**
+- `sent 0 of 120 at most ... at most Some(50000) us`; **168 EQUAL**, **0 DIFFERENT**, `faults/DROPPED: 0`, `crash lines: 0`, 45 meşgul saniye, ortalama **39 fps**, `THE APP DID NOT OPEN`. `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
