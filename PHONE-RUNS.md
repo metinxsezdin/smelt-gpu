@@ -826,3 +826,8 @@ rimpic2 başlamadı: kullanıcı telefonu eline aldı, gönderilmedi.
 - **Vulkan bekleme süresi:** `row 40 (median 4636 us, 95 % 49026, most 53971)` (vs `beside 147 median 14076 us`; `row4`'te ortanca `5,6 ms` idi).
 - **Genel:** **353 EQUAL**, **0 DIFFERENT**, `faults/DROPPED: 0`, `crash lines: 0`, `seen 22776 submitted 356 equal 354 different 0`; 61 meşgul saniye, ortalama 33 fps, `THE APP DID NOT OPEN`. `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
 - **Gösterilmeyen:** Bu 40 satırda aynı satır içinde tüm zinciri okuyan (`Read::Levels`) tüketici geçiş yakalanmadığı için `levels-gpu`, `levels-read`, `levels-placed` sayılarının hepsi 0 kaldı — `place_levels_gpu` yolu telefonda henüz tetiklenmedi.
+
+**`rowinst1`, 2026-12-31 12:45–12:48 (kütüphane `1504718af942` = `1fae76c`, İLK GERÇEK `SMELT_SHARED_ROWS=instead` + `SMELT_LANDING=instead`, `SMELT_UI_ROW_LEVELS=1`, `SMELT_UI_KEEP=1`, USB `56111FDCH00BS1`, pil %49, sıcaklık 33,2 → 35,3 °C): `22 SATIR VULKAN'DAN DEVRALINDI (`Drawn: 22`, `22 passes left out of Vulkan's work`)!`**
+- `ended {"Drawn": 22, "Untouched": 74}, 22 passes left out of Vulkan's work` (son satır özetinde `sent 19 of 40 at most, good 19, says nothing 0, different 0`, ortanca **`5,6 ms`** (`5620 us`), vs `beside 53 median 15678 us`).
+- **Hata/fark:** **142 EQUAL**, **0 DIFFERENT**, `faults/DROPPED: 0`, `crash lines: 0`, 36 meşgul saniye, ortalama **35 fps**, `THE APP DID NOT OPEN`. `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
+- **Gösterilmeyen:** `instead` modunda CPU geri-okuma/karşılaştırma atlandığı için satırların görsel çıktısı Vulkan'a karşı ayrıca karşılaştırılmadı (aynı şekil önceki `rowlvl2` gölge koşusunda 39 good / 0 different idi); Ayarlar açılmadı, uçtan uca hız artışı ayrıca ölçülmedi.
