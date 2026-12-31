@@ -8,6 +8,7 @@ Code: `main` = `origin/main`; the last commit with code is "Leave a row to Vulka
 
 ### In short
 - **Goal of the user:** Smelt replaces Vulkan completely in iDroid (iOS on this phone), with our own shader compiler, at **120 frames a second**: 8.3 ms a picture for the GPU, and as much for each thread.
+- **`picture1c` (2026-12-31, 16:40) gave the most important number: 120 does not hold, because of our thread.** One picture of Settings: GPU 10.85 ms in one row at 396 MHz (no figure at a higher clock: OPEN), our thread 14 to 18 ms for the kept jobs and 5 to 9 for the new ones, against 8.3 each. The largest part is laying the jobs (`lay`). So the CPU comes first now: jobs left lying in their slots, buffers in place, a second thread.
 - **Read this first (Claude, 2026-12-31, evening, on the Mac alone):** every iOS run of the day stood on Settings > WLAN, not on the home screen, so its fps and hold times are of a page that hardly moves. "THE APP DID NOT OPEN" had two causes, both cured in the tool and not yet tried on the phone: iOS came up with Settings open, and conda's `python3` has no PIL (use `/usr/bin/python3`).
   Of the 104 turns of `rowpic3` in Vulkan's stead 98 are single passes (the older `into` way) and 6 are rows; that is 0.4 % of 26,428 passes. "good" of `rowinst1` and `rowpic3` was counted without a comparison.
   `run-1fae76c-pictures` and `run-1fae76c-timing` do not look whether a row's jobs drew: **do not run them with `instead` again**, build a new library first. The day's edits of iDroid are saved in `$PVRSP/landing/instead`.
@@ -50,7 +51,6 @@ Set up in every shell: `. /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-1
 
 ### Latest built libraries (`$PVRSP/hybrid/landlib/`)
 - **`run-ddd9308-place`** (`d657aedb3db5`): `ddd9308` with the new feature `place` of `hybrid-lib`, iDroid sources `d1cf4cf1...`. The one for rows from now on: it leaves a row to Vulkan when a job drew nothing, and knows `SMELT_UI_ROW_AHEAD`. **Never on the phone yet; no bar is written for it.**
-- For the time of a whole picture: `NAME=picture1c sh $PVRSP/hybrid/picture/picture1.sh $PVRSP/hybrid/landlib/run-31676b8-timing 5acc0db072de`, checked on the Mac on 2026-12-31, waits for the user's word.
 - **`run-1fae76c-pictures/libreims_vgpu.so`** (`c47853ab9291`) — **do not run with `instead` again (see 1a)**: `apply-row-h` (`pictures`), `SMELT_SHARED_ROWS=instead`, `SMELT_LANDING=instead`, `SMELT_UI_ROW_LEVELS=1`, `picture.rs` stride fix.
   - Note: `SMELT_UI_ROW` must be `1` (not `2`); `SMELT_SHARED_ROWS_TAKE=pictures` requires `SMELT_LANDING_ROWS=own`; `SMELT_UI_ROW_ANY=1..5` requires `SMELT_UI_ROW_MOST_US`.
 - `run-1fae76c-timing` (`1504718af942`), `run-5122aac-timing` (`40bb3b586374`), `run-31676b8-timing` (`5acc0db072de`), `run-f44103c-timing` (`ca15226b2943`).
