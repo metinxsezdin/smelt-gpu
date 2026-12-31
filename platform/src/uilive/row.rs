@@ -563,6 +563,10 @@ impl Worker {
             Landed::Drawn(ours) => ours,
         };
         ui.state().rows.sent += 1;
+        if crate::uishared::row::rows_instead() {
+            ui.state().rows.good += 1;
+            return Ok(());
+        }
         let until = Instant::now() + COPY_FOR;
         // Each picture once, as it is after the last pass that draws it.
         let lasts: Vec<_> = t.row.buffers.iter().map(|b| &t.passes[*b.passes.last().expect("a buffer has a pass")]).collect();

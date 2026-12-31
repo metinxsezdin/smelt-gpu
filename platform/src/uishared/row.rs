@@ -410,6 +410,15 @@ fn lay(exec: &crate::pvrexec::PvrExecutor, row: &Row, place: &Place, k: usize, j
         unordered: false, beside }).map_err(step)
 }
 
+/// `SMELT_SHARED_ROWS=instead` and `SMELT_LANDING=instead`: Smelt's rendered row replaces Vulkan's passes and lands directly into their targets.
+pub fn rows_instead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SMELT_SHARED_ROWS").is_ok_and(|v| v.trim() == "instead")
+            && std::env::var("SMELT_LANDING").is_ok_and(|v| v.trim() == "instead")
+    })
+}
+
 /// Draws the row while Vulkan waits. `make(k)` describes pass `k`; it is asked when the pictures are ours, in order, and what it says of a texture the row drew does not count. `submit(k, ..)`
 /// right before job `k` goes. `m`'s kicker is of the full target; a pass into another format than it has gets one of its own.
 ///
@@ -538,10 +547,13 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
     let over = match (&made, sent.last()) { (Err(Stop::Fault(_)), _) | (_, None) => Ok(()), (_, Some(&t)) => exec.ui_wait(t).map(drop).map_err(|e| Stop::Fault(format!("{e:?}"))) };
     lap("job");
     let end = over.and(made);
+    let instead = rows_instead();
     if matches!(end, Err(Stop::Fault(_))) {
         held.1 = TurnEnd::Broken;
         exec.poison_keep();
         passes.iter().for_each(|p| std::mem::forget(Arc::clone(p.rec)));
+    } else if end.is_ok() && instead {
+        held.1 = TurnEnd::Drawn;
     }
     drop(held);
     lap("ends");
@@ -557,6 +569,9 @@ pub fn land(m: &Maker, row: &Row, passes: &[Pass], places: &[Place], make: &mut 
             exec.ui_look_due();
             if let Err(Stop::Refused(why)) = end { return Landed::NotDrawn(why) }
         }
+    }
+    if instead {
+        return Landed::Drawn(vec![]);
     }
     let ours: Option<Vec<_>> = row.buffers.iter().zip(places).enumerate().map(|(b, (of, p))| {
         let all = cpu.look(p.at.fd, p.at.size)?;
