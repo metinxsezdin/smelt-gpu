@@ -228,6 +228,24 @@ pub struct Changes {
     pub base: Vec<u64>,
 }
 
+/// Ranges closer than this, in bytes, are looked at as one: finding the next costs more than comparing the words between.
+const NEAR: u64 = 0x100;
+
+/// `wrote` in order, what overlaps or lies close together as one, so that a slot looks up tens of places and not thousands: a kept job is laid with the same list each time. Every word of the list is in
+/// what comes out; a word between is the base's or a program's, the same in both jobs, and to compare it changes nothing. Never over the end of a buffer of `s`: a range is looked up in one.
+pub fn joined(mut wrote: Vec<(u64, u32)>, s: &Snapshot) -> Vec<(u64, u32)> {
+    wrote.sort_unstable();
+    let mut all: Vec<(u64, u32)> = Vec::new();
+    for (va, n) in wrote {
+        if let Some(l) = all.last_mut() && va <= l.0 + 4 * l.1 as u64 + NEAR {
+            let both = ((va + 4 * n as u64).max(l.0 + 4 * l.1 as u64) - l.0) / 4;
+            if (va - l.0) % 4 == 0 && s.find(l.0, both as usize).is_some() { l.1 = both as u32; continue }
+        }
+        all.push((va, n));
+    }
+    all
+}
+
 // Nanoseconds that this thread spent on laying buffers and texels into jobs since it was asked last.
 thread_local!(static LAID_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
 /// What a pass reads was laid into a job from `began` until now: that takes its time whether the job is made anew or patched.
@@ -310,6 +328,19 @@ mod tests {
 
     fn snap(bufs: &[(u64, u32, usize)]) -> Snapshot {
         Snapshot { parts: Default::default(), bufs: bufs.iter().map(|&(va, x, n)| Buf { va, flags: 7, words: vec![x; n] }).collect() }
+    }
+
+    /// Every word that was in the list is in the joined one, no range leaves its buffer, and what is far apart stays apart.
+    #[test]
+    fn a_joined_list_leaves_no_word_out() {
+        let s = snap(&[(0x1000, 0, 0x400), (0x2000, 0, 0x400), (0x8000, 0, 0x400)]);
+        let list = vec![(0x1ff0, 4), (0x1000, 2), (0x1004, 3), (0x1000, 2), (0x1080, 1), (0x2000, 4), (0x8000, 1), (0x8800, 2), (0x8104, 1)];
+        let j = joined(list.clone(), &s);
+        assert_eq!(j, [(0x1000, 0x21), (0x1ff0, 4), (0x2000, 4), (0x8000, 0x42), (0x8800, 2)]);
+        for (va, n) in list { for x in (va..va + 4 * n as u64).step_by(4) { assert!(j.iter().any(|r| (r.0..r.0 + 4 * r.1 as u64).contains(&x)), "{x:#x}") } }
+        assert!(j.iter().all(|r| s.find(r.0, r.1 as usize).is_some()) && joined(vec![], &s).is_empty());
+        // What no buffer has stays as it was said: whoever looks it up finds nothing there, as before.
+        assert_eq!(joined(vec![(0x9000, 1), (0x9004, 1)], &s), [(0x9000, 1), (0x9004, 1)]);
     }
 
     /// Jobs in one another's memory: what one wrote is not in the next, programs stay until their stamp changes, and a job that failed or never came back costs a copy, not a wrong word.

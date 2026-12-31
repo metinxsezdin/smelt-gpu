@@ -87,6 +87,23 @@ pub fn begin() {
     crate::ways::next_job().for_each(|(name, on)| say(name, on as u64));
 }
 
+/// The steps from here on, for a tool that has taken those of the making already ([`steps`]). No job begins with it.
+#[cfg(feature = "timing")]
+pub fn again() {
+    let now = Instant::now();
+    LAPS.set(Some(Laps { start: now, last: now, steps: Vec::with_capacity(16), said: Vec::new(), mark: (0, 0, 0) }));
+}
+/// Those, in nanoseconds.
+#[cfg(feature = "timing")]
+pub fn inside() -> Vec<(&'static str, u64)> {
+    LAPS.take().map(|l| l.steps.iter().map(|(n, d)| (*n, d.as_nanos() as u64)).collect()).unwrap_or_default()
+}
+/// A step that only the timing tool tells apart: the forecast of a row (`uilive::row`) counts by the names of the others.
+fn part(_name: &'static str) {
+    #[cfg(feature = "timing")]
+    lap(_name);
+}
+
 /// What the steps on this thread said so far (`turn`'s line has steps of its own): it is not said again.
 pub fn said() -> String {
     LAPS.with_borrow_mut(|l| {
@@ -816,6 +833,7 @@ impl Session {
             return Err(ExecError::Overlap(format!("{:#x}+{:#x} lies over the memory behind a partial render", at.0, at.1)));
         }
 
+        part("slot-checks");
         let places = job::places(&d, j.snap);
         let i = loop {
             let fits = |s: &Slot| Arc::ptr_eq(&s.rest, &self.rest) && s.spill.as_ref().map(|m| (m.0, m.1)) == spills && s.target.is_some() == own && !s.held.iter().any(|(a, h)| under(*a, 4 * h.words.len() as u64).is_some()) && s.contexts.0 == *frag && s.contexts.1 == *geom && s.image == (d.layout.image, d.layout.image_size) && s.ground.hidden == places && s.takes(j.snap, j.changes.as_ref());
@@ -833,8 +851,9 @@ impl Session {
             let i = if tried.is_some() { tried } else if kept {
                 // Where the same kept job was last, only its patches differ. Else where nothing was for longest: what the others hold may be asked for again.
                 let last = |s: &Slot| s.last.as_ref().zip(j.changes.as_ref()).is_some_and(|(a, b)| (a.stamp, &a.wrote) == (b.stamp, &b.wrote));
-                let fit: Vec<usize> = fit.collect();
-                fit.iter().copied().find(|&i| last(&self.slots[i])).or_else(|| fit.iter().copied().min_by_key(|&i| self.slots[i].used))
+                // Asked first, for it is quickly told: whether a slot takes the job is a look at all of its programs, and there may be twenty.
+                let same = (0..self.slots.len()).find(|&i| free(&self.slots[i]) && last(&self.slots[i]) && fits(&self.slots[i]));
+                same.or_else(|| fit.min_by_key(|&i| self.slots[i].used))
             } else {
                 let mut fit = fit;
                 fit.next()
@@ -1191,7 +1210,8 @@ impl Slot {
         }
         // The same programs as the job before: only what either wrote itself can be another.
         if let Some(l) = self.like(now) {
-            return l.wrote.iter().chain(&now.map(|n| &n.wrote[..]).unwrap_or_default()[..]).filter(|w| code(w.0)).all(|&(va, n)| {
+            let old = if now.is_some_and(|n| n.wrote == l.wrote) { &[][..] } else { &l.wrote[..] };
+            return old.iter().chain(&now.map(|n| &n.wrote[..]).unwrap_or_default()[..]).filter(|w| code(w.0)).all(|&(va, n)| {
                 let Some((i, k)) = snap.find(va, n as usize) else { return false };
                 self.parts(va, 4 * n as u64).all(|(a, at, p, n)| {
                     let (old, new) = (&self.held[&a].words[at..at + n], &snap.bufs[i].words[k + ((p - va) / 4) as usize..][..n]);
@@ -1258,10 +1278,13 @@ impl Slot {
         debug_assert!(matches!(self.state, State::Free));
         self.look_once();
         self.hold(&snap.bufs, clear)?;
+        part("write-hold");
         let (mut wrote, mut programs) = (0, 0);
         if let Some(l) = self.like(now).map(|l| l.wrote.clone()) {
             let now = now.map(|n| n.clone()).unwrap_or_default();
-            for &(va, n) in l.iter().chain(&now.wrote) {
+            // The same kept job as before wrote the same places: once is enough.
+            let old = if l == now.wrote { &[][..] } else { &l[..] };
+            for &(va, n) in old.iter().chain(&now.wrote) {
                 let Some((i, k)) = snap.find(va, n as usize) else { continue };
                 let (w, p) = self.put(va, &snap.bufs[i].words[k..k + n as usize], false)?;
                 (wrote, programs) = (wrote + w, programs + p);
@@ -1282,6 +1305,7 @@ impl Slot {
         } else {
             (wrote, programs) = self.write(&snap.bufs, anew)?;
         }
+        part("write-words");
         self.last = now.cloned();
         say("slot", self.number as u64);
         say("job", self.jobs as u64 + 1);

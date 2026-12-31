@@ -164,7 +164,8 @@ impl Shelf {
             self.seen.push(shape);
             return;
         };
-        let Some(changes) = uipool::changes(&made.job.snap) else { return };
+        let Some(mut changes) = uipool::changes(&made.job.snap) else { return };
+        changes.wrote = uipool::joined(changes.wrote, &made.job.snap);
         // On the side: the memory of the job made last stays the next one's.
         let j = &made.job;
         let copy = Job { snap: uipool::copied(|| uipool::copy(&j.snap)), pass: j.pass.clone(), built: j.built.clone(), ours: j.ours.clone(), fixed: j.fixed.clone(), colour0: j.colour0, buffers: j.buffers.clone(), textures: j.textures.clone() };

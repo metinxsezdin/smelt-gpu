@@ -293,6 +293,8 @@ struct Times {
     gpu: u64,
     clock: [Option<u32>; 2],
     line: String,
+    /// The steps inside `lay` and `kick`, nanoseconds, on the clock of the wall.
+    inside: BTreeMap<&'static str, u64>,
 }
 
 /// Why a round ended, and whether nothing more may be submitted.
@@ -328,10 +330,12 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
             let bpp = j.kicker.desc.target.bytes_per_pixel() as usize;
             let stride = bpp * j.kicker.desc.row_pixels() as usize;
             let after: Vec<u64> = j.step.after.iter().map(|&a| tickets[a]).collect();
+            uisession::again();
             let l = exec.ui_lay(&Job { desc: &m.desc, snap: &m.job.snap, fill: look.then_some(crate::iosgpu::UNWRITTEN), before: s.before.as_deref().filter(|_| look).map(|x| (x, bpp * s.ui.width as usize, stride)),
                 after: &after, anew: false, changes: crate::uipool::changes(&m.job.snap), source: None, onto: None, unordered: false, beside: Beside { ta: &m.ta, texels, ..Beside::default() } }).map_err(unsent)?;
             uisession::done(m.job.snap);
             t.lay += cpu_us() - c2;
+            for (n, ns) in uisession::inside() { *t.inside.entry(n).or_default() += ns }
             Ok(l)
         };
         if way != Way::Row { for k in 0..jobs.len() { let x = lay(k, &tickets, &mut t)?; tickets.push(x) } }
@@ -343,8 +347,10 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
             // iDroid's cut: the next row begins when the jobs of this one are over.
             if k > 0 && k * parts / jobs.len() != (k - 1) * parts / jobs.len() { exec.ui_wait(tickets[k - 1]).map_err(unsent)?; }
             let c = cpu_us();
+            uisession::again();
             exec.ui_kick(tickets[k], None).map_err(unsent)?;
             t.kick += cpu_us() - c;
+            for (n, ns) in uisession::inside() { *t.inside.entry(n).or_default() += ns }
         }
         let ends = tickets.iter().map(|&x| { exec.ui_wait(x).map_err(unsent)?; Ok(exec.ui_ends(x).unwrap_or_default()) }).collect::<Result<Vec<_>, Ended>>()?;
         t.all = from.elapsed().as_micros() as u64;
@@ -483,6 +489,7 @@ fn rounds(b: &Bench, jobs: &[Laid], until: Instant, quiet: &dyn Fn() -> Duration
                 let t = round(b, jobs, n, way, false)?;
                 let alone = passes() == before;
                 say!("{}", said(n, way, if alone { "still" } else { "disturbed" }, k, jobs.len(), &t));
+                say!("{}", inside(n, &t));
                 n += 1;
                 if !alone { break }
                 still += 1;
@@ -491,6 +498,7 @@ fn rounds(b: &Bench, jobs: &[Laid], until: Instant, quiet: &dyn Fn() -> Duration
         } else if moving < MOVING && quiet() < QUIET / 4 && last.is_none_or(|at| at.elapsed() > APART) {
             let t = round(b, jobs, n, Way::Row, false)?;
             say!("{}", said(n, Way::Row, "moving", 0, jobs.len(), &t));
+            say!("{}", inside(n, &t));
             (n, moving, last) = (n + 1, moving + 1, Some(Instant::now()));
         } else {
             std::thread::sleep(Duration::from_millis(5));
@@ -504,6 +512,11 @@ fn said(n: usize, way: Way, screen: &str, place: usize, jobs: usize, t: &Times) 
     let c = |x: Option<u32>| x.map_or("?".into(), |x| x.to_string());
     format!("picture: round {n} way={way:?} screen={screen} place={place} jobs={jobs} kept={} proofs={} clock={}/{} all={} read-kept={} read-new={} made-kept={} made-new={} lay={} kick={} front={} gpu={}; {}", t.kept, t.proofs, c(t.clock[0]), c(t.clock[1]), t.all,
         t.read[0], t.read[1], t.made[0], t.made[1], t.lay, t.kick, t.front, t.gpu, t.line)
+}
+
+/// A line of its own, and no `=`: the reader of the rounds (`picture.py`, frozen) is not to take it for one.
+fn inside(n: usize, t: &Times) -> String {
+    format!("picture: inside {n}, us: {}", t.inside.iter().map(|(n, ns)| format!("{n} {}", ns / 1000)).collect::<Vec<_>>().join(", "))
 }
 
 #[cfg(test)]
@@ -641,6 +654,34 @@ mod tests {
         wrong[4][0].picture[7] ^= 1;
         let (why, fault) = round(&b, &jobs(&k, &base, &steps, wrong).unwrap(), 0, Way::Laid, true).unwrap_err();
         assert!(fault && why.starts_with("DIFFERENT: job 4 ") && why.contains(": 1 of "), "{why}");
+    }
+
+    /// What laying a picture's kept jobs costs, by its steps, each in the slot it had before: `SMELT_BENCH=seconds`, a release build. Silent otherwise. The GPU's memory is the Mac's own here: how much is
+    /// looked at and written tells, not what the phone takes for it.
+    #[test]
+    fn a_picture_laid_over_and_over() {
+        const N: usize = 6;
+        let Some(secs) = std::env::var("SMELT_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) else { return };
+        if !crate::uisession::tests::as_on_the_phone_with("uilive::picture::tests::a_picture_laid_over_and_over", &[("SMELT_UI_LOOK", "0")]) { return }
+        let Some((dir, base, pipes, steps, kept)) = passes(N) else { return };
+        let (k, w) = kicker(&dir, &base);
+        k.exec.ui_with(Slots { slots: 2, tails: true, look: false, append: false, timelines: false, fences: false });
+        crate::uikeep::ON.set(true);
+        let b = Bench { base: &base, pipes: &pipes, reload: None };
+        let laid = jobs(&k, &base, &steps, kept).unwrap();
+        warm(&b, &laid).unwrap();
+        k.exec.ui_room(N);
+        let (until, mut all) = (Instant::now() + Duration::from_secs(secs), BTreeMap::<&str, Vec<u64>>::new());
+        while Instant::now() < until {
+            let t = round(&b, &laid, 0, Way::Laid, false).unwrap();
+            w.lock().unwrap().kicks.clear();
+            if t.kept < N || t.proofs > 0 { continue }
+            for (n, ns) in t.inside { all.entry(n).or_default().push(ns) }
+            all.entry("LAY").or_default().push(1000 * t.lay);
+            all.entry("MADE").or_default().push(1000 * t.made[0]);
+        }
+        println!("KIND BENCH {N} jobs of {:?} draws", steps.iter().map(|s| s.draws).collect::<Vec<_>>());
+        for (n, mut v) in all { v.sort(); println!("KIND BENCH {n:14} median {:7.1} us a picture, {} rounds", v[v.len() / 2] as f64 / 1000.0, v.len()) }
     }
 
     /// Where a target of the pass's own size does not fit beside what every job has, it is the usual one; every size of Settings fits.
