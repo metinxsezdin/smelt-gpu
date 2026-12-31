@@ -810,3 +810,9 @@ rimpic2 başlamadı: kullanıcı telefonu eline aldı, gönderilmedi.
 - `crash lines: 0`, `busy seconds 26, mean 44 fps`, `exit=0`, `uptime 12147`, `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
 - Karar: `WRONG: smelt-hybrid: ui: picture: over: DIFFERENT: job 1 (42x46 downsample_blur_vert_lph+downsample_4_frag_lph load atts=2): 45 of 46 rows are not the picture that was equal to Vulkan's`.
 - Gösterilmeyen: gölge mod olduğu için Vulkan'ın tutulma süresi ve uçtan uca hız artışı ölçülmedi; iş 1 dışındaki geçişlerin bu karede Vulkan'la farkı raporlanmadan duruldu.
+
+**`picture1b`, 2026-12-31 11:47–11:49 (kütüphane `5acc0db072de` = `31676b8`, `picture.rs` `row_pixels` düzeltmesiyle, USB `56111FDCH00BS1`, pil %25, sıcaklık 25,9 → 28,5 °C, ekran açık/kilit açık, gölge mod): `SAYS NOTHING` (21/21 iş İKİ TURDA DA EQUAL!).**
+- `laid out: 21 slots, all pictures of two rounds EQUAL to the ones that were Vulkan's; free Some(2649) MB` (100% kendi geçişi, 100% kendi çizimi, 14'ü iki kareli, 134 MB; 53 çizim; 379 resim içinde 3 kez görüldü).
+- `crash lines: 0`, `busy seconds 44, mean 34 fps`, `exit=0`, `uptime 14907`, `WIFI-ONLY` ve `PHONE-STOP` yerinde, `ios=0`.
+- Karar: `SAYS NOTHING: the tool did not come to its end` (`THE APP DID NOT OPEN` — 21/21 görsel doğrulama geçti, Ayarlar açılmadığı için sonraki 48 zamanlama turu tamamlanmadı).
+- Gösterilmeyen: 48 durağan ekran ve 12 hareketli ekran zamanlama turu ile uçtan uca hız artışı ölçülmedi.
