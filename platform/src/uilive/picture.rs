@@ -295,6 +295,18 @@ struct Times {
     line: String,
     /// The steps inside `lay` and `kick`, nanoseconds, on the clock of the wall.
     inside: BTreeMap<&'static str, u64>,
+    /// By job: the slot it went into, pictures that were not there, the bytes of those copied, how many the slot has then, and the nanoseconds of it. picture1d: 10.7 of a round's 13.4 ms went there, and
+    /// nothing said for what.
+    brought: Vec<[u64; 5]>,
+}
+
+impl Times {
+    /// Of a laying (`laid`) also what was brought for it.
+    fn add(&mut self, (steps, said): (Vec<(&'static str, u64)>, Vec<(&'static str, u64)>), laid: bool) {
+        let of = |v: &[(&'static str, u64)], name| v.iter().filter(|s| s.0 == name).map(|s| s.1).sum::<u64>();
+        if laid { self.brought.push([of(&said, "slot"), of(&said, "brought"), of(&said, "texel-bytes-kept"), of(&said, "pictures"), of(&steps, "bring")]) }
+        for (n, ns) in steps { *self.inside.entry(n).or_default() += ns }
+    }
 }
 
 /// Why a round ended, and whether nothing more may be submitted.
@@ -335,7 +347,7 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
                 after: &after, anew: false, changes: crate::uipool::changes(&m.job.snap), source: None, onto: None, unordered: false, beside: Beside { ta: &m.ta, texels, ..Beside::default() } }).map_err(unsent)?;
             uisession::done(m.job.snap);
             t.lay += cpu_us() - c2;
-            for (n, ns) in uisession::inside() { *t.inside.entry(n).or_default() += ns }
+            t.add(uisession::inside(), true);
             Ok(l)
         };
         if way != Way::Row { for k in 0..jobs.len() { let x = lay(k, &tickets, &mut t)?; tickets.push(x) } }
@@ -350,7 +362,7 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
             uisession::again();
             exec.ui_kick(tickets[k], None).map_err(unsent)?;
             t.kick += cpu_us() - c;
-            for (n, ns) in uisession::inside() { *t.inside.entry(n).or_default() += ns }
+            t.add(uisession::inside(), false);
         }
         let ends = tickets.iter().map(|&x| { exec.ui_wait(x).map_err(unsent)?; Ok(exec.ui_ends(x).unwrap_or_default()) }).collect::<Result<Vec<_>, Ended>>()?;
         t.all = from.elapsed().as_micros() as u64;
@@ -516,7 +528,8 @@ fn said(n: usize, way: Way, screen: &str, place: usize, jobs: usize, t: &Times) 
 
 /// A line of its own, and no `=`: the reader of the rounds (`picture.py`, frozen) is not to take it for one.
 fn inside(n: usize, t: &Times) -> String {
-    format!("picture: inside {n}, us: {}", t.inside.iter().map(|(n, ns)| format!("{n} {}", ns / 1000)).collect::<Vec<_>>().join(", "))
+    format!("picture: inside {n}, us: {}", t.inside.iter().map(|(n, ns)| format!("{n} {}", ns / 1000)).collect::<Vec<_>>().join(", ")) + "; by job slot/brought/KB/there/us:"
+        + &t.brought.iter().map(|b| format!(" {}/{}/{}/{}/{}", b[0], b[1], b[2] >> 10, b[3], b[4] / 1000)).collect::<String>()
 }
 
 #[cfg(test)]
@@ -640,6 +653,9 @@ mod tests {
             assert_eq!(after, (0..N).map(|k| k.checked_sub(1).into_iter().collect()).collect::<Vec<Vec<_>>>(), "{way:?}");
             assert_eq!((t.kept, t.proofs), (N, 0), "{way:?}: {t:?}");
             println!("KIND a picture, {way:?}: {}", said(0, way, "still", 0, N, &t));
+            // What the slots have already is not brought again.
+            assert!(t.brought.len() == N && t.brought.iter().all(|b| b[1] == 0 && b[2] == 0), "{}", inside(0, &t));
+            println!("KIND {}", inside(0, &t));
         }
         let (_, log, after) = go(Way::Three);
         assert_eq!(log, (0..3).flat_map(|g| [("kick", 2 * g), ("kick", 2 * g + 1), ("done", 2 * g), ("done", 2 * g + 1)]).collect::<Vec<_>>());

@@ -93,10 +93,10 @@ pub fn again() {
     let now = Instant::now();
     LAPS.set(Some(Laps { start: now, last: now, steps: Vec::with_capacity(16), said: Vec::new(), mark: (0, 0, 0) }));
 }
-/// Those, in nanoseconds.
+/// Those, in nanoseconds, and what was said beside them.
 #[cfg(feature = "timing")]
-pub fn inside() -> Vec<(&'static str, u64)> {
-    LAPS.take().map(|l| l.steps.iter().map(|(n, d)| (*n, d.as_nanos() as u64)).collect()).unwrap_or_default()
+pub fn inside() -> (Vec<(&'static str, u64)>, Vec<(&'static str, u64)>) {
+    LAPS.take().map(|l| (l.steps.iter().map(|(n, d)| (*n, d.as_nanos() as u64)).collect(), l.said)).unwrap_or_default()
 }
 /// A step that only the timing tool tells apart: the forecast of a row (`uilive::row`) counts by the names of the others.
 fn part(_name: &'static str) {
