@@ -31,8 +31,8 @@ impl Kept {
     /// `job` is `build_beside`'s of `ui`.
     pub fn new(job: Job, pipes: &Pipes, ui: &Ui, outside: &Outside) -> Result<Kept, String> {
         if ui.draws.is_empty() { return Err(other("no draw")) }
-        if ui.depth.is_some() || ui.draws.iter().any(|d| matches!(d.topology, Topology::Lines | Topology::Points)) || ui.textures.iter().any(|t| t.format == TWO_PLANES) || crate::uivert::page(ui)?.is_some() {
-            return Err(other("depth, lines, points, two planes or a page of the vertices' own"));
+        if ui.depth.is_some() || ui.draws.iter().any(|d| matches!(d.topology, Topology::Lines | Topology::Points)) || crate::uivert::page(ui)?.is_some() {
+            return Err(other("depth, lines, points or a page of the vertices' own"));
         }
         // Each draw's pipeline in the stream, by the pass's number of it.
         let mut which = vec![usize::MAX; ui.pipes.len()];
@@ -63,7 +63,7 @@ impl Kept {
         let many = |u: &Ui| [u.pipes.len(), u.draws.len(), u.buffers.len(), u.textures.len(), u.samplers.len()];
         if let Some(i) = many(was).iter().zip(many(ui)).position(|(a, b)| *a != b) { return Err(other(["pipelines", "draws", "buffers", "textures", "samplers"][i]) + ", another number of them") }
         // The same compile, or one that says the same.
-        if was.pipes.iter().zip(&ui.pipes).any(|(a, b)| a.own.is_some() || b.own.is_some() || a.vert.is_some() || b.vert.is_some() || a.colour0 != b.colour0 || a.compiled.pipeline != b.compiled.pipeline || a.push != b.push) {
+        if was.pipes.iter().zip(&ui.pipes).any(|(a, b)| a.own.is_some() || b.own.is_some() || a.vert.is_some() || b.vert.is_some() || a.colour0 != b.colour0 || a.planes != b.planes || a.compiled.pipeline != b.compiled.pipeline || a.push != b.push) {
             return Err(other("another pipeline"));
         }
         for (a, b) in was.draws.iter().zip(&ui.draws) {
@@ -86,11 +86,13 @@ impl Kept {
         for (&i, b) in &outside.buffers { self.job.buffers[i] = b.0 }
         let was = &self.ui;
 
-        let mut images = Vec::with_capacity(8 * ui.textures.len());
+        let (mut images, mut seconds) = (Vec::with_capacity(8 * ui.textures.len()), Vec::new());
         for (i, t) in ui.textures.iter().enumerate() {
             let o = outside.textures.get(&i);
-            if t.format == TWO_PLANES || t.format == ASTC || was.textures[i].format == ASTC { return Err(other("a texture of another kind")) }
-            images.extend(image(t, o.map_or(self.job.textures[i], |o| o.va), o)?);
+            if t.format == ASTC || was.textures[i].format == ASTC || (t.format == TWO_PLANES) != (was.textures[i].format == TWO_PLANES) { return Err(other("a texture of another kind")) }
+            let va = o.map_or(self.job.textures[i], |o| o.va);
+            images.extend(image(t, va, o)?);
+            if t.format == TWO_PLANES { seconds.push((i, planes(t, va, o)?[1])) }
         }
         let Drawn { draws, elements, zero_pages, .. } = drawn(ui, outside, &self.job.buffers, None, &self.which)?;
         if zero_pages != self.zero_pages || elements.iter().zip(&self.elements).any(|(a, b)| !a.keys().eq(b.keys())) { return Err(other("other samplers")) }
@@ -104,6 +106,8 @@ impl Kept {
         }
         let (i, at) = self.images;
         self.job.snap.bufs[i].words[at..at + images.len()].copy_from_slice(&images);
+        // At the same elements as when it was made, for each texture is of the kind it was: their page is there, and the program's word names it.
+        for (i, e) in &seconds { put(&mut self.job.snap, PLANES + 0x20 * (i + IMAGE_FIRST) as u64, e, "second plane's entry")? }
         for (a, (new, old)) in elements.iter().zip(&self.elements).enumerate() {
             for (&e, w) in new.iter().filter(|(e, w)| old.get(e) != Some(w)) {
                 if *w == [0; 4] { return Err(other("an empty sampler entry")) }
@@ -123,7 +127,16 @@ impl Kept {
                 if given(i, outside) { fill(&mut self.job.snap, va, b)? }
             }
             for (i, t) in ui.textures.iter().enumerate() {
-                if through(i, outside) { fill(&mut self.job.snap, self.job.textures[i], &texels(t)?)? }
+                if !through(i, outside) { continue }
+                let va = self.job.textures[i];
+                if t.format == TWO_PLANES {
+                    // As `laid_planes` lays them, without that copy: what lies between the two is zero and stays.
+                    let (first, second) = t.bytes.split_at(t.width as usize * t.height as usize);
+                    fill(&mut self.job.snap, va, first)?;
+                    fill(&mut self.job.snap, va + second_plane(t), second)?;
+                } else {
+                    fill(&mut self.job.snap, va, &texels(t)?)?
+                }
             }
             uipool::data(began);
         }
@@ -169,7 +182,7 @@ impl Kept {
         for (i, t) in ui.textures.iter().enumerate() {
             textures.push(match outside.textures.get(&i) {
                 Some(o) => o.va,
-                None if t.format == TWO_PLANES || t.format == ASTC => return Err(other("a texture of another kind")),
+                None if t.format == ASTC => return Err(other("a texture of another kind")),
                 None => {
                     image(t, DATA_VA, None)?;
                     mem.put(&texels(t)?)?
@@ -239,7 +252,7 @@ pub(crate) mod tests {
     /// Every texture of one level another driver's, as in a turn.
     pub(crate) fn outside(ui: &Ui, first: u64) -> Outside {
         let (mut at, mut o) = (first, Outside::default());
-        for (i, t) in ui.textures.iter().enumerate().filter(|t| t.1.levels == 1 && t.1.format != ASTC) {
+        for (i, t) in ui.textures.iter().enumerate().filter(|t| t.1.levels == 1 && t.1.format != ASTC && t.1.format != TWO_PLANES) {
             let size = (t.width as u64 * t.height as u64 * texel_bytes(t.format).unwrap() as u64).next_multiple_of(0x1000);
             o.textures.insert(i, Span { va: at, size, row: t.width, placed: false });
             at += size;
@@ -371,6 +384,74 @@ pub(crate) mod tests {
         }
         println!("KEPT {n} patched jobs are the ones built anew, of {tried} made alike and {} of {} recorded pairs; not patched: {why:?}", pairs.1, pairs.0);
         assert!(n > 1000);
+    }
+
+    /// A texture of two planes, which iOS's largest passes have (picture1d: 163 of a picture's 192 draws): a kept job has both its entries and both its planes as one made anew has them, with other bytes, other
+    /// sides at the same length, another length, other places and counts beside it; and a picture in place of the two, or two in place of a picture, is refused.
+    #[test]
+    fn a_patched_job_has_both_planes() {
+        let Some((dir, base, _, passes)) = roomy() else { return println!("SKIP: no pm4 or grabs") };
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, crate::uipass::tests::region());
+        let (mut dice, mut n, mut took, mut largest) = (Dice(0x2b1a_0c5d_7e6f_9081), 0, 0, 0);
+        // Those with the most draws first.
+        let mut order: Vec<_> = passes.iter().collect();
+        order.sort_by_key(|p| std::cmp::Reverse(p.1.draws.len()));
+        for (name, ui) in order {
+            if took == 12 { break }
+            let Some(ti) = crate::uipass::tests::sampled(ui) else { continue };
+            // Programs of their own, for each pass has its pipelines changed.
+            let (.., mut pipes, _) = recorded().unwrap();
+            let mut ui = ui.clone();
+            let mut two = |ui: &Ui, (w, h): (u32, u32)| {
+                let mut u = ui.clone();
+                u.textures[ti] = crate::uipass::tests::two_planes(u.textures[ti].word, w, h, dice.of(100));
+                u
+            };
+            crate::uipass::tests::for_two_planes(&mut pipes, &mut ui, ti);
+            let o = |u: &Ui| outside(u, 0x80_4000_0000);
+            let first = two(&ui, (352, 351));
+            let build = |u: &Ui| build_beside(&base, &pipes, u, None, &o(u)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut k = Kept::new(build(&first), &pipes, &first, &o(&first)).unwrap();
+            let moved = like(&two(&ui, (352, 351)), 1 | 2 | 4 | 8 | 64, &mut Dice(7));
+            for (what, u) in [("other bytes", two(&ui, (352, 351))), ("other sides", two(&ui, (351, 352))), ("a larger one", two(&ui, (400, 353))), ("an odd one", two(&ui, (33, 35))), ("other places", moved), ("back", first.clone())] {
+                let f = build(&u);
+                if let Err(e) = k.patch(&pipes, &u, &o(&u), true) { panic!("{name}, {what}: {e}") }
+                let j = &k.job;
+                assert!(j.snap.bufs == f.snap.bufs && j.snap.parts == f.snap.parts, "{name}, {what}: memory");
+                assert!((&j.ours, &j.buffers, &j.textures) == (&f.ours, &f.buffers, &f.textures) && j.pass == f.pass && j.built == f.built && j.fixed == f.fixed, "{name}, {what}: what it says of itself");
+                let to = o(&u).target(&u);
+                let (desc, x) = kicker.on(to, target_format(u.format).unwrap()).finish_as(to, &j.snap, u.load).map_err(|e| format!("{e:?}")).unwrap();
+                check_beside(&base, &x, j, &u, &pipes, &desc, &crate::pvrexec::reserved(&desc), &o(&u)).unwrap_or_else(|e| panic!("{name}, {what}: {e}"));
+                n += 1;
+            }
+            // Of another kind.
+            for (a, b) in [(&first, &ui), (&ui, &first)] {
+                let mut k = Kept::new(build(a), &pipes, a, &o(a)).unwrap();
+                assert!(k.patch(&pipes, b, &o(b), true).is_err_and(|e| e.starts_with("another layout")), "{name}");
+            }
+            // `SMELT_BENCH`: what the largest costs, its bytes included.
+            if took == 0 && std::env::var_os("SMELT_BENCH").is_some() {
+                let mut maker = TestMaker::new(&base);
+                let (a, b) = (two(&ui, (1280, 720)), two(&ui, (1280, 720)));
+                let mut k = Kept::new(build(&a), &pipes, &a, &o(&a)).unwrap();
+                let mut us = [vec![], vec![]];
+                for i in 0..400 {
+                    let u = [&a, &b][i % 2];
+                    let at = Instant::now();
+                    k.patch(&pipes, u, &o(u), true).unwrap();
+                    us[0].push(at.elapsed().as_nanos() as u64 / 1000);
+                    let at = Instant::now();
+                    let m = maker.anew(&base, &kicker, &pipes, u, None, &o(u)).unwrap();
+                    us[1].push(at.elapsed().as_nanos() as u64 / 1000);
+                    maker.done(m.job.snap);
+                }
+                us.iter_mut().for_each(|v| v.sort());
+                println!("BENCH two planes of 1280x720, {} draws: patched {} us, made anew {} us, medians", ui.draws.len(), us[0][200], us[1][200]);
+            }
+            (took, largest) = (took + 1, largest.max(ui.draws.len()));
+        }
+        println!("KEPT {n} patched jobs with two planes are the ones built anew, of {took} passes, the largest of {largest} draws");
+        assert!(took == 12 && largest >= 8, "{took} passes, {largest} draws");
     }
 
     /// Textures of several levels that go through the job, as by copies: a kept job has them placed as one made anew has them, when other bytes come at the same length (cpu1, 2026-12-25: a patch laid the rows over

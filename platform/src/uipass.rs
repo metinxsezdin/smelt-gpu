@@ -552,8 +552,9 @@ struct Memory {
     bufs: Vec<Buf>,
 }
 
-/// A texture's texels as they lie in the job: its rows, or, of one with levels, all of them placed. The making and the patch of a kept job both take them from here.
+/// A texture's texels as they lie in the job: its rows, or, of one with levels, all of them placed, or two planes, each on a page of its own. The making and the patch of a kept job both take them from here.
 fn texels(t: &Texture) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    if t.format == TWO_PLANES { return Ok(laid_planes(t).into()) }
     if t.levels > 1 { uimips::place(&t.bytes, t.width, t.height, t.levels, texel_bytes(t.format).unwrap_or(0)).map(Into::into) } else { Ok(t.bytes.as_slice().into()) }
 }
 
@@ -918,7 +919,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
             None => {
                 // The entry first: a refused format costs no copy.
                 image(t, DATA_VA, None)?;
-                if t.format == ASTC { mem.put(&uimips::place_blocks(&t.bytes, t.width, t.height)?)? } else if t.format == TWO_PLANES { mem.put(&laid_planes(t))? } else { mem.put(&texels(t)?)? }
+                if t.format == ASTC { mem.put(&uimips::place_blocks(&t.bytes, t.width, t.height)?)? } else { mem.put(&texels(t)?)? }
             }
         };
         images.extend(image(t, va, out)?);
@@ -2893,25 +2894,26 @@ pub(crate) mod tests {
         assert_eq!(seen, 7);
     }
 
-    /// A job that samples a texture of two planes: both entries at one element, the word of the second array, and what the check says to anything else.
-    #[test]
-    fn a_texture_of_two_planes_has_both_entries() {
-        let Some((base, mut pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
-        let Some((slot, ti)) = ui.draws.iter().find_map(|d| d.textures.iter().find(|((s, _), _)| *s == Stage::Fragment).map(|((_, slot), t)| (*slot, *t))) else { return println!("SKIP: no texture") };
-        let (w, h) = (352u32, 351u32);
-        let n = (w * h) as usize;
-        ui.textures[ti] = Texture { format: TWO_PLANES, swizzle: [2, 3, 4, 5], width: w, height: h, word: ui.textures[ti].word, levels: 1, bytes: Arc::new((0..3 * n).map(|i| (i * 7 % 251) as u8).collect()) };
-        let class = |r: Result<Job, String>| r.map(|_| ()).map_err(|e| e.split(": ").nth(1).unwrap_or("").to_owned());
-        // The plain compile of the pipeline would take the first plane for the colour.
-        assert_eq!(class(build(&base, &pipes, &ui, None)), Err("ui-planes".into()));
+    /// A texture of one level that only pixel programs of `ui` read.
+    pub(crate) fn sampled(ui: &Ui) -> Option<usize> {
+        let read = |t: usize, s: Stage| ui.draws.iter().any(|d| d.textures.iter().any(|(at, x)| at.0 == s && *x == t));
+        (0..ui.textures.len()).find(|&t| ui.textures[t].levels == 1 && read(t, Stage::Fragment) && !read(t, Stage::Vertex))
+    }
+    /// One of two planes, its bytes by `seed`.
+    pub(crate) fn two_planes(word: u32, width: u32, height: u32, seed: u64) -> Texture {
+        Texture { format: TWO_PLANES, swizzle: [2, 3, 4, 5], width, height, word, levels: 1, bytes: Arc::new((0..3 * width as u64 * height as u64).map(|i| (i * (7 + 2 * seed) % 251) as u8).collect()) }
+    }
+    /// Where the driver's constant of [`for_two_planes`] lies.
+    const PLANES_AT: u64 = 0x80_7f3d_3020;
+    /// Makes of the pipelines that sample texture `ti` ones compiled for a texture of two planes.
+    pub(crate) fn for_two_planes(pipes: &mut Pipes, ui: &mut Ui, ti: usize) {
         // As a compile for two planes has it: one more constant, whose value names an array of another process.
-        const AT: u64 = 0x80_7f3d_3020;
-        for d in ui.draws.iter().filter(|d| d.textures.contains_key(&(Stage::Fragment, slot))).map(|d| d.pipe).collect::<std::collections::BTreeSet<_>>() {
+        for d in ui.draws.iter().filter(|d| d.textures.iter().any(|((s, _), t)| *s == Stage::Fragment && *t == ti)).map(|d| d.pipe).collect::<std::collections::BTreeSet<_>>() {
             let p = &mut ui.pipes[d];
             let q = &mut p.compiled.pipeline;
             let reg = q.frag_dma.iter().map(|d| d.reg + d.words).max().unwrap();
-            q.frag_dma.push(multi::Dma { src: Src::Va(AT), reg, words: 1 });
-            p.needs.push((AT, vec![0x0410_7000]));
+            q.frag_dma.push(multi::Dma { src: Src::Va(PLANES_AT), reg, words: 1 });
+            p.needs.push((PLANES_AT, vec![0x0410_7000]));
             p.planes = second_array(&q.frag_dma, &p.needs).unwrap();
             // A program that fetches one more, its words by where `frag_block` puts each (f0001000 f0001810 .. f400xxx2 are the vendor's), and an entry that names it.
             let mut free = vec![true; 64];
@@ -2919,15 +2921,28 @@ pub(crate) mod tests {
             let mut code: Vec<u32> = q.frag_dma.iter().map(|_| { let (a, c) = (put(2), put(1)); 0xf000_0000 | c * 2 << 10 | a / 2 << 3 }).collect();
             let (a, c) = (put(2), put(1));
             code.push(0xf400_0002 | c * 2 << 10 | a / 2 << 3);
-            let (there, entry) = (ARENA.pds.1 - 0x100 * (d as u64 + 1), ARENA.entries.1 as u32 - 1 - d as u32);
+            let there = pipes.programs.place(PDS, code).unwrap();
             let old = 0xed_0000_0000 + 16 * (q.state.ed as u64 & 0xfff);
             let mut e = pipes.programs.blocks.iter().find(|b| b.0 <= old && old + 16 <= b.0 + 4 * b.1.len() as u64).map(|b| b.1[((old - b.0) / 4) as usize..][..4].to_vec()).unwrap();
             (e[0], e[1]) = (e[0] & !(1 << 31), ((there - PDS) >> 8) as u32);
-            q.state.ed = q.state.ed & !0xfff | entry;
-            pipes.programs.blocks.push((there, code));
-            pipes.programs.blocks.push((0xed_0000_0000 + 16 * entry as u64, e));
-            assert_eq!(p.planes, Some(AT));
+            let entry = pipes.programs.place_entry(e.try_into().unwrap()).unwrap();
+            q.state.ed = q.state.ed & !0xfff | ((entry - 0xed_0000_0000) / 16) as u32;
+            assert_eq!(p.planes, Some(PLANES_AT));
         }
+    }
+
+    /// A job that samples a texture of two planes: both entries at one element, the word of the second array, and what the check says to anything else.
+    #[test]
+    fn a_texture_of_two_planes_has_both_entries() {
+        let Some((base, mut pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
+        let Some(ti) = ui.draws.iter().find_map(|d| d.textures.iter().find(|((s, _), _)| *s == Stage::Fragment).map(|(_, t)| *t)) else { return println!("SKIP: no texture") };
+        let (w, h) = (352u32, 351u32);
+        let n = (w * h) as usize;
+        ui.textures[ti] = Texture { format: TWO_PLANES, swizzle: [2, 3, 4, 5], width: w, height: h, word: ui.textures[ti].word, levels: 1, bytes: Arc::new((0..3 * n).map(|i| (i * 7 % 251) as u8).collect()) };
+        let class = |r: Result<Job, String>| r.map(|_| ()).map_err(|e| e.split(": ").nth(1).unwrap_or("").to_owned());
+        // The plain compile of the pipeline would take the first plane for the colour.
+        assert_eq!(class(build(&base, &pipes, &ui, None)), Err("ui-planes".into()));
+        for_two_planes(&mut pipes, &mut ui, ti);
         let pipes = pipes;
         let job = build(&base, &pipes, &ui, None).unwrap();
         let (kicker, _) = crate::hybrid::tests::kicker_into(&super::tests::base().unwrap().0, region());
@@ -2939,11 +2954,11 @@ pub(crate) mod tests {
         let (first, second) = (rd(&s, IMAGES + 0x20 * e, 8).unwrap(), rd(&s, PLANES + 0x20 * e, 8).unwrap());
         let at = |e: &[u32]| e[2] as u64 | ((e[3] & 0xff) as u64) << 32;
         assert_eq!((at(&first) % 0x1000, at(&second)), (0, at(&first) + (n as u64).next_multiple_of(0x1000)));
-        assert_eq!(rd(&s, AT, 1), Some(vec![(PLANES >> 4) as u32]));
+        assert_eq!(rd(&s, PLANES_AT, 1), Some(vec![(PLANES >> 4) as u32]));
         let bytes = |a: u64, n: usize| rd(&s, a, n.div_ceil(4)).unwrap().iter().flat_map(|w| w.to_le_bytes()).take(n).collect::<Vec<u8>>();
         assert!(bytes(at(&first), n) == ui.textures[ti].bytes[..n] && bytes(at(&second), 2 * n) == ui.textures[ti].bytes[n..]);
         // The same words as the vendor's own entries at this size, but for where they lie.
-        for (va, what) in [(IMAGES + 0x20 * e + 8, "first"), (PLANES + 0x20 * e + 8, "second"), (PLANES + 0x20 * e, "second's size"), (AT, "array")] {
+        for (va, what) in [(IMAGES + 0x20 * e + 8, "first"), (PLANES + 0x20 * e + 8, "second"), (PLANES + 0x20 * e, "second's size"), (PLANES_AT, "array")] {
             let mut t = s.clone();
             let (b, k) = t.find(va, 1).unwrap();
             t.bufs[b].words[k] ^= 0x1000;

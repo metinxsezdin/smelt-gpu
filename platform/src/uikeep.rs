@@ -103,6 +103,8 @@ fn shape(asked: &Desc, pipes: &Pipes, ui: &Ui, outside: &Outside) -> u64 {
     (ui.buffers.len(), ui.textures.len(), ui.samplers.len()).hash(&mut h);
     // Which buffers are read in place: with such ones and with copied ones it is another layout.
     outside.buffers.keys().for_each(|i| i.hash(&mut h));
+    // Two planes have a second entry: a pass with one in another place is laid out otherwise.
+    ui.textures.iter().for_each(|t| (t.format == crate::uipass::TWO_PLANES).hash(&mut h));
     ui.pipes.iter().for_each(|p| p.compiled.places.hash(&mut h));
     for (i, d) in ui.draws.iter().enumerate() {
         let before = i.checked_sub(1).map(|i| &ui.draws[i]);
@@ -164,7 +166,7 @@ impl Shelf {
             self.seen.push(shape);
             return;
         };
-        let Some(mut changes) = uipool::changes(&made.job.snap) else { return };
+        let Some(mut changes) = uipool::changes(&made.job.snap) else { *self.counts.get_mut().not.entry("nobody knows what it wrote".into()).or_default() += 1; return };
         changes.wrote = uipool::joined(changes.wrote, &made.job.snap);
         // On the side: the memory of the job made last stays the next one's.
         let j = &made.job;
@@ -229,15 +231,20 @@ mod tests {
     /// slots: at every kick the GPU's memory is that of the job made anew of the same pass, in every word, and a kept job passes the whole check. The slots go by what the jobs say that they wrote, to the end.
     #[test]
     fn kept_jobs_go_through_the_slots_as_those_made_anew() {
-        let Some((dir, base, pipes, passes)) = roomy() else { return println!("SKIP: no pm4 or grabs") };
+        let Some((dir, base, mut pipes, passes)) = roomy() else { return println!("SKIP: no pm4 or grabs") };
         ON.set(true);
         let (k, w) = kicker(&dir, &base);
+        // One with a texture of two planes, as iOS's largest have, of as many draws as no other.
+        let mut planes = passes.iter().map(|p| &p.1).filter(|u| u.format == crate::uipass::BGRA8 && crate::uipass::tests::sampled(u).is_some()).max_by_key(|u| u.draws.len()).unwrap().clone();
+        let ti = crate::uipass::tests::sampled(&planes).unwrap();
+        crate::uipass::tests::for_two_planes(&mut pipes, &mut planes, ti);
+        planes.textures[ti] = crate::uipass::tests::two_planes(planes.textures[ti].word, 300, 211, 5);
         k.exec.ui_with(Settings { slots: 2, tails: true, look: false, append: false, timelines: false, fences: false });
         let (mut maker, mut other) = (TestMaker::new(&base), TestMaker::new(&base));
         k.exec.ui_rest(maker.rest.clone());
         // Six passes of another number of draws each; the last comes twice alone.
-        let mut few: Vec<&Ui> = Vec::new();
-        for (_, ui) in &passes { if few.iter().all(|u| u.draws.len() != ui.draws.len() && (u.load, u.format) == (ui.load, ui.format)) && ui.format == crate::uipass::BGRA8 { few.push(ui) } }
+        let mut few: Vec<&Ui> = vec![&planes];
+        for ui in passes.iter().map(|p| &p.1).filter(|u| (u.load, u.format) == (planes.load, planes.format)) { if few.iter().all(|u| u.draws.len() != ui.draws.len() && (u.load, u.format) == (ui.load, ui.format)) && ui.format == crate::uipass::BGRA8 { few.push(ui) } }
         few.truncate(6);
         assert!(few.len() > 2);
         let (mut dice, mut n) = (Dice(0x1234_5678_9abc_def1), 0);
