@@ -419,7 +419,8 @@ const BLOCK_FOR: std::time::Duration = std::time::Duration::from_secs(2);
 /// As `uishared::BLOCK`: a block's number is no dma-buf's.
 const BLOCK: u64 = 1 << 61;
 /// How much of it a slot keeps for later jobs. An import keeps the memory alive after its owner let go of it, so what no job named lately goes.
-const BROUGHT_MOST: (usize, u64) = (48, 0x600_0000);
+/// The number: one pass of iOS's largest names 31, and two frames of it came in turn; with 48 each threw the other's out, every time (picture2, 2027-01-01).
+const BROUGHT_MOST: (usize, u64) = (128, 0x600_0000);
 
 /// Memory of a slot that stays mapped, and what it holds.
 struct Held {
@@ -2751,7 +2752,8 @@ pub(crate) mod tests {
         let mut s = Session::with(Limits { wait_ms: 1, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 2, tails: true, look: true, append: false, timelines: false, fences: false });
         const AT: u64 = 0x80_4000_0000;
         let image = d.layout.image_size as usize;
-        for fd in 0..60 { dmabuf(&w, 100 + fd, 0x2000, fd as u8) }
+        const MOST: i32 = BROUGHT_MOST.0 as i32;
+        for fd in 0..MOST + 12 { dmabuf(&w, 100 + fd, 0x2000, fd as u8) }
         for fd in [50, 51] { dmabuf(&w, fd, image, fd as u8) }
         let mut go = |textures: &[(u64, Arc<HostRegion>)], into: Option<i32>| {
             let t = s.submit(&open, &Job { desc: d, snap, fill: into.is_none().then_some(0x5a), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside { textures, into, ..Beside::default() } })?;
@@ -2770,7 +2772,11 @@ pub(crate) mod tests {
         assert_eq!((imports(), seen(AT), seen(AT + 0x1_0000)), (2, Some(1), Some(2)));
         go(&[one(3)], None).unwrap();
         assert_eq!((imports(), seen(AT)), (3, Some(3)), "the address is another's now");
-        for i in 4..60 { go(&[brought(AT + 0x1_0000 * i as u64, i as u64, 100 + i, 0x2000)], None).unwrap(); }
+        // Two frames of a pass with 31 pictures each, in turn: each is brought once (picture2: every time).
+        let frame = |k: i32| (0..31).map(|i| brought(AT + 0x1_0000 * (4 + 31 * k + i) as u64, (4 + 31 * k + i) as u64, 104 + 31 * k + i, 0x2000)).collect::<Vec<_>>();
+        for k in [0, 1, 0, 1, 0] { go(&frame(k), None).unwrap(); }
+        assert_eq!(imports(), 3 + 62);
+        for i in 4..MOST + 12 { go(&[brought(AT + 0x1_0000 * i as u64, i as u64, 100 + i, 0x2000)], None).unwrap(); }
         let ((held, _), _) = go(&[], None).unwrap();
         assert_eq!(held, [BROUGHT_MOST.0]);
         assert_eq!(seen(AT), None, "the one named longest ago went");
