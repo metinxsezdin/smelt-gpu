@@ -1,4 +1,9 @@
 //! What all passes of one picture of Settings cost our thread and the GPU, beside iOS (`SMELT_UI_PICTURE=1`, off by default, cargo feature `timing`; `$PVRSP/hybrid/picture/BAR.txt`). A tool, no way of drawing.
+//! `=2`: a large picture, of 18 passes and more.
+//!
+//! **Where a picture ends.** iOS draws into two screens in turn, and the display's pass comes whenever the display is ready: between two of those lie two pictures at times, or parts of them (`picture1c` and
+//! `picture1d` timed two for one). So a picture goes from the first pass into one screen to the first into another: whatever iOS draws before it begins a screen is counted at the end of the one before, and the sum
+//! of a picture that comes again and again is right. The display's own pass is its last. In run1 511 of 512 command buffers of Settings draw into one screen, none into two.
 //!
 //! Each pass is first drawn once or twice by copies, as ever, until the passes of one real picture are there, each equal to Vulkan's. Then all of them go behind each other, each waiting on the GPU for those
 //! that iOS's order makes it wait for, **into memory of our own alone, and nobody waits for them: no turn is taken, Vulkan is never held.** What the GPU needs is timed while iOS shows a still picture and
@@ -11,10 +16,11 @@ use crate::uisession::{Beside, Job, Texels};
 use smelt_cmd::desc::{Desc, Target};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// A picture has at least so many passes and at most so many, and came so often in the same order before it is taken.
-const LEAST: usize = 18;
+/// A picture has at least so many passes (with `=2` the second) and at most so many, came so often in the same order before it is taken, and no other came more often among at least so many.
+const LEAST: (usize, usize) = (4, 18);
 const MOST: usize = 32;
 const OFTEN: u32 = 3;
+const AMONG: u32 = if cfg!(test) { 3 } else { 300 };
 /// So long two of each pass are looked for, and one of each.
 const TWO: Duration = Duration::from_secs(45);
 const ONE: Duration = Duration::from_secs(120);
@@ -82,6 +88,14 @@ enum Phase {
 struct Run {
     phase: Phase,
     going: Vec<Seen>,
+    /// The screen it draws, and whether it was seen from its beginning.
+    screen: Option<u64>,
+    whole: bool,
+    /// The display's passes that came meanwhile.
+    shown: Vec<Result<Seen, String>>,
+    /// Textures as large as a screen that a pass into a screen reads: they are none.
+    layers: std::collections::BTreeSet<u64>,
+    least: usize,
     /// A pass of the picture that goes by is not ours.
     foreign: Option<String>,
     tally: HashMap<Vec<Kind>, u32>,
@@ -93,7 +107,7 @@ struct Run {
 }
 
 impl Default for Run {
-    fn default() -> Run { Run { phase: Phase::Look, going: vec![], foreign: None, tally: HashMap::new(), steps: vec![], have: vec![], pictures: (0, 0) } }
+    fn default() -> Run { Run { phase: Phase::Look, going: vec![], screen: None, whole: false, shown: vec![], layers: Default::default(), least: if large() { LEAST.1 } else { LEAST.0 }, foreign: None, tally: HashMap::new(), steps: vec![], have: vec![], pictures: (0, 0) } }
 }
 
 fn run() -> MutexGuard<'static, Run> {
@@ -106,10 +120,11 @@ static PASSES: AtomicU64 = AtomicU64::new(0);
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 fn quiet() -> Duration { LAST.lock().unwrap_or_else(|p| p.into_inner()).map_or(Duration::MAX, |at| at.elapsed()) }
 
+fn large() -> bool { std::env::var("SMELT_UI_PICTURE").is_ok_and(|v| v == "2") }
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("SMELT_UI_PICTURE").is_ok_and(|v| v == "1") { return false }
+        if !std::env::var("SMELT_UI_PICTURE").is_ok_and(|v| v == "1" || v == "2") { return false }
         let good = uisession::slim() && uisession::on() && std::env::var("SMELT_UI_KEEP").is_ok_and(|v| v == "1") && std::env::var("SMELT_UI_TURN").is_err();
         say!("picture: {}", if good { "on: no turn is taken, Vulkan is never held" } else { "off: SMELT_UI_PICTURE needs SMELT_UI_SESSION=1, SMELT_UI_SLIM=1 and SMELT_UI_KEEP=1, and no SMELT_UI_TURN" });
         good
@@ -128,26 +143,58 @@ fn shows(rec: &PassRecord) -> bool {
     rec.colors.iter().find(|c| c.index == 0).and_then(|c| rec.textures.get(&c.texture)).is_some_and(|t| (t.pixel_format, t.width, t.height) == (SHOWN, TARGET.0 as u64, TARGET.1 as u64))
 }
 
+/// How large iOS's screens are; the tests' recorded passes are not.
+const SCREEN: (u64, u64) = if cfg!(test) { (64, 48) } else { (TARGET.0 as u64, TARGET.1 as u64) };
+/// The texture the pass draws into, if it is as large as a screen and not the display's: asked of the record, for a pass that is not ours to draw begins a picture, too.
+fn screen(rec: &PassRecord) -> Option<u64> {
+    let c = rec.colors.iter().find(|c| c.index == 0)?;
+    let t = rec.textures.get(&c.texture)?;
+    (!shows(rec) && (t.pixel_format, t.width, t.height) == (BGRA8, SCREEN.0, SCREEN.1)).then_some(c.texture)
+}
+
 impl Run {
-    /// A pass went by. Whether it is wanted.
-    fn pass(&mut self, one: Result<Seen, String>, last: bool, now: Instant) -> bool {
+    /// Another screen is begun: the picture that ends here, if it is one to count, with the display's pass behind it.
+    fn ends(&mut self) -> Option<Vec<Seen>> {
+        let (mut going, foreign, mut shown, whole) = (std::mem::take(&mut self.going), self.foreign.take(), std::mem::take(&mut self.shown), std::mem::replace(&mut self.whole, true));
+        if !whole { return None }
+        self.pictures.0 += 1;
+        // None or two came meanwhile: the display is not in step, and the next picture will do.
+        if shown.len() != 1 { return None }
+        let foreign = match shown.remove(0) { Ok(s) => { going.push(s); foreign } Err(why) => foreign.or(Some(why)) };
+        if let Some(why) = foreign {
+            self.pictures.1 += 1;
+            if self.pictures.1.is_power_of_two() { say!("picture: {} passes of ours and one that is not: {why} ({} such of {})", going.len(), self.pictures.1, self.pictures.0) }
+            return None;
+        }
+        (self.least..=MOST).contains(&going.len()).then_some(going)
+    }
+
+    /// A pass went by, into `screen` if that is one. Whether it is wanted.
+    fn pass(&mut self, one: Result<Seen, String>, screen: Option<u64>, last: bool, now: Instant) -> bool {
         match &self.phase {
             Phase::Look => {
-                match one { Ok(s) => self.going.push(s), Err(why) => { self.foreign.get_or_insert(why); } }
-                if !last { return false }
-                let (going, foreign) = (std::mem::take(&mut self.going), self.foreign.take());
-                self.pictures.0 += 1;
-                if !(LEAST..=MOST).contains(&going.len()) { return false }
-                if let Some(why) = foreign {
-                    self.pictures.1 += 1;
-                    if self.pictures.1.is_power_of_two() { say!("picture: {} passes of ours and one that is not: {why} ({} such of {})", going.len(), self.pictures.1, self.pictures.0) }
-                    return false;
+                if last { self.shown.push(one); return false }
+                let mut ended = None;
+                if let Some(new) = screen.filter(|x| !self.layers.contains(x)) {
+                    if let Some(old) = self.screen.replace(new).filter(|old| *old != new) {
+                        if one.as_ref().is_ok_and(|s| s.reads.contains(&old)) {
+                            // That was no screen, and what was cut at it no picture.
+                            self.layers.insert(old);
+                            self.tally.clear();
+                            (self.going, self.shown, self.foreign, self.whole) = (vec![], vec![], None, false);
+                        } else { ended = self.ends() }
+                    }
                 }
+                match one { Ok(s) => self.going.push(s), Err(why) => { self.foreign.get_or_insert(why); } }
+                // No second screen comes: nothing says where a picture ends.
+                if self.going.len() > 8 * MOST { (self.going, self.shown, self.foreign, self.whole) = (vec![], vec![], None, false) }
+                let Some(going) = ended else { return false };
                 let n = self.tally.entry(going.iter().map(|s| s.step.kind.clone()).collect()).or_default();
                 *n += 1;
-                if *n >= OFTEN {
+                let n = *n;
+                if n >= OFTEN && self.pictures.0 >= AMONG && self.tally.values().all(|m| *m <= n) {
                     (self.steps, self.have, self.phase) = (order(&going), vec![0; going.len()], Phase::Gather(now));
-                    say!("picture: taken: {} passes, {} draws, seen {OFTEN} times among {} pictures", self.steps.len(), self.steps.iter().map(|s| s.draws).sum::<usize>(), self.pictures.0);
+                    say!("picture: taken: {} passes, {} draws, seen {n} times among {} pictures, each from one screen to the next", self.steps.len(), self.steps.iter().map(|s| s.draws).sum::<usize>(), self.pictures.0);
                     for (k, s) in self.steps.iter().enumerate() { say!("picture: pass {k}: {}x{} format {} {} draws, after {:?}: {}", s.size.0, s.size.1, s.kind.format, s.draws, s.after, s.kind.shape) }
                 }
                 false
@@ -181,7 +228,7 @@ pub(super) fn offered(ui: &super::Ui, s: &mut State, seq: u64, rec: &PassRecord,
     PASSES.fetch_add(1, Relaxed);
     *LAST.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
     let one = plan.as_ref().map_err(|e| format!("{}: {}", e.0, e.1)).and_then(|p| seen(rec, p).ok_or_else(|| "colour 0 is not recorded".into()));
-    let (look, ours) = { let mut r = run(); (r.phase == Phase::Look, r.pass(one, shows(rec), Instant::now())) };
+    let (look, ours) = { let mut r = run(); (r.phase == Phase::Look, r.pass(one, screen(rec), shows(rec), Instant::now())) };
     // Until the picture is found, and until a clearing pass came out equal, without which none that loads is drawn, all goes on as in any run.
     if look || s.equal_clears == [0; 2] { return None }
     Some(match plan { Ok(p) if ours => ui.turn(s, seq, p, rec.before.is_some()), _ => false })
@@ -543,21 +590,60 @@ mod tests {
     fn step(shape: &str, size: (u32, u32), draws: usize) -> Step { Step { kind: Kind { shape: shape.into(), format: 80 }, size, draws, after: vec![] } }
     fn went(shape: &str, size: (u32, u32), draws: usize, target: (u64, u32), reads: &[u64]) -> Result<Seen, String> { Ok(Seen { step: step(shape, size, draws), reads: reads.to_vec(), target }) }
 
-    /// A picture is taken when the same order of kinds came three times, whatever its sizes and lists do meanwhile; one with a pass that is not ours, a short one and one in another order are not it.
+    /// A picture goes from one screen to the next, wherever the display's pass comes, and is taken when it came three times and no other more often. One with a pass that is not ours, one that is too long, one
+    /// without the display's pass or with two, and what was under way at the start are not it; and two pictures between two of the display's passes are two.
     #[test]
     fn a_picture_is_taken_when_it_came_again() {
-        let (mut r, now) = (Run::default(), Instant::now());
-        let mut show = |r: &mut Run, n: u32, first: &str, foreign: bool| {
+        let (now, mut turn) = (Instant::now(), 0u64);
+        // `n` passes into the other screen, the first named `first`; the display's comes before pass `at` of them.
+        let mut show = |r: &mut Run, n: usize, first: &str, at: &[usize], foreign: bool| {
+            turn += 1;
+            let to = 1000 + turn % 2;
             for k in 0..n {
-                let one = if foreign && k == 3 { Err("ui-depth: no".into()) } else { went(if k == 0 { first } else { "b" }, (780, 100 + k), k as usize, (k as u64, 0), &[]) };
-                assert!(!r.pass(one, k + 1 == n, now));
+                for _ in at.iter().filter(|a| **a == k) {
+                    // Wanted only once the picture is taken, and that is at its successor's first pass.
+                    let wanted = r.pass(went("display", (780, 1740), 1, (7, 0), &[]), None, true, now);
+                    assert_eq!(wanted, r.phase != Phase::Look);
+                }
+                // The first draws the screen, so does the last.
+                let on = k == 0 || k + 1 == n;
+                let one = if foreign && k == 0 { Err("ui-depth: no".into()) } else { went(if k == 0 { first } else { "b" }, (780, 100), k, (if on { to } else { k as u64 }, 0), &[]) };
+                r.pass(one, on.then_some(to), false, now);
             }
             r.phase == Phase::Look
         };
-        assert!(show(&mut r, 20, "a", false) && show(&mut r, 20, "x", false) && show(&mut r, 20, "a", true) && show(&mut r, 5, "a", false) && show(&mut r, 20, "a", false));
-        assert_eq!((r.pictures, r.steps.len()), ((5, 1), 0));
-        assert!(!show(&mut r, 20, "a", false));
-        assert_eq!((r.steps.len(), &r.have, r.steps[0].kind.shape.as_str()), (20, &vec![0; 20], "a"));
+        let mut r = Run::default();
+        assert!(show(&mut r, 9, "a", &[2], false));
+        for (n, first, at, foreign) in [(9, "a", &[3][..], false), (9, "x", &[1], false), (9, "a", &[3], true), (40, "a", &[1], false), (9, "a", &[], false), (9, "a", &[2, 5], false), (9, "a", &[8], false)] { assert!(show(&mut r, n, first, at, foreign), "{n} {first}") }
+        // The last one has not ended yet.
+        assert_eq!((r.pictures, r.steps.len(), r.tally.values().sum::<u32>()), ((6, 1), 0, 2));
+        assert!(show(&mut r, 9, "a", &[1], false), "its first pass ends the second");
+        assert!(!show(&mut r, 9, "a", &[4], false));
+        let kinds: Vec<&str> = r.steps.iter().map(|s| s.kind.shape.as_str()).collect();
+        assert_eq!((kinds[0], kinds[8], kinds[9], kinds.len(), r.have.len()), ("a", "b", "display", 10, 10));
+        // Large ones alone.
+        let mut r = Run { least: LEAST.1, ..Run::default() };
+        for _ in 0..8 { assert!(show(&mut r, 9, "a", &[1], false)) }
+        for _ in 0..3 { assert!(show(&mut r, 20, "c", &[1], false)) }
+        assert!(!show(&mut r, 20, "c", &[1], false) && r.steps.len() == 21);
+        // One that comes as often as it must, but another comes more often.
+        let mut r = Run::default();
+        r.tally.insert(vec![], 9);
+        for _ in 0..8 { assert!(show(&mut r, 9, "a", &[1], false)) }
+    }
+
+    /// A picture as large as a screen that a pass into a screen reads is a layer: what was cut at it is forgotten, and from then on it ends nothing.
+    #[test]
+    fn a_layer_is_no_screen() {
+        let (mut r, now) = (Run::default(), Instant::now());
+        for turn in 0..9u64 {
+            let to = 1000 + turn % 2;
+            let p = |k: usize, t: u64, reads: &[u64]| went("p", (780, 1740), k, (t, 0), reads);
+            for (one, on) in [(p(0, to, &[]), Some(to)), (p(1, 50, &[]), Some(50)), (p(2, to, &[50]), Some(to)), (p(3, 9, &[]), None), (p(4, to, &[9]), Some(to))] { r.pass(one, on, false, now); }
+            r.pass(went("display", (780, 1740), 1, (7, 0), &[]), None, true, now);
+            if r.phase != Phase::Look { break }
+        }
+        assert_eq!((r.layers.iter().copied().collect::<Vec<_>>(), r.steps.len()), (vec![50], 6));
     }
 
     /// Whom a pass waits for: who drew what it reads, or where it draws, or read what it draws over. Another level of the same texture is another target, and a reader of the texture may read any level.
@@ -574,7 +660,7 @@ mod tests {
         let now = Instant::now();
         let s = |sec: u64| now + Duration::from_secs(sec);
         let mut r = Run { phase: Phase::Gather(now), steps: vec![step("a", (390, 102), 135), step("b", (68, 72), 1)], have: vec![0, 0], ..Run::default() };
-        let mut near = |r: &mut Run, shape: &str, size, draws, at| r.pass(went(shape, size, draws, (1, 0), &[]), false, at);
+        let mut near = |r: &mut Run, shape: &str, size, draws, at| r.pass(went(shape, size, draws, (1, 0), &[]), None, false, at);
         assert!(near(&mut r, "a", (390, 98), 150, s(1)) && near(&mut r, "b", (68, 72), 3, s(1)));
         assert!(!near(&mut r, "a", (390, 50), 135, s(1)) && !near(&mut r, "a", (390, 102), 200, s(1)) && !near(&mut r, "c", (390, 102), 135, s(1)) && !near(&mut r, "b", (68, 72), 4, s(1)));
         for k in [0, 0] { assert_eq!(r.place(&step("a", (390, 102), 135)), Some(k)) }
@@ -769,6 +855,8 @@ mod tests {
         ui.state().equal_clears = [1, 0];
         // Eighteen passes: the last shows. Each draws a texture of its own.
         let size = |n: u64| if n == 17 { (780, 1740) } else { (64 + 8 * n, 48) };
+        // The first draws a screen, this one or the other in turn.
+        let mut round = 0;
         let recs: Vec<PassRecord> = (0..18).map(|n| {
             let (w, h) = size(n);
             let mut r = record(&p, w, h, vec![crate::iosgpu::UNWRITTEN; (4 * w * h) as usize]);
@@ -781,7 +869,11 @@ mod tests {
         let (mut seq, mut copied) = (0, 0);
         while ui.state().over.is_none() {
             assert!(Instant::now() < until, "{:?}", ui.state().counts);
+            round += 1;
             for r in &recs {
+                let mut r = r.clone();
+                if round % 2 == 0 && let Some(t) = r.textures.remove(&100) { r.textures.insert(300, t); r.colors[0].texture = 300 }
+                let r = &r;
                 seq += 1;
                 if !ui.after(seq, r) { continue }
                 copied += 1;
