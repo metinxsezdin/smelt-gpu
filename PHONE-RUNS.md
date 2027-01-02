@@ -893,3 +893,19 @@ rimpic2 başlamadı: kullanıcı telefonu eline aldı, gönderilmedi.
 - **Sonradan, kilitli ölçütün dışında hesap:** temizlik sayılmadan kopyasız/kopyalı 0,48, adım başına 0,40 ms az (6 şekil). Temizliğin kendi süresi bilinmiyor; iş parçacığının toplam süresi 0,1–0,2 ms az, 50 ms'lik sınama yükünün içinde, yani zayıf kanıt. GPU süresi aynı (1,01). Kazanç **gösterilmiş sayılmaz**; düzeltilmiş ölçerle bir koşu ister.
 - **Kullanım sınırı:** `rings-not-final` 272, `buffer-no-room-behind` 82: iOS'un verisi o anda kesinleşmediği için birçok dönüş yerinde okuyamadı.
 - `EARLY`: bir şey söylemiyor; yalnızca 4 iş önden yapılabildi (`early-pictures` 663).
+
+**`picture5`, 2027-01-01 23:12–23:15 ("tel açık", önce sorulan iki koşu için; kitaplık `fbc5e8de3993` = `8907c11`, `run-picture5-timing`; USB, pil %71, 28,4 → 31,6 °C; ekranı Vulkan çizdi, iOS'un resmine bir şey yazılmadı).** Telefon yeniden başlamadı, `ios=0`, DIFFERENT / takılma / "OVER" 0, son turların resimleri EQUAL.
+- **Kopyasız okumayla kilitli karar: `120 HOLDS FOR OUR PART`; ilk kez.** Normal kare: 6 adım, 99 çizim (400 karenin 33'ü). Aynı koşuda, sırayla:
+
+| | kopyalı | yerinde |
+|---|---|---|
+| GPU, 396 MHz, tek sıra / bugünkü 1,78 sıra | 5,67 / 6,21 ms | 6,01 / 6,51 ms |
+| iş parçacığımız, durağan | 9,16 ms | 5,04 ms |
+| iş parçacığımız, hareketli | 8,28 ms | 5,51 ms |
+| sıra başına 0,55 tahminiyle, en kötüsü | 10,14 ms: OPEN | 6,48 ms: HOLDS |
+
+- Birbirine karşı, durağan, bütün yollar: 8,69 → 4,62 ms, 0,53: `GAINS`. Altı işin altısı yerinde (2.176 KB) ve saklanmış.
+- **Gösterilmeyen:** iOS'un kendi belleği değil, onunkine benzer dizilmiş bizim belleğimiz okundu; `cpu2`de canlı dönüşlerin yalnızca yarısı kadarı yerinde okuyabildi, kalanı kopya yolunda kalır. GPU yerinde okurken 0,3 ms (%6) fazla çıktı; beklenti en çok %3'tü. Kopyalı yol beklenenden (6,5–8) yavaştı. Vulkan'sız, gerçekten ekrana çizerken ölçülmedi.
+
+**`picture6`, 2027-01-01 23:15–23:23 (aynı söz, aynı kitaplık; ağır kare; 31,6 → 38,5 °C, pil %73): BİR ŞEY SÖYLEMEDİ.** Kare seçilmeden `SMELT_UI_MAX=1500`e ulaşıldı. Telefon yeniden başlamadı, `ios=0`, hata 0.
+- Kendi koyduğum "en az 100 ağır kare" şartı fazlaydı: 4.751 karede 64 tane (**%1,3**) ağır kare geçti. Yani ağır kare bu kullanımda seyrek; 120'yi tutup tutmadığı hâlâ bilinmiyor.
