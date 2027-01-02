@@ -23,6 +23,8 @@ pub struct Kept {
     zero_pages: Vec<u64>,
     /// What the last patch wrote.
     wrote: Vec<(usize, usize)>,
+    /// Where the last patch changed the job's memory: addresses and words.
+    changed: Vec<(u64, u32)>,
 }
 
 fn other(what: &str) -> String { format!("another layout: {what}") }
@@ -45,7 +47,7 @@ impl Kept {
         let places = job.built.blocks.iter().map(|b| place(b.va, b.words.len())).collect::<Option<Vec<_>>>().ok_or_else(|| other("a block in two buffers"))?;
         let images = place(IMAGES + 0x20 * IMAGE_FIRST as u64, 8 * ui.textures.len()).ok_or_else(|| other("the images"))?;
         let Drawn { elements, zero_pages, .. } = drawn(ui, outside, &job.buffers, None, &which)?;
-        Ok(Kept { ui: ui.clone(), outside: outside.places(), stamp: pipes.programs.stamp, which, places, images, elements, zero_pages, wrote: Vec::new(), job })
+        Ok(Kept { ui: ui.clone(), outside: outside.places(), stamp: pipes.programs.stamp, which, places, images, elements, zero_pages, wrote: Vec::new(), changed: Vec::new(), job })
     }
 
     /// Makes it the job of `ui`. After an error it is of no more use. `data`: also what the pass's buffers hold; without it they are as they were, and only their addresses count.
@@ -55,6 +57,7 @@ impl Kept {
     }
 
     fn patched(&mut self, pipes: &Pipes, ui: &Ui, outside: &Outside, data: bool) -> Result<(), String> {
+        self.changed.clear();
         let was = &self.ui;
         if self.stamp != pipes.programs.stamp { return Err(other("the programs")) }
         // The pass's own size is in no word of a job but by the target it takes.
@@ -102,16 +105,26 @@ impl Kept {
         for &(b, at) in &self.wrote {
             let (i, from) = self.places[b];
             let Some((w, _)) = self.job.built.blocks[b].words[at] else { return Err(other("a word that is none")) };
-            self.job.snap.bufs[i].words[from + at] = w;
+            let buf = &mut self.job.snap.bufs[i];
+            buf.words[from + at] = w;
+            self.changed.push((buf.va + 4 * (from + at) as u64, 1));
         }
         let (i, at) = self.images;
-        self.job.snap.bufs[i].words[at..at + images.len()].copy_from_slice(&images);
+        let buf = &mut self.job.snap.bufs[i];
+        for (k, (old, new)) in buf.words[at..at + images.len()].chunks_mut(8).zip(images.chunks(8)).enumerate() {
+            if old != new { old.copy_from_slice(new); self.changed.push((buf.va + 4 * (at + 8 * k) as u64, new.len() as u32)) }
+        }
         // At the same elements as when it was made, for each texture is of the kind it was: their page is there, and the program's word names it.
-        for (i, e) in &seconds { put(&mut self.job.snap, PLANES + 0x20 * (i + IMAGE_FIRST) as u64, e, "second plane's entry")? }
+        for (i, e) in &seconds {
+            let va = PLANES + 0x20 * (i + IMAGE_FIRST) as u64;
+            put(&mut self.job.snap, va, e, "second plane's entry")?;
+            self.changed.push((va, e.len() as u32));
+        }
         for (a, (new, old)) in elements.iter().zip(&self.elements).enumerate() {
             for (&e, w) in new.iter().filter(|(e, w)| old.get(e) != Some(w)) {
                 if *w == [0; 4] { return Err(other("an empty sampler entry")) }
-                put(&mut self.job.snap, SAMPLER_ARRAYS[a] + 0x10 * e as u64, w, "sampler entry")?
+                put(&mut self.job.snap, SAMPLER_ARRAYS[a] + 0x10 * e as u64, w, "sampler entry")?;
+                self.changed.push((SAMPLER_ARRAYS[a] + 0x10 * e as u64, 4));
             }
         }
         if was.clear != ui.clear {
@@ -120,11 +133,13 @@ impl Kept {
             let (_, w) = self.job.fixed.iter_mut().find(|f| f.0 == va && f.1.len() == 4 && !ui.load && !ui.undefined && ui.format != RGBA8).ok_or_else(|| other("another clear colour, and no place for it"))?;
             for (i, x) in ui.clear.iter().take(if ui.format == RGBA16F { 2 } else { 1 }).enumerate() { w[*CLEAR_AT.get(self.job.colour0 as usize + i).ok_or_else(|| other("a clear at another tile word"))?] = *x }
             put(&mut self.job.snap, va, &*w, "clear values")?;
+            self.changed.push((va, w.len() as u32));
         }
         if data && !moves {
             let began = std::time::Instant::now();
             for (i, (b, &va)) in ui.buffers.iter().zip(&self.job.buffers).enumerate() {
-                if given(i, outside) { fill(&mut self.job.snap, va, b)? }
+                // The very bytes that lie there.
+                if given(i, outside) && !Arc::ptr_eq(b, &was.buffers[i]) { fill(&mut self.job.snap, va, b, &mut self.changed)? }
             }
             for (i, t) in ui.textures.iter().enumerate() {
                 if !through(i, outside) { continue }
@@ -132,10 +147,10 @@ impl Kept {
                 if t.format == TWO_PLANES {
                     // As `laid_planes` lays them, without that copy: what lies between the two is zero and stays.
                     let (first, second) = t.bytes.split_at(t.width as usize * t.height as usize);
-                    fill(&mut self.job.snap, va, first)?;
-                    fill(&mut self.job.snap, va + second_plane(t), second)?;
+                    fill(&mut self.job.snap, va, first, &mut self.changed)?;
+                    fill(&mut self.job.snap, va + second_plane(t), second, &mut self.changed)?;
                 } else {
-                    fill(&mut self.job.snap, va, &texels(t)?)?
+                    fill(&mut self.job.snap, va, &texels(t)?, &mut self.changed)?
                 }
             }
             uipool::data(began);
@@ -146,7 +161,8 @@ impl Kept {
         // The pipelines are the same: what is large of them is not copied.
         (self.ui.width, self.ui.height, self.ui.clear) = (ui.width, ui.height, ui.clear);
         self.ui.draws.clone_from(&ui.draws);
-        self.ui.buffers.clone_from(&ui.buffers);
+        // Those whose bytes lie in the job: by them the next patch knows what need not be looked at.
+        if data { self.ui.buffers.clone_from(&ui.buffers) }
         self.ui.textures.clone_from(&ui.textures);
         self.ui.samplers.clone_from(&ui.samplers);
         self.outside = outside.places();
@@ -195,6 +211,7 @@ impl Kept {
         let (from, to) = (bufs.partition_point(|b| b.va < DATA_VA), bufs.partition_point(|b| b.va < DATA_END));
         let (old, new) = (to - from, mem.bufs.len());
         let spans: Vec<_> = mem.bufs.iter().map(|b| (b.va, 4 * b.words.len() as u64)).collect();
+        self.changed.extend(mem.bufs.iter().map(|b| (b.va, b.words.len() as u32)));
         bufs.splice(from..to, mem.bufs).for_each(drop);
         // The buffers behind them have other numbers now.
         for i in self.places.iter_mut().chain([&mut self.images]).map(|p| &mut p.0).filter(|i| **i >= to) { *i = *i - old + new }
@@ -206,6 +223,9 @@ impl Kept {
         Ok(())
     }
 
+    /// Where the last patch changed the job's memory, each word at least once.
+    pub fn changed(&mut self) -> Vec<(u64, u32)> { std::mem::take(&mut self.changed) }
+
     /// How many words the last patch changed of the stream, the constants and the PDS data.
     pub fn wrote(&self) -> usize { self.wrote.len() }
 }
@@ -216,26 +236,44 @@ fn room(t: &Texture) -> (usize, u32, Option<(u32, u32, u32)>) {
     (t.bytes.len(), t.levels, (t.levels > 1).then_some((t.width, t.height, t.format)))
 }
 
-/// `bytes` at `va`, as [`Memory::put`] laid them: over as many buffers as they need, and a word that they do not fill ends with zeros.
-fn fill(s: &mut Snapshot, va: u64, bytes: &[u8]) -> Result<(), String> {
+/// Words compared at once: as many as a slot writes at once.
+const PIECE: usize = 64;
+
+/// One more range of a buffer whose ranges begin at `from` in the list, or its last one longer: a range over two buffers would be found in neither.
+fn tell(changed: &mut Vec<(u64, u32)>, from: usize, va: u64, n: usize) {
+    if n == 0 { return }
+    match changed[from..].last_mut() {
+        Some(l) if l.0 + 4 * l.1 as u64 == va => l.1 += n as u32,
+        _ => changed.push((va, n as u32)),
+    }
+}
+
+/// `bytes` at `va`, as [`Memory::put`] laid them: over as many buffers as they need, and a word that they do not fill ends with zeros. Only what differs is written, and
+/// told to `changed`, in pieces of [`PIECE`] words: most of a pass's bytes are those of the pass before, and a slot then need not look at them again.
+fn fill(s: &mut Snapshot, va: u64, bytes: &[u8], changed: &mut Vec<(u64, u32)>) -> Result<(), String> {
     let mut done = 0;
     while done < bytes.len() {
-        let at = va + done as u64;
+        let (at, from) = (va + done as u64, changed.len());
         let b = s.bufs.partition_point(|b| b.va <= at).checked_sub(1).map(|i| &mut s.bufs[i]).ok_or_else(|| other("a buffer's place"))?;
         let words = b.words.get_mut(((at - b.va) / 4) as usize..).filter(|w| !w.is_empty()).ok_or_else(|| other("a buffer's place"))?;
         let n = (4 * words.len()).min(bytes.len() - done);
         let (whole, rest) = bytes[done..done + n].as_chunks::<4>();
         if cfg!(target_endian = "little") {
             // A full-screen picture of a pass by copies is 5.4 MB, and one word after the other took twice as long as the making of the whole job (cpu1).
-            // SAFETY: as many words lie there, any four bytes are one in the machine's own order, and the two do not meet: one is borrowed for writing.
-            unsafe { std::ptr::copy_nonoverlapping(whole.as_ptr().cast::<u8>(), words.as_mut_ptr().cast::<u8>(), 4 * whole.len()) }
+            // SAFETY: as many words lie there, and any four bytes are one in the machine's own order.
+            let there = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 4 * whole.len()) };
+            for (k, (old, new)) in there.chunks_mut(4 * PIECE).zip(whole.as_flattened().chunks(4 * PIECE)).enumerate() {
+                if old != new { old.copy_from_slice(new); tell(changed, from, at + (4 * PIECE * k) as u64, new.len() / 4) }
+            }
         } else {
             words.iter_mut().zip(whole).for_each(|(w, c)| *w = u32::from_le_bytes(*c));
+            tell(changed, from, at, whole.len());
         }
         if !rest.is_empty() {
             let mut w = [0; 4];
             w[..rest.len()].copy_from_slice(rest);
             words[whole.len()] = u32::from_le_bytes(w);
+            tell(changed, from, at + 4 * whole.len() as u64, 1);
         }
         done += n;
     }
@@ -331,6 +369,31 @@ pub(crate) mod tests {
             }
         }
         n
+    }
+
+    /// What is filled is what the bytes say, over two buffers and with a word not full at the end; and every word that changed is told, in ranges that each lie in one buffer.
+    #[test]
+    fn what_a_fill_changes_is_told() {
+        let (mut dice, va) = (Dice(99), DATA_VA + 0x3000);
+        let buf = |va, n| Buf { va, flags: FLAGS, words: vec![0u32; n] };
+        let mut s = Snapshot { parts: Default::default(), bufs: vec![buf(va, 0x400), buf(va + 0x1000, 0x400)] };
+        let mut bytes = vec![0u8; 0x1ffd];
+        for round in 0..200 {
+            let was = s.clone();
+            // All of it, then a few bytes, those around the seam among them; and nothing.
+            match round % 4 { 0 => bytes.iter_mut().for_each(|b| *b = dice.of(256) as u8), 1 => bytes[0xffc + dice.of(8) as usize] ^= 1 + dice.of(255) as u8, 2 => for _ in 0..3 { let i = dice.of(0x1ffd) as usize; bytes[i] ^= 0x55 }, _ => () }
+            let mut told = Vec::new();
+            fill(&mut s, va, &bytes, &mut told).unwrap();
+            let there: Vec<u8> = s.bufs.iter().flat_map(|b| b.words.iter().flat_map(|w| w.to_le_bytes())).collect();
+            assert!(there[..bytes.len()] == bytes[..] && there[bytes.len()..].iter().all(|b| *b == 0), "round {round}");
+            assert!(told.iter().all(|&(a, n)| s.find(a, n as usize).is_some()), "round {round}: {told:x?}");
+            for (x, y) in s.bufs.iter().zip(&was.bufs) { for (i, _) in x.words.iter().zip(&y.words).enumerate().filter(|(_, (a, b))| a != b) {
+                let at = x.va + 4 * i as u64;
+                assert!(told.iter().any(|&(a, n)| (a..a + 4 * n as u64).contains(&at)), "round {round}: {at:#x} is not told");
+            } }
+            // The last word is not full: it alone is told each time.
+            if round % 4 == 3 { assert_eq!(told.iter().map(|t| t.1).sum::<u32>(), 1) }
+        }
     }
 
     /// A patched job is the one built anew, in every word of its memory and in everything it says of itself, and passes the whole check; for the recorded passes that are each other's like, and for

@@ -1147,6 +1147,10 @@ impl Session {
     }
 }
 
+/// Jobs laid by what the last patches changed, on this thread.
+#[cfg(test)]
+thread_local!(pub(crate) static SINCE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
 impl Slot {
     /// `own`: with a target of its own. `contexts`: the fragment's and the geometry's data.
     #[allow(clippy::too_many_arguments)]
@@ -1211,14 +1215,16 @@ impl Slot {
         }
         // The same programs as the job before: only what either wrote itself can be another.
         if let Some(l) = self.like(now) {
-            let old = if now.is_some_and(|n| n.wrote == l.wrote) { &[][..] } else { &l.wrote[..] };
-            return old.iter().chain(&now.map(|n| &n.wrote[..]).unwrap_or_default()[..]).filter(|w| code(w.0)).all(|&(va, n)| {
+            let same = |&(va, n): &(u64, u32)| {
                 let Some((i, k)) = snap.find(va, n as usize) else { return false };
                 self.parts(va, 4 * n as u64).all(|(a, at, p, n)| {
                     let (old, new) = (&self.held[&a].words[at..at + n], &snap.bufs[i].words[k + ((p - va) / 4) as usize..][..n]);
                     old.iter().zip(new).all(|(&o, &n)| o == n || o == 0 && self.settings.append)
                 })
-            });
+            };
+            if let Some(mut spans) = self.since(now) { return spans.all(|w| !code(w.0) || same(w)) }
+            let old = if now.is_some_and(|n| n.wrote == l.wrote) { &[][..] } else { &l.wrote[..] };
+            return old.iter().chain(&now.map(|n| &n.wrote[..]).unwrap_or_default()[..]).filter(|w| code(w.0)).all(same);
         }
         snap.bufs.iter().filter(|b| code(b.va)).all(|b| self.parts(b.va, 4 * b.words.len() as u64).all(|(a, at, va, n)| {
             let (old, new) = (&self.held[&a].words[at..at + n], &b.words[((va - b.va) / 4) as usize..][..n]);
@@ -1229,6 +1235,11 @@ impl Slot {
     /// The job before, if this one differs from it only where they say.
     fn like(&self, now: Option<&crate::uipool::Changes>) -> Option<&crate::uipool::Changes> {
         self.last.as_ref().filter(|l| self.trust && now.is_some_and(|n| n.stamp == l.stamp && n.base == l.base))
+    }
+
+    /// Where the job differs from the one before, if that was the same kept job a few patches ago. Only of one it is [`like`](Self::like).
+    fn since<'a>(&self, now: Option<&'a crate::uipool::Changes>) -> Option<impl Iterator<Item = &'a (u64, u32)> + use<'a>> {
+        now?.since.as_ref()?.from(self.like(now)?.since.as_ref()?)
     }
 
     /// The first program the job has where this slot has another, or none, for the log.
@@ -1281,8 +1292,28 @@ impl Slot {
         self.hold(&snap.bufs, clear)?;
         part("write-hold");
         let (mut wrote, mut programs) = (0, 0);
-        if let Some(l) = self.like(now).map(|l| l.wrote.clone()) {
-            let now = now.map(|n| n.clone()).unwrap_or_default();
+        // The first ones, and every power of two, are looked at whole.
+        let whole = self.jobs < 8 || (self.jobs + 1).is_power_of_two();
+        let all = |s: &mut Slot| -> Result<(usize, usize), ExecError> {
+            let (w, p) = s.write(&snap.bufs, false)?;
+            if w > 0 {
+                eprintln!("smelt-hybrid: ui session: slot {}: {w} words of job {} were not where it said: all are compared from now on", s.number, s.jobs + 1);
+                s.trust = false;
+            }
+            Ok((w, p))
+        };
+        if let Some(spans) = self.since(now).filter(|_| !anew) {
+            #[cfg(test)]
+            SINCE.set(SINCE.get() + 1);
+            for &(va, n) in spans {
+                // What an older patch wrote may lie where the job has no buffer any more.
+                let Some((i, k)) = snap.find(va, n as usize) else { continue };
+                let (w, p) = self.put(va, &snap.bufs[i].words[k..k + n as usize], false)?;
+                (wrote, programs) = (wrote + w, programs + p);
+            }
+            if whole { let (w, p) = all(self)?; (wrote, programs) = (wrote + w, programs + p) }
+        } else if let Some(l) = self.like(now).map(|l| l.wrote.clone()) {
+            let now = now.cloned().unwrap_or_default();
             // The same kept job as before wrote the same places: once is enough.
             let old = if l == now.wrote { &[][..] } else { &l[..] };
             for &(va, n) in old.iter().chain(&now.wrote) {
@@ -1294,15 +1325,7 @@ impl Slot {
                 let (w, p) = self.put(b.va, &b.words, anew && GROWING.contains(&b.va))?;
                 (wrote, programs) = (wrote + w, programs + p);
             }
-            // The first ones, and every power of two, are looked at whole.
-            if self.jobs < 8 || (self.jobs + 1).is_power_of_two() {
-                let (w, p) = self.write(&snap.bufs, false)?;
-                if w > 0 {
-                    eprintln!("smelt-hybrid: ui session: slot {}: {w} words of job {} were not where it said: all are compared from now on", self.number, self.jobs + 1);
-                    self.trust = false;
-                }
-                (wrote, programs) = (wrote + w, programs + p);
-            }
+            if whole { let (w, p) = all(self)?; (wrote, programs) = (wrote + w, programs + p) }
         } else {
             (wrote, programs) = self.write(&snap.bufs, anew)?;
         }
@@ -3832,7 +3855,7 @@ pub(crate) mod tests {
         let (d, snap) = &jobs[0];
         const PLACE: u64 = 0x80_0002_0f00;
         let with = |x: u32| { let mut s = snap.clone(); let (i, k) = s.find(PLACE, 1).unwrap(); s.bufs[i].words[k] = x; s };
-        let says = |wrote: Vec<(u64, u32)>| Some(crate::uipool::Changes { wrote, stamp: 3, base: snap.bufs.iter().map(|b| b.va).filter(|va| !GROWING.contains(va)).collect() });
+        let says = |wrote: Vec<(u64, u32)>| Some(crate::uipool::Changes { wrote, stamp: 3, base: snap.bufs.iter().map(|b| b.va).filter(|va| !GROWING.contains(va)).collect(), since: None });
         let (w, open) = world();
         let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails: true, look: true, append: false, timelines: false, fences: false });
         for (n, (x, changes, trust)) in [(1, says(vec![(PLACE, 1)]), true), (2, says(vec![(PLACE, 1)]), true), (2, says(vec![]), true), (3, says(vec![]), false), (4, says(vec![(PLACE, 1)]), false)].into_iter().enumerate() {

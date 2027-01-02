@@ -3,7 +3,8 @@
 //!
 //! **Where it runs.** A kept job is the CPU's: it is written into whichever slot of the session is free, as any job is, and is never itself busy. The slot writes what differs from what it holds, and looks
 //! only where the job before and this one say that they wrote (`uipool::Changes`). So a kept job brings the list of its making along, and a patch writes nowhere that is not in it: the marked words lie in
-//! blocks the making wrote, and what the pass's buffers hold is compared whole in any case.
+//! blocks the making wrote, and what the pass's buffers hold is compared whole in any case. A slot that has this very job of a few patches ago is told less still: where those patches changed a word
+//! (`uipool::Since`), and nothing else is looked at.
 //!
 //! **What says that it is right.** What a patch checks is `Kept`'s rule: a word that is not marked is not written, the pass is made anew. Besides, the first [`PROOFS`] patches of every shape and those at
 //! every power of two are held against the job made anew of the same pass, which goes through the whole check: word for word, commands, Desc. One that differs ends the keeping for good in this process, and
@@ -135,6 +136,7 @@ impl Shelf {
         crate::uisession::say("patched-data-us", uipool::data_us());
         t.patches += 1;
         t.used = self.now;
+        if let Some(s) = &mut t.changes.since { s.patched(uipool::joined(t.kept.changed(), &t.kept.job.snap)) }
         if proof(t.patches) {
             let fresh = anew();
             let differs = match &fresh { Ok(f) => t.differs(f), Err(e) => Some(format!("made anew it is refused: {e}")) };
@@ -168,6 +170,8 @@ impl Shelf {
         };
         let Some(mut changes) = uipool::changes(&made.job.snap) else { *self.counts.get_mut().not.entry("nobody knows what it wrote".into()).or_default() += 1; return };
         changes.wrote = uipool::joined(changes.wrote, &made.job.snap);
+        static JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        changes.since = Some(uipool::Since { job: JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Default::default() });
         // On the side: the memory of the job made last stays the next one's.
         let j = &made.job;
         let copy = Job { snap: uipool::copied(|| uipool::copy(&j.snap)), pass: j.pass.clone(), built: j.built.clone(), ours: j.ours.clone(), fixed: j.fixed.clone(), colour0: j.colour0, buffers: j.buffers.clone(), textures: j.textures.clone() };
@@ -227,19 +231,38 @@ mod tests {
     use crate::uisession::tests::{at, kicker};
     use crate::uisession::{Beside, Settings, TestMaker};
 
+    /// All of `passes` on their way at once: each in a slot of its own, as a row's are.
+    fn all_at_once(k: &crate::iosgpu::ReplayKicker, maker: &mut TestMaker, base: &crate::iosgpu::IosBase, pipes: &Pipes, passes: &[&Ui]) {
+        let sent: Vec<u64> = passes.iter().map(|ui| {
+            let m = maker.make(base, k, pipes, ui, None, &outside(ui, 0x80_4000_0000)).unwrap();
+            let t = k.exec.ui_send(&crate::uisession::Job { desc: &m.desc, snap: &m.job.snap, fill: Some(0x5a), before: None, after: &[], anew: false, changes: uipool::changes(&m.job.snap), source: None, onto: None,
+                unordered: false, beside: Beside { ta: &m.ta, ..Beside::default() } }).unwrap();
+            maker.done(m.job.snap);
+            t
+        }).collect();
+        for t in sent { k.exec.ui_wait(t).unwrap(); k.exec.ui_release(t) }
+    }
+
     /// Passes in the order a screen has them, each again and again with other places, bytes, textures, counts, scissors and viewports, some of them out of kept jobs and some not, through the same two
     /// slots: at every kick the GPU's memory is that of the job made anew of the same pass, in every word, and a kept job passes the whole check. The slots go by what the jobs say that they wrote, to the end.
     #[test]
-    fn kept_jobs_go_through_the_slots_as_those_made_anew() {
+    fn kept_jobs_go_through_the_slots_as_those_made_anew() { through(2) }
+
+    /// The same with a slot for every pass: a job comes back to where it was, a few patches later, and only what those changed is looked at.
+    #[test]
+    fn kept_jobs_come_back_to_their_slots_as_those_made_anew() { through(8) }
+
+    fn through(slots: usize) {
         let Some((dir, base, mut pipes, passes)) = roomy() else { return println!("SKIP: no pm4 or grabs") };
         ON.set(true);
+        crate::uisession::SINCE.set(0);
         let (k, w) = kicker(&dir, &base);
         // One with a texture of two planes, as iOS's largest have, of as many draws as no other.
         let mut planes = passes.iter().map(|p| &p.1).filter(|u| u.format == crate::uipass::BGRA8 && crate::uipass::tests::sampled(u).is_some()).max_by_key(|u| u.draws.len()).unwrap().clone();
         let ti = crate::uipass::tests::sampled(&planes).unwrap();
         crate::uipass::tests::for_two_planes(&mut pipes, &mut planes, ti);
         planes.textures[ti] = crate::uipass::tests::two_planes(planes.textures[ti].word, 300, 211, 5);
-        k.exec.ui_with(Settings { slots: 2, tails: true, look: false, append: false, timelines: false, fences: false });
+        k.exec.ui_with(Settings { slots, tails: true, look: false, append: false, timelines: false, fences: false });
         let (mut maker, mut other) = (TestMaker::new(&base), TestMaker::new(&base));
         k.exec.ui_rest(maker.rest.clone());
         // Six passes of another number of draws each; the last comes twice alone.
@@ -247,6 +270,7 @@ mod tests {
         for ui in passes.iter().map(|p| &p.1).filter(|u| (u.load, u.format) == (planes.load, planes.format)) { if few.iter().all(|u| u.draws.len() != ui.draws.len() && (u.load, u.format) == (ui.load, ui.format)) && ui.format == crate::uipass::BGRA8 { few.push(ui) } }
         few.truncate(6);
         assert!(few.len() > 2);
+        if slots > 2 { all_at_once(&k, &mut maker, &base, &pipes, &few) }
         let (mut dice, mut n) = (Dice(0x1234_5678_9abc_def1), 0);
         for round in 0..40u64 {
             for (i, ui) in few.iter().enumerate() {
@@ -263,6 +287,8 @@ mod tests {
                 let taken: Vec<_> = crate::pvrexec::reserved(&m.desc).into_iter().chain(maker.rest.iter().map(|b| (b.va, 4 * b.words.len() as u64))).collect();
                 crate::uipass::check_beside(maker.base(), &m.job.snap, &f.job, &l, &pipes, &m.desc, &taken, &o).unwrap_or_else(|e| panic!("{what}: {e}"));
                 assert!(uipool::changes(&m.job.snap).is_some(), "{what}: nobody knows what it wrote");
+                // Patched, and not sent: the slot is one patch more behind.
+                if slots > 2 && dice.of(4) == 0 { maker.done(m.job.snap); continue }
                 k.exec.run_ui_beside(&m.desc, &m.job.snap, Some(0x5a), None, Beside { ta: &m.ta, ..Beside::default() }).unwrap();
                 {
                     let w = w.lock().unwrap();
@@ -279,10 +305,13 @@ mod tests {
             }
         }
         let c = maker.shelf.counts.borrow();
-        println!("KEEP {n} jobs through two slots; {}", maker.shelf.line());
+        println!("KEEP {n} jobs through {slots} slots; {}", maker.shelf.line());
         assert!(!maker.shelf.over && c.patched > 100 && c.patched > c.proved, "{}", maker.shelf.line());
         let (trusted, most) = k.exec.ui_trusted();
-        assert!(trusted && most > 40, "{most} jobs in a slot: a job was not where it said");
+        assert!(trusted && most > if slots > 2 { 16 } else { 40 }, "{most} jobs in a slot: a job was not where it said");
+        let short = crate::uisession::SINCE.take();
+        println!("KEEP {short} of them laid by what the last patches changed");
+        assert!(slots == 2 || short > 50, "{short}");
         ON.set(false);
         uipool::FAST.set(None);
     }
@@ -329,6 +358,62 @@ mod tests {
         }
         println!("KEEP where:{said}");
         ON.set(false);
+    }
+
+    /// `SMELT_BENCH`, seconds: kept jobs in turn through slots of their own, laid by what the last patches changed and by what they say they wrote.
+    #[cfg(feature = "timing")]
+    #[test]
+    fn kept_jobs_laid_over_and_over() {
+        let Some(secs) = std::env::var("SMELT_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) else { return };
+        let Some((dir, base, pipes, passes)) = roomy() else { return println!("SKIP: no pm4 or grabs") };
+        ON.set(true);
+        uipool::FAST.set(Some(true));
+        let (k, w) = kicker(&dir, &base);
+        k.exec.ui_with(Settings { slots: 4, tails: true, look: false, append: false, timelines: false, fences: false });
+        let (mut maker, mut dice) = (TestMaker::new(&base), Dice(7));
+        k.exec.ui_rest(maker.rest.clone());
+        // Two recorded passes that are each other's like, as iOS drew them; where there is none, `like`'s with everything in other places and other bytes, which is more than iOS changes.
+        let real = std::env::var("SMELT_BENCH_LIKE").is_err();
+        let mut two: Vec<[Ui; 2]> = vec![];
+        for (a, (_, ui)) in passes.iter().enumerate() {
+            if ui.draws.len() < 4 || two.len() == 4 || two.first().is_some_and(|t| (t[0].load, t[0].format) != (ui.load, ui.format)) || two.iter().any(|t| t[0].draws.len() == ui.draws.len()) { continue }
+            let o = outside(ui, 0x80_4000_0000);
+            let other = if real {
+                passes[a + 1..].iter().map(|p| &p.1).find(|u| u.draws.len() == ui.draws.len() && crate::uipass::build_beside(&base, &pipes, ui, None, &o).and_then(|j| Kept::new(j, &pipes, ui, &o)).and_then(|mut k| k.patch(&pipes, u, &outside(u, 0x80_4000_0000), true)).is_ok()).cloned()
+            } else { Some(like(ui, 124, &mut dice)) };
+            if let Some(u) = other { two.push([ui.clone(), u]) }
+        }
+        assert!(!two.is_empty());
+        for t in &two {
+            let (all, other) = t[0].buffers.iter().zip(&t[1].buffers).fold((0, 0), |(n, d), (a, b)| (n + a.len(), d + a.chunks(256).zip(b.chunks(256)).filter(|(a, b)| a != b).count() * 256));
+            println!("BENCH a pass of {} draws: {all} bytes of buffers, {other} in pieces that differ", t[0].draws.len());
+        }
+        let few: Vec<&Ui> = two.iter().map(|t| &t[0]).collect();
+        all_at_once(&k, &mut maker, &base, &pipes, &few);
+        let (until, mut laps, mut n) = (std::time::Instant::now() + std::time::Duration::from_secs(secs), BTreeMap::<(bool, &str), Vec<u64>>::new(), 0usize);
+        while std::time::Instant::now() < until {
+            n += 1;
+            for t in &two {
+                let ui = Ui { buffers: t[n % 2].buffers.iter().map(|b| std::sync::Arc::new(b.to_vec())).collect(), ..t[n % 2].clone() };
+                let o = outside(&ui, 0x80_4000_0000);
+                crate::uisession::begin();
+                let m = maker.make(&base, &k, &pipes, &ui, None, &o).unwrap();
+                // Sixteen rounds the one way and sixteen the other.
+                let short = n / 16 % 2 == 0;
+                let mut changes = uipool::changes(&m.job.snap);
+                if !short { changes.as_mut().unwrap().since = None }
+                let t = k.exec.ui_send(&crate::uisession::Job { desc: &m.desc, snap: &m.job.snap, fill: None, before: None, after: &[], anew: false, changes, source: None, onto: None, unordered: false, beside: Beside { ta: &m.ta, ..Beside::default() } }).unwrap();
+                maker.done(m.job.snap);
+                if n > 64 && n % 16 > 1 { for (name, ns) in crate::uisession::inside().0 { laps.entry((short, name)).or_default().push(ns) } }
+                k.exec.ui_wait(t).unwrap();
+                k.exec.ui_release(t);
+                w.lock().unwrap().kicks.clear();
+            }
+        }
+        println!("BENCH {} passes of {:?} draws", two.len(), few.iter().map(|u| u.draws.len()).collect::<Vec<_>>());
+        for ((short, name), mut v) in laps { v.sort(); println!("BENCH {} {name:14} median {:7.1} us, 90 % {:7.1}, {} times", if short { "short" } else { "as it was" }, v[v.len() / 2] as f64 / 1000.0, v[v.len() * 9 / 10] as f64 / 1000.0, v.len()) }
+        ON.set(false);
+        uipool::FAST.set(None);
     }
 
     /// A kept job in which a word is wrong that no patch writes: the first patch finds it, the job made anew is the one that is used, and nothing is kept any more.

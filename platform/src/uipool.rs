@@ -226,6 +226,35 @@ pub struct Changes {
     pub wrote: Vec<(u64, u32)>,
     pub stamp: u64,
     pub base: Vec<u64>,
+    /// Of a kept job also: what its last patches changed.
+    pub since: Option<Since>,
+}
+
+/// Which kept job it is, as its how manyeth patch left it, and where each of the last patches changed a word, the newest last. A slot that has this very job of some patches ago differs only there.
+#[derive(Clone, Debug, Default)]
+pub struct Since {
+    /// Of no other kept job in this process.
+    pub job: u64,
+    pub patch: u64,
+    pub spans: std::collections::VecDeque<std::sync::Arc<Vec<(u64, u32)>>>,
+}
+
+/// As many patches are remembered: a row ahead in as many slots as a job can be in, and some more.
+pub const PATCHES: usize = 8;
+
+impl Since {
+    /// Where the job differs from what it was at `old`, or None: another job, or too long ago.
+    pub fn from<'a>(&'a self, old: &Since) -> Option<impl Iterator<Item = &'a (u64, u32)> + use<'a>> {
+        let n = self.patch.checked_sub(old.patch).filter(|n| self.job == old.job && *n <= self.spans.len() as u64)?;
+        Some(self.spans.iter().skip(self.spans.len() - n as usize).flat_map(|s| s.iter()))
+    }
+
+    /// One more patch, which changed `spans`.
+    pub fn patched(&mut self, spans: Vec<(u64, u32)>) {
+        self.patch += 1;
+        if self.spans.len() == PATCHES { self.spans.pop_front(); }
+        self.spans.push_back(std::sync::Arc::new(spans));
+    }
 }
 
 /// Ranges closer than this, in bytes, are looked at as one: finding the next costs more than comparing the words between.
@@ -256,7 +285,7 @@ pub fn data_us() -> u64 { LAID_NS.take() / 1000 }
 /// Those of `s`. None: it is not the job made last by [`start`] on this thread, nor a kept one ([`lent`]).
 pub fn changes(s: &Snapshot) -> Option<Changes> {
     if let Some(c) = LENT.with_borrow(|l| if l.is_empty() { None } else { let at = lies(s); l.iter().find(|(x, _)| *x == at).map(|(_, c)| c.clone()) }) { return Some(c) }
-    WORK.with_borrow(|w| (w.job == first(s) && w.job != 0 && !w.off).then(|| Changes { wrote: w.log.clone(), stamp: w.stamp, base: w.base.clone() }))
+    WORK.with_borrow(|w| (w.job == first(s) && w.job != 0 && !w.off).then(|| Changes { wrote: w.log.clone(), stamp: w.stamp, base: w.base.clone(), since: None }))
 }
 
 /// Whether the job made last should be held against one made of copies.

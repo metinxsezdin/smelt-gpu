@@ -1428,3 +1428,14 @@ Found by a question of an agent's (Fable 5.2), then checked in the logs. The too
 In run1 (an older recording, Settings): 405 screens drawn, 347 shown, 56 drawn over before they were shown.
 **Cured the same day, on the Mac:** a picture goes from the first pass into one screen to the first into another, the display's pass at its end, and the most frequent of 300 is taken. 511 of run1's 512 command buffers of Settings draw into one screen and none into two. Tested with pictures that lie two between two presents, and with a layer as large as a screen. Only the tool's own tests were run for it.
 **Jobs in their places, and not one address space for all** (the agent's other idea): jobs of ours in flight side by side in one address space were never tried; 21 slots were (`picture1d`). A kept job that stays in its slot and has only its changed words written (96 at the median of the recorded passes) saves the same comparing. Next, once `picture2` says what `bring` is.
+
+### A slot is told what the last patches changed (2027-01-01)
+
+`picture3`: of a frame's laying `write-words` is the largest part, 1.8 ms. A kept job said only where it had ever written, and its buffers were compared whole, in the patch and again in the slot.
+**Changed:** a patch notes which words it changed (`Kept::changed`), and the last 8 such lists go with the job (`uipool::Since`). A slot that has this very job of up to 8 patches ago looks there and nowhere else. The first 8 jobs of a slot and every power of two are still compared whole; one word not told, and the slot trusts no list any more.
+**Held on the Mac:** 148 jobs through slots of their own, 116 laid the short way, some patches skipped by the slot: at every kick the GPU's memory is that of the job made anew. With two slots for six passes the short way is never taken: each job finds another's words.
+**What it saves** (`kept_jobs_laid_over_and_over`, pairs of passes as iOS recorded them, optimised, medians): writing 279 to 166 us a job. The patch itself is some 5 to 10 % dearer, for it compares now. Together about 13 %. **More is not to be had this way:** the two large passes read 1.4 and 1.7 MB, and 52 and 37 % of it lies in pieces that differ from one frame to the next. What is left is not to copy at all (`SMELT_UI_RINGS`). Not on the phone yet.
+
+### Passes whose inputs did not change (2027-01-01)
+
+Counted in run1, from frame 1245 on: 17,035 passes, 1,876 presents. 64 passes (0.4 %) have provably the inputs of the one before of their kind; of the 4,405 full-screen ones none, for 4,393 of them load the picture before. With the old content left out it is 3.4 %. No frame is unchanged as a whole. A result that is the same although its inputs are not cannot be seen there: the recording has no pixels of the GPU's. So nothing is built on it.
