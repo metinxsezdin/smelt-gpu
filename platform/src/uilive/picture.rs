@@ -1,6 +1,10 @@
 //! What all passes of one picture of Settings cost our thread and the GPU, beside iOS (`SMELT_UI_PICTURE=1`, off by default, cargo feature `timing`; `$PVRSP/hybrid/picture/BAR.txt`). A tool, no way of drawing.
 //! `=2`: a large picture, of 18 passes and more.
 //!
+//! `SMELT_UI_PICTURE_RINGS=1`: the same picture also with its vertices, indices and constants read where they lie (`uirings`), turn about with the copies, burst by burst; the lines of those rounds end in
+//! `bytes=place`. They lie in memory of ours, written anew before each job as iOS would have, which is not counted; to write them back out of the CPU's caches is. Of a large picture those rounds alone: twice
+//! its jobs are more than are kept. What it cannot say is how often iOS's own bytes may be read in place (`cpu2`: half of the turns).
+//!
 //! **Where a picture ends.** iOS draws into two screens in turn, and the display's pass comes whenever the display is ready: between two of those lie two pictures at times, or parts of them (`picture1c` and
 //! `picture1d` timed two for one). So a picture goes from the first pass into one screen to the first into another: whatever iOS draws before it begins a screen is counted at the end of the one before, and the sum
 //! of a picture that comes again and again is right. The display's own pass is its last. In run1 511 of 512 command buffers of Settings draw into one screen, none into two.
@@ -10,7 +14,7 @@
 //! gives Vulkan nothing to do; what our thread needs, then and while the screen moves. A job reads its own recorded source, not what the job before drew: the waiting is iOS's, the reading is not (as in `row`).
 
 use super::*;
-use crate::pvrexec::ExecError;
+use crate::pvrexec::{ExecError, HostRegion};
 use crate::uipass::{Outside, Span, Ui as Pass};
 use crate::uisession::{Beside, Job, Texels};
 use smelt_cmd::desc::{Desc, Target};
@@ -21,6 +25,8 @@ const LEAST: (usize, usize) = (4, 18);
 const MOST: usize = 32;
 const OFTEN: u32 = 3;
 const AMONG: u32 = if cfg!(test) { 3 } else { 300 };
+/// Of a large one also among so many of its size: `picture4` took the first that came three times, among 1,512 of all sizes, and it did not come again.
+const SIZED: (u32, u32) = (3, 100);
 /// So long two of each pass are looked for, and one of each.
 const TWO: Duration = Duration::from_secs(45);
 const ONE: Duration = Duration::from_secs(120);
@@ -34,7 +40,7 @@ const QUIET: Duration = Duration::from_millis(80);
 const MOVING: usize = 12;
 const APART: Duration = Duration::from_millis(500);
 /// So long the rounds may take.
-const LONG: Duration = Duration::from_secs(if cfg!(test) { 8 } else { 150 });
+const LONG: Duration = Duration::from_secs(if cfg!(test) { 8 } else { 200 });
 /// How often a pass is made before anything is timed: past the proofs of a kept job, those at 32 and 64 too; the one at 128 is not reached by 66 + 2 + 48 + 1.
 const WARM: usize = 66;
 /// The memory that has to be free, besides the pictures, before the slots are made, and before the first round (MB).
@@ -104,10 +110,12 @@ struct Run {
     have: Vec<usize>,
     /// Pictures that went by, and those with a pass that is not ours.
     pictures: (u32, u32),
+    /// Those of them that are of the size looked for.
+    sized: u32,
 }
 
 impl Default for Run {
-    fn default() -> Run { Run { phase: Phase::Look, going: vec![], screen: None, whole: false, shown: vec![], layers: Default::default(), least: if large() { LEAST.1 } else { LEAST.0 }, foreign: None, tally: HashMap::new(), steps: vec![], have: vec![], pictures: (0, 0) } }
+    fn default() -> Run { Run { phase: Phase::Look, going: vec![], screen: None, whole: false, shown: vec![], layers: Default::default(), least: if large() { LEAST.1 } else { LEAST.0 }, foreign: None, tally: HashMap::new(), steps: vec![], have: vec![], pictures: (0, 0), sized: 0 } }
 }
 
 fn run() -> MutexGuard<'static, Run> {
@@ -192,7 +200,10 @@ impl Run {
                 let n = self.tally.entry(going.iter().map(|s| s.step.kind.clone()).collect()).or_default();
                 *n += 1;
                 let n = *n;
-                if n >= OFTEN && self.pictures.0 >= AMONG && self.tally.values().all(|m| *m <= n) {
+                self.sized += 1;
+                let sized = if self.least == LEAST.1 { SIZED.1 } else { SIZED.0 };
+                if self.sized.is_power_of_two() { say!("picture: {} of the size looked for among {}, in {} orders, the most frequent {} times", self.sized, self.pictures.0, self.tally.len(), self.tally.values().max().unwrap_or(&0)) }
+                if n >= OFTEN && self.pictures.0 >= AMONG && self.sized >= if cfg!(test) { SIZED.0 } else { sized } && self.tally.values().all(|m| *m <= n) {
                     (self.steps, self.have, self.phase) = (order(&going), vec![0; going.len()], Phase::Gather(now));
                     say!("picture: taken: {} passes, {} draws, seen {n} times among {} pictures, each from one screen to the next", self.steps.len(), self.steps.iter().map(|s| s.draws).sum::<usize>(), self.pictures.0);
                     for (k, s) in self.steps.iter().enumerate() { say!("picture: pass {k}: {}x{} format {} {} draws, after {:?}: {}", s.size.0, s.size.1, s.kind.format, s.draws, s.after, s.kind.shape) }
@@ -246,6 +257,43 @@ struct Laid {
     kicker: ReplayKicker,
     /// One or two passes of it, of different frames, so that a kept job has something to patch, each with where its textures lie.
     shots: Vec<(Shot, Outside, Vec<Texels>)>,
+    /// Where the bytes of its buffers lie, if the GPU reads them there.
+    place: Option<Place>,
+}
+
+/// Memory as iOS's buffers lie in, and by shot what goes where in it.
+struct Place { va: u64, block: Arc<HostRegion>, bytes: Vec<Vec<(usize, Arc<Vec<u8>>)>> }
+
+impl Place {
+    /// As iOS does while it makes the pass: so the CPU has the lines, and they must be written back.
+    fn write(&self, shot: usize) {
+        // SAFETY: `beside` laid them out within the block, apart from each other, and no job that reads them is on its way.
+        for (at, b) in &self.bytes[shot] { unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self.block.ptr().add(*at), b.len()) } }
+    }
+}
+
+/// The job with its buffers in a block of memory of their own, behind its textures, and not in it. None: it has none, or one that is empty.
+fn in_place(j: &Laid) -> Result<Option<Laid>, String> {
+    static NUMBER: AtomicU64 = AtomicU64::new(1 << 40);
+    if j.shots.iter().any(|s| s.0.ui.buffers.is_empty() || s.0.ui.buffers.iter().any(|b| b.is_empty())) { return Ok(None) }
+    let (mut at, mut bytes) = (0usize, vec![]);
+    for (s, ..) in &j.shots {
+        // Each at a page and a little, and a page behind it.
+        bytes.push(s.ui.buffers.iter().map(|b| { let x = at + 0x40; at = (x + b.len()).next_multiple_of(0x1000) + 0x1000; (x, Arc::clone(b)) }).collect::<Vec<_>>());
+    }
+    let own = Arc::new(uisession::pages(at).map_err(|e| format!("{e:?}"))?);
+    // SAFETY: `own` is a mapping of whole pages and is kept by the region.
+    let block = Arc::new(unsafe { HostRegion::of_block(own.ptr(), own.len(), NUMBER.fetch_add(1, Relaxed), Arc::clone(&own)) });
+    let va = j.shots.iter().flat_map(|s| s.1.textures.values()).map(|s| s.va + s.size).max().unwrap_or(0).max(smelt_kmd::import::GUEST_WINDOW.0).next_multiple_of(0x1_0000);
+    let shots = j.shots.iter().zip(&bytes).map(|((s, o, x), bytes)| {
+        let (mut s, mut o) = (s.clone(), o.clone());
+        for (i, (at, b)) in bytes.iter().enumerate() {
+            o.buffers.insert(i, (va + *at as u64, crate::uirings::Ring::new(Arc::clone(&block), *at as u64, b.len() as u64).ok_or("a buffer that cannot be read in place")?));
+            s.ui.buffers[i] = Arc::new(vec![]);
+        }
+        Ok((s, o, x.clone()))
+    }).collect::<Result<Vec<_>, String>>()?;
+    Ok(Some(Laid { step: j.step.clone(), stands: j.stands, kicker: j.kicker.beside(j.kicker.desc.clone()), shots, place: Some(Place { va, block, bytes }) }))
 }
 
 /// What the jobs are made with.
@@ -369,12 +417,16 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
         // (`Beside::ask`): the CPU would wait for the job before, and the row would be none.
         let lay = |k: usize, tickets: &[u64], t: &mut Times| -> Result<u64, Ended> {
             let j = &jobs[k];
-            let (s, out, texels) = &j.shots[n % j.shots.len()];
+            let shot = n % j.shots.len();
+            let (s, out, texels) = &j.shots[shot];
             // The first round makes the slots, one a job: Android must not run short on the way.
             if look && let Some(f) = short(free_mb(), FREE.1) { return Err((format!("SAYS NOTHING: {f} MB free before job {k}, at least {} are kept", FREE.1), false)) }
+            if let Some(p) = &j.place { p.write(shot) }
             let c = cpu_us();
             // As `turn::buffers` does out of iDroid's copy, every time: whole, into memory of its own.
             let ui = Pass { buffers: s.ui.buffers.iter().map(|b| Arc::new(b.to_vec())).collect(), ..s.ui.clone() };
+            out.buffers.values().for_each(|r| r.1.clean());
+            let given: Vec<_> = j.place.iter().map(|p| (p.va, Arc::clone(&p.block))).collect();
             let c1 = cpu_us();
             uisession::begin();
             let m = uisession::make_beside(b.base, &j.kicker, b.pipes, &ui, b.reload, out).map_err(|e| (format!("job {k}: {e}"), false))?;
@@ -391,7 +443,7 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
             let after: Vec<u64> = j.step.after.iter().map(|&a| tickets[a]).collect();
             uisession::again();
             let l = exec.ui_lay(&Job { desc: &m.desc, snap: &m.job.snap, fill: look.then_some(crate::iosgpu::UNWRITTEN), before: s.before.as_deref().filter(|_| look).map(|x| (x, bpp * s.ui.width as usize, stride)),
-                after: &after, anew: false, changes: crate::uipool::changes(&m.job.snap), source: None, onto: None, unordered: false, beside: Beside { ta: &m.ta, texels, ..Beside::default() } }).map_err(unsent)?;
+                after: &after, anew: false, changes: crate::uipool::changes(&m.job.snap), source: None, onto: None, unordered: false, beside: Beside { ta: &m.ta, texels, textures: &given, ..Beside::default() } }).map_err(unsent)?;
             uisession::done(m.job.snap);
             t.lay += cpu_us() - c2;
             t.add(uisession::inside(), true);
@@ -462,7 +514,7 @@ fn jobs(kicker: &ReplayKicker, base: &IosBase, steps: &[Step], kept: Vec<Vec<Sho
         let mut at = smelt_kmd::import::GUEST_WINDOW.0;
         // A second one of another size would want another target.
         let shots = kept[from].iter().filter(|s| (s.ui.width, s.ui.height) == size).map(|s| { let (o, t) = outside(&s.ui, own, &mut at)?; Ok((s.clone(), o, t)) }).collect::<Result<Vec<_>, String>>()?;
-        Ok(Laid { step: step.clone(), stands, kicker: usual.beside(desc), shots })
+        Ok(Laid { step: step.clone(), stands, kicker: usual.beside(desc), shots, place: None })
     }).collect()
 }
 
@@ -472,6 +524,7 @@ fn warm(b: &Bench, jobs: &[Laid]) -> Result<(), String> {
         let mut kept = 0;
         for n in 0..WARM {
             let (s, out, _) = &j.shots[n % j.shots.len()];
+            if let Some(p) = &j.place { p.write(n % j.shots.len()) }
             uisession::begin();
             let m = uisession::make_beside(b.base, &j.kicker, b.pipes, &s.ui, b.reload, out)?;
             kept += uisession::steps().is_some_and(|s| s.0.iter().any(|l| l.0 == "kept")) as usize;
@@ -526,44 +579,76 @@ fn timed(w: &mut Worker, steps: &[Step], kept: Vec<Vec<Shot>>, pipes: &std::coll
     if own.0 < OWN || own.1 < OWN { return Err(nothing(format!("only {} % of the passes and {} % of the draws are the picture's own (at least {OWN})", own.0, own.1))) }
     if free_mb().is_some_and(|f| f < FREE.0 + (bytes >> 20) as u64) { return Err(nothing(format!("{:?} MB free, and {} are wanted besides the pictures", free_mb(), FREE.0))) }
     let b = Bench { base: &w.base, pipes: &w.pipes, reload: w.reload.as_ref() };
-    warm(&b, &jobs).map_err(nothing)?;
-    w.kicker.exec.ui_room(jobs.len());
-    for n in 0..2 { round(&b, &jobs, n, Way::Laid, true)?; }
-    say!("picture: laid out: {} slots, all pictures of two rounds EQUAL to the ones that were Vulkan's; free {:?} MB", jobs.len(), free_mb());
-    let (still, moving) = rounds(&b, &jobs, Instant::now() + LONG, &quiet, &|| PASSES.load(Relaxed))?;
+    let mut sets = vec![jobs];
+    if std::env::var("SMELT_UI_PICTURE_RINGS").is_ok_and(|v| v == "1") {
+        let (mut placed, mut why) = (vec![], BTreeMap::<String, usize>::new());
+        for (k, j) in sets[0].iter().enumerate() {
+            // One that cannot be made so stays with its copies, and is said.
+            let made = in_place(j).and_then(|p| p.ok_or_else(|| "a pass without a buffer, or with an empty one".into())).and_then(|p| {
+                for (n, (s, out, _)) in p.shots.iter().enumerate() {
+                    if let Some(x) = &p.place { x.write(n) }
+                    let m = uisession::make_anew(b.base, &p.kicker, b.pipes, &s.ui, b.reload, out)?;
+                    uisession::done(m.job.snap);
+                }
+                Ok(p)
+            });
+            match made { Ok(p) => placed.push(p), Err(e) => { *why.entry(e).or_default() += 1; placed.push(self::jobs_again(&sets[0][k])) } }
+        }
+        let n = placed.iter().filter(|j| j.place.is_some()).count();
+        say!("picture: bytes in place: {n} of {} jobs, {} KB; not {why:?}", placed.len(), placed.iter().filter_map(|j| j.place.as_ref()).flat_map(|p| &p.bytes[0]).map(|b| b.1.len()).sum::<usize>() >> 10);
+        if n == 0 { return Err(nothing("no job reads its bytes in place".into())) }
+        if large() { sets.clear() }
+        sets.push(placed);
+    }
+    let all: usize = sets.iter().map(Vec::len).sum();
+    for jobs in &sets { warm(&b, jobs).map_err(nothing)?; }
+    w.kicker.exec.ui_room(all);
+    for jobs in &sets { for n in 0..2 { round(&b, jobs, n, Way::Laid, true)?; } }
+    say!("picture: laid out: {all} slots, all pictures of two rounds EQUAL to the ones that were Vulkan's; free {:?} MB", free_mb());
+    let (still, moving) = rounds(&b, &sets, Instant::now() + LONG * sets.len() as u32, &quiet, &|| PASSES.load(Relaxed))?;
     // They still draw what they drew.
-    round(&b, &jobs, 0, Way::Laid, true)?;
-    Ok(format!("DONE: {still} rounds with a still screen, {moving} with a moving one, and all pictures of a last one EQUAL; {} submits of the picture's", jobs.len() * (still + moving + 3)))
+    for jobs in &sets { round(&b, jobs, 0, Way::Laid, true)?; }
+    Ok(format!("DONE: {still} rounds with a still screen, {moving} with a moving one, and all pictures of a last one EQUAL; {} submits of the picture's", sets[0].len() * (still + moving + 3 * sets.len())))
 }
 
-/// The rounds that are timed: bursts while no pass of iOS's goes by, for the GPU's time, and single ones while they do, for our thread's. How many of each counted.
-fn rounds(b: &Bench, jobs: &[Laid], until: Instant, quiet: &dyn Fn() -> Duration, passes: &dyn Fn() -> u64) -> Result<(usize, usize), Ended> {
-    let (mut n, mut still, mut moving, mut last) = (0, 0, 0, None::<Instant>);
-    while Instant::now() < until && (still < STILL || moving < MOVING) {
-        if still < STILL && quiet() >= QUIET {
+/// The same job once more, with its copies.
+fn jobs_again(j: &Laid) -> Laid {
+    Laid { step: j.step.clone(), stands: j.stands, kicker: j.kicker.beside(j.kicker.desc.clone()), shots: j.shots.clone(), place: None }
+}
+
+/// The rounds that are timed: bursts while no pass of iOS's goes by, for the GPU's time, and single ones while they do, for our thread's. Each of `sets`, the same picture in another way, gets as many, turn
+/// about. How many counted in all.
+fn rounds(b: &Bench, sets: &[Vec<Laid>], until: Instant, quiet: &dyn Fn() -> Duration, passes: &dyn Fn() -> u64) -> Result<(usize, usize), Ended> {
+    let (mut n, mut still, mut moving, mut last) = (0, vec![0; sets.len()], vec![0; sets.len()], None::<Instant>);
+    let fewest = |v: &[usize]| (0..v.len()).min_by_key(|&i| v[i]).unwrap_or(0);
+    let bytes = |j: &[Laid]| if j.iter().any(|j| j.place.is_some()) { " bytes=place" } else { "" };
+    while Instant::now() < until && (still.iter().any(|s| *s < STILL) || moving.iter().any(|m| *m < MOVING)) {
+        let (i, m) = (fewest(&still), fewest(&moving));
+        if still[i] < STILL && quiet() >= QUIET {
             let before = passes();
             for k in 0..BURST {
                 // The ways come evenly although some rounds are lost: the next is of the way that is due.
-                let way = way(still);
-                let t = round(b, jobs, n, way, false)?;
+                let way = way(still[i]);
+                let t = round(b, &sets[i], n, way, false)?;
                 let alone = passes() == before;
-                say!("{}", said(n, way, if alone { "still" } else { "disturbed" }, k, jobs.len(), &t));
-                say!("{}", inside(n, &t));
+                say!("{}{}", said(n, way, if alone { "still" } else { "disturbed" }, k, sets[i].len(), &t), bytes(&sets[i]));
+                say!("{}{}", inside(n, &t), bytes(&sets[i]));
                 n += 1;
                 if !alone { break }
-                still += 1;
-                if still >= STILL { break }
+                still[i] += 1;
+                if still[i] >= STILL { break }
             }
-        } else if moving < MOVING && quiet() < QUIET / 4 && last.is_none_or(|at| at.elapsed() > APART) {
-            let t = round(b, jobs, n, Way::Row, false)?;
-            say!("{}", said(n, Way::Row, "moving", 0, jobs.len(), &t));
-            say!("{}", inside(n, &t));
-            (n, moving, last) = (n + 1, moving + 1, Some(Instant::now()));
+        } else if moving[m] < MOVING && quiet() < QUIET / 4 && last.is_none_or(|at| at.elapsed() > APART) {
+            let t = round(b, &sets[m], n, Way::Row, false)?;
+            say!("{}{}", said(n, Way::Row, "moving", 0, sets[m].len(), &t), bytes(&sets[m]));
+            say!("{}{}", inside(n, &t), bytes(&sets[m]));
+            (n, last) = (n + 1, Some(Instant::now()));
+            moving[m] += 1;
         } else {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    Ok((still, moving))
+    Ok((still.iter().sum(), moving.iter().sum()))
 }
 
 /// A round's line, for `picture.py`.
@@ -758,6 +843,40 @@ mod tests {
         assert!(fault && why.starts_with("DIFFERENT: job 4 ") && why.contains(": 1 of "), "{why}");
     }
 
+    /// The same picture with its buffers in memory as iOS's lie in, and then once more with copies: every job is made, kept and laid, its block is mapped once, and it carries fewer bytes; the sets take turns.
+    #[test]
+    fn a_picture_reads_its_bytes_in_place() {
+        const N: usize = 4;
+        if !crate::uisession::tests::as_on_the_phone_with("uilive::picture::tests::a_picture_reads_its_bytes_in_place", &[("SMELT_UI_LOOK", "0")]) { return }
+        let Some((dir, base, pipes, steps, kept)) = passes(N) else { return };
+        let (k, w) = kicker(&dir, &base);
+        k.exec.ui_with(Slots { slots: 2, tails: true, look: false, append: false, timelines: false, fences: false });
+        crate::uikeep::ON.set(true);
+        let b = Bench { base: &base, pipes: &pipes, reload: None };
+        let copies = jobs(&k, &base, &steps, kept).unwrap();
+        let placed: Vec<Laid> = copies.iter().map(|j| in_place(j).unwrap().unwrap()).collect();
+        let sets = [copies, placed];
+        for s in &sets { warm(&b, s).unwrap() }
+        k.exec.ui_room(2 * N);
+        for s in &sets { round(&b, s, 0, Way::Laid, true).unwrap(); }
+        for (s, mine) in sets.iter().zip([false, true]) {
+            let t = round(&b, s, 0, Way::Row, false).unwrap();
+            assert_eq!((t.kept, t.proofs), (N, 0), "{mine}: {t:?}");
+            assert!(t.brought.iter().all(|b| b[1] == 0), "{mine}: {}", inside(0, &t));
+            // What the GPU finds at a draw's place is what the buffer holds.
+            if mine {
+                let w = w.lock().unwrap();
+                for (j, kick) in s.iter().zip(&w.kicks[w.kicks.len() - N..]) {
+                    let p = j.place.as_ref().unwrap();
+                    for (at, b) in &p.bytes[0] { assert_eq!(crate::uisession::tests::at(&kick.memory, p.va + *at as u64, b.len()).as_deref(), Some(&b[..])) }
+                }
+            }
+            w.lock().unwrap().kicks.iter_mut().for_each(|k| k.memory.clear());
+        }
+        let (still, moving) = rounds(&b, &sets, Instant::now() + Duration::from_secs(4), &|| QUIET, &|| 0).unwrap();
+        assert!(still > BURST && moving == 0, "{still}");
+    }
+
     /// What laying a picture's kept jobs costs, by its steps, each in the slot it had before: `SMELT_BENCH=seconds`, a release build. Silent otherwise. The GPU's memory is the Mac's own here: how much is
     /// looked at and written tells, not what the phone takes for it.
     #[test]
@@ -827,17 +946,17 @@ mod tests {
         k.exec.ui_room(3);
         let kicks = || w.lock().unwrap().kicks.len();
         // Never still, never moving: nothing.
-        assert_eq!(rounds(&b, &laid, Instant::now() + Duration::from_millis(50), &|| QUIET / 2, &|| 0).unwrap(), (0, 0));
+        assert_eq!(rounds(&b, std::slice::from_ref(&laid), Instant::now() + Duration::from_millis(50), &|| QUIET / 2, &|| 0).unwrap(), (0, 0));
         assert_eq!(kicks(), 0);
         let (asked, from) = (std::cell::Cell::new(0u64), kicks());
         // Every fifth round is disturbed.
         let passes = || { asked.set(asked.get() + 1); asked.get() / 6 };
-        let (still, moving) = rounds(&b, &laid, Instant::now() + Duration::from_secs(4), &|| QUIET, &passes).unwrap();
+        let (still, moving) = rounds(&b, std::slice::from_ref(&laid), Instant::now() + Duration::from_secs(4), &|| QUIET, &passes).unwrap();
         // As many as the Mac makes in that time, each of three jobs, and one in six or so more that was disturbed.
         assert!(moving == 0 && (5..=STILL).contains(&still), "{still}");
         assert!((3 * still + 1..6 * still).contains(&(kicks() - from)), "the disturbed ones went, too, and do not count: {} kicks, {still} rounds", kicks() - from);
         let from = kicks();
-        let (still, moving) = rounds(&b, &laid, Instant::now() + Duration::from_millis(1300), &|| Duration::ZERO, &|| 0).unwrap();
+        let (still, moving) = rounds(&b, std::slice::from_ref(&laid), Instant::now() + Duration::from_millis(1300), &|| Duration::ZERO, &|| 0).unwrap();
         assert!(still == 0 && (1..=3).contains(&moving) && kicks() - from == 3 * moving, "{still} {moving}");
     }
 
