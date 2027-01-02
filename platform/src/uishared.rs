@@ -493,6 +493,8 @@ impl Prepared {
         #[cfg(test)]
         READS.set(self.reads.clone());
         // The commit is behind us, so they are what they will be.
+        // What came before is not the cleaning: in cpu2 the comparing of 25 ms was told as it.
+        if !self.rings.is_empty() { crate::uisession::lap("before-clean") }
         self.rings.iter().for_each(|r| r.1.clean());
         if !self.rings.is_empty() { crate::uisession::lap("rings-clean") }
         let ended = match self.kicker.kick_beside(&self.desc, &self.snap, self.ta.clone(), &self.textures, &self.texels, into, landing, before, ask) {
