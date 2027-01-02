@@ -875,3 +875,13 @@ rimpic2 başlamadı: kullanıcı telefonu eline aldı, gönderilmedi.
 - **`bring` çıkarılınca (HESAP, ölçüm değil; biri işlemci, öbürü duvar saati):** K 5,99 durağan / 6,67 hareketli; sıra başına 0,55 tahminiyle 7,0 / 7,7. Hedef 8,3.
 - Beklentiyle (`hybrid/picture/two/PRED.txt`): GPU, çizim sayısı ve saklanan iş sayısı tuttu; adım sayısı (7–13 beklendi, 6 çıktı), K (7–12) ve `lay` (4–7,5; 8,06 çıktı) tutmadı.
 - **Gösterilmeyen:** büyük kareler. Aynı koşunun sonunda kare başına 24 adım ve 163–179 çizim vardı (Vulkan'ın GPU süresi 6,3–6,4 ms); onlar `SMELT_UI_PICTURE=2` ile ayrı koşu ister.
+
+**`picture3`, 2027-01-01 21:32–21:34 ("evet"; kitaplık `883452477fda` = `b213d1b`, `run-picture3-timing`; USB `56111FDCH00BS1`, pil %54 → %55, 30,6 → 34,0 °C; ekranı Vulkan çizdi, iOS'un resmine bir şey yazılmadı).** Telefon yeniden başlamadı (`boot_id` aynı), sonda `ios=0`. DIFFERENT, takılma, "OVER" 0; son turun bütün resimleri EQUAL.
+- **Aynı türden kare (6 adım, 96 çizim; 390 karenin 35'i), tek fark doku sınırı 48 → 128. `bring` 7,40 → 0,04 ms** (ortanca, 226 tur): 0. iş artık hiçbir dokuyu yeniden getirmiyor, 72'si de yerinde.
+- **Kilitli ölçüte göre karar: `OPEN: our thread`.** GPU 396 MHz'de 6,81 ms (tek sıra), 7,08 (bugünkü 1,71 sıra): **TUTUYOR**. K durağan 7,80 (iOS'un tamponlarını okumadan 5,55), hareketli 10,41 (7,34). Sıra başına 0,55 tahminiyle durağan 11,35 (8,28). N 0,00; altı işin altısı saklandı.
+- Ortancalar, duvar saati, 226 turun hepsi: `write-words` 1,80, `kick` 1,23, `slot` 0,40, `before-kick` 0,31, `slot-checks` 0,27; gerisi 0,1'in altında. Yani sıradaki en büyük kalem kelimeleri yazmak; sonra çekirdeğe gönderme.
+- Beklentiyle (`hybrid/picture/three/PRED.txt`): `bring`, GPU ve saklanan iş sayısı tuttu; K durağan 5,5–7 beklenmişti, 7,80 çıktı; hareketli 6–8 beklenmişti, 10,41 çıktı. "DEAD" sınırları (1 ms; 8,3) aşılmadı.
+
+**`picture4`, 2027-01-01 21:34–21:39 (aynı "evet", aynı kitaplık; `SMELT_UI_PICTURE=2`; pil %55 → %56, 34,1 → 37,6 °C): BİR ŞEY SÖYLEMEDİ (`SAYS NOTHING`).** Telefon yeniden başlamadı, `ios=0`, PHONE-STOP ve WIFI-ONLY yerinde, DIFFERENT 0, takılma yok.
+- Seçilen kare 26 adım, 97 çizim; 1512 kare içinde aynı sırayla yalnızca 3 kez görüldü. Sonra adımların %73'ü, çizimlerin %46'sı yeniden yakalanabildi; en az %90 gerekliydi. 26 işin 15'inin iki karesi vardı. Büyük kare için GPU ve K sayısı **yok**.
+- Beklenen 150–190 çizimdi; seçilen kare o değil. Aynı ayarla tekrarlamanın anlamı yok: araç, sırası az yinelenen bir kareyi yakalayamıyor.
